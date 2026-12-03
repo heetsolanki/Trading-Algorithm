@@ -1,0 +1,2 @@
+# Stage 1 runtime on Windows x64 with CPython 3.15.2
+pyarrow==26.0.1
