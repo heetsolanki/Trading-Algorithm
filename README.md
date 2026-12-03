@@ -9,12 +9,13 @@ From the repository root, use the working 64-bit CPython 3.15 interpreter. An is
 
 ```powershell
 python -m venv .venv
+$env:AIOHTTP_NO_EXTENSIONS = '1'
 .\.venv\Scripts\python.exe -m pip install -r requirements.lock
 .\.venv\Scripts\python.exe -m trading status
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-The status command audits the archive offline. For authenticated history, run the following sign-in helper in a private PowerShell 7 window from the repository root. Enter the App ID, App Secret and exact registered Redirect URL of your existing FYERS Non-Trading App at the masked prompts. The helper also accepts those inputs from process variables `FYERS_APP_ID`, `FYERS_APP_SECRET` and `FYERS_REDIRECT_URL`. [FYERS individual-app login flow](https://fyers.in/api-docs/v3/api/authentication/individual-app/authentication-flow)
+The status command audits the archive offline. From the repository root, run the sign-in helper in a private Windows PowerShell 5.1 or PowerShell 7 window. Enter the App ID, App Secret and exact registered Redirect URL of your existing FYERS Non-Trading App at the masked prompts. The helper also accepts those inputs from process variables `FYERS_APP_ID`, `FYERS_APP_SECRET` and `FYERS_REDIRECT_URL`. [FYERS individual-app login flow](https://fyers.in/api-docs/v3/api/authentication/individual-app/authentication-flow)
 
 ```powershell
 .\scripts\Connect-Fyers.ps1
@@ -30,6 +31,10 @@ Complete authorization in the browser, then copy the full redirected address int
 ```
 
 ## Read the result
+
+The first verified session is 9 March 2026. Both NIFTY and BANKNIFTY have all 375 scheduled one-minute candles in the local archive. To reproduce the check without contacting FYERS, run `.\.venv\Scripts\python.exe -m trading verify-session 2026-03-09` from the repository root as the Windows user who captured the data. The expected result is `both_indices_complete: true` and an empty `archive_issues` list.
+
+`fetch-history` uses the official FYERS v3 Python SDK’s synchronous `FyersModel.history(data=...)` method. The SDK sends one GET to `https://api-t1.fyers.in/data/history`. The collector preserves the original response body for validation and hashing. The install setting above builds the SDK’s pinned aiohttp dependency in pure Python on Windows CPython 3.15. [FYERS historical data](https://fyers.in/api-docs/v3/api/market-data/historical-data)
 
 If `fetch-history` returns HTTP 403, use the numeric FYERS application code in the updated error line. With code `-403`, check **Market Data / Historical Data** for the existing Non-Trading App in the FYERS API dashboard. After updating permissions, run `.\scripts\Connect-Fyers.ps1` and retry from that shell. Token error codes `-8`, `-15`, `-16` and `-17` indicate that a new sign-in is appropriate. A 403 without a recognized provider code leaves the specific cause undetermined. Share only the CLI diagnostic when troubleshooting. [FYERS History API permissions](https://fyers.in/api-docs/v3/api/market-data/historical-data) · [FYERS troubleshooting](https://fyers.in/api-docs/v3/getting-started/guides/troubleshooting-guide/)
 

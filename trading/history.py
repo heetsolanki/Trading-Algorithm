@@ -1,22 +1,21 @@
 """One completed Indian civil date of underlying-index minute bars per request."""
 
-import http.client
 import json
 import os
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from functools import partial
+from pathlib import Path
+from urllib.request import HTTPRedirectHandler
 
 import pyarrow as pa
 
 
 IST = timezone(timedelta(hours=5, minutes=30))
 SYMBOLS = {"NIFTY": "NSE:NIFTY50-INDEX", "BANKNIFTY": "NSE:NIFTYBANK-INDEX"}
-HISTORY_URL = "https://api-t1.fyers.in/data/history"
+CAPTURE_LIMIT = 2 * 1024 * 1024
 PRICE_TYPE = pa.decimal128(26, 8)
 CANDLE_SCHEMA = pa.schema([
     ("start_utc", pa.timestamp("s", tz="UTC")),
@@ -51,22 +50,17 @@ class _RejectRedirect(HTTPRedirectHandler):
         return None  # Never forward the Authorization header.
 
 
-def _http_failure(error: HTTPError) -> str:
-    message = f"FYERS returned HTTP {error.code}"
-    if error.code not in (401, 403):
+def _http_failure(status, headers, raw) -> str:
+    message = f"FYERS returned HTTP {status}"
+    if status not in (401, 403):
         return message
     # Provider and intermediary bodies can echo request data. Emit only typed evidence.
-    try:
-        raw = error.read(8193)
-    except (OSError, http.client.HTTPException):
-        raw = None
     try:
         payload = json.loads(raw) if raw and len(raw) <= 8192 else None
     except (ValueError, RecursionError):
         payload = None
     code = payload.get("code") if isinstance(payload, dict) and payload.get("s") == "error" else None
     if type(code) is not int or not -9999 <= code < 0:
-        headers = error.headers or {}
         media = headers.get("Content-Type", "").partition(";")[0].strip().lower()
         if media not in {"application/json", "text/html", "text/plain"}:
             media = "other/unspecified"
@@ -107,23 +101,55 @@ def fetch_history(query: HistoryRequest) -> bytes:
         raise HistoryError("FYERS_APP_ID and FYERS_ACCESS_TOKEN are required")
     if not all(value.isascii() and value.isprintable() for value in (app_id, token)):
         raise HistoryError("Invalid credential format")
-    request = Request(f"{HISTORY_URL}?{urlencode(query.parameters())}",
-                      headers={"Authorization": f"{app_id}:{token}"})
-    try:
-        with build_opener(_RejectRedirect()).open(request, timeout=15) as response:
-            if response.status != 200:
-                raise HistoryError(f"FYERS returned HTTP {response.status}")
-            # A single minute series for one date has at most 1440 records.
-            limit = 2 * 1024 * 1024
-            body = response.read(limit + 1)
-            if len(body) > limit:
-                raise HistoryError("FYERS response exceeded the single-day capture limit")
-            return body
-    except HTTPError as exc:
-        with exc:
-            raise HistoryError(_http_failure(exc)) from None
-    except (URLError, OSError, http.client.HTTPException):
-        raise HistoryError("FYERS history request failed before a complete response") from None
+    from fyers_apiv3 import fyersModel
+    from requests.exceptions import RequestException
+
+    log_dir = Path("var/logs/fyers")
+    log_dir.mkdir(parents=True, exist_ok=True)
+    client = fyersModel.FyersModel(client_id=app_id, token=token, is_async=False,
+                                   log_level="CRITICAL", log_path=str(log_dir))
+    # SDK 3.3.0 opens new files even when its process-wide loggers reuse their
+    # existing handlers. Release only the unused handles on subsequent calls.
+    for logger in (client.api_logger, client.request_logger):
+        if logger.logger_handler not in logger.handlers:
+            logger.logger_handler.close()
+    body = None
+    failure = "FYERS history request failed before a complete response"
+
+    def capture(response, **kwargs):
+        nonlocal body, failure
+        status = response.status_code
+        limit = CAPTURE_LIMIT if status == 200 else 8192
+        data = bytearray()
+        with response:
+            try:
+                for chunk in response.iter_content(chunk_size=8192):
+                    data.extend(chunk[:limit + 1 - len(data)])
+                    if len(data) > limit:
+                        break
+            except (OSError, RequestException):
+                if status != 200:
+                    failure = _http_failure(status, response.headers, None)
+                raise HistoryError(failure) from None
+            if status != 200:
+                failure = _http_failure(status, response.headers, bytes(data))
+                raise HistoryError(failure)
+            if len(data) > limit:
+                failure = "FYERS response exceeded the single-day capture limit"
+                raise HistoryError(failure)
+        # The SDK parses response.json() after this hook. Populate Requests' content
+        # cache with the same bytes that the archive will hash and validate.
+        body = bytes(data)
+        response._content = body
+
+    with client.service.session as session:
+        session.get = partial(session.get, timeout=15, allow_redirects=False, stream=True)
+        session.hooks["response"].append(capture)
+        client.history(data=query.parameters())
+    # The SDK converts transport exceptions to dictionaries, including hook failures.
+    if body is None:
+        raise HistoryError(failure)
+    return body
 
 
 def _unique_keys(pairs):

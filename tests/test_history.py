@@ -12,15 +12,17 @@ from datetime import date, datetime
 from decimal import Decimal
 from email.message import Message
 from pathlib import Path
-from unittest.mock import MagicMock, patch
-from urllib.error import HTTPError, URLError
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 import pyarrow.parquet as pq
+from requests import Response
+from requests.exceptions import ConnectionError
+from urllib3.response import HTTPResponse
 
 from trading.__main__ import main
 from trading.archive import coverage, save_capture
-from trading.history import HISTORY_URL, IST, HistoryError, HistoryRequest, decode_history, fetch_history
+from trading.history import CAPTURE_LIMIT, IST, HistoryError, HistoryRequest, decode_history, fetch_history
 from trading.policy import APPROVED_POLICY
 
 
@@ -31,6 +33,14 @@ ROW = [1690934400, 609.85, 610.5, 594.1, 598.45, 14977497]
 
 def body(*rows):
     return json.dumps({"s": "ok", "candles": rows}).encode()
+
+
+def http_response(status, raw, headers=None):
+    response = Response()
+    response.status_code = status
+    response.headers.update(headers or {})
+    response.raw = HTTPResponse(body=io.BytesIO(raw), headers=headers, preload_content=False)
+    return response
 
 
 class ValidationTests(unittest.TestCase):
@@ -135,23 +145,26 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(coverage(self.root)["sessions"][0]["quality"], "review required")
 
     def test_cli_request_through_coverage(self):
-        response = MagicMock()
-        response.__enter__.return_value.status = 200
-        response.__enter__.return_value.read.return_value = body(ROW)
+        raw = body(ROW).replace(b"609.85", b"609.85000000") + b"\n"
         creds = {"FYERS_APP_ID": "fixture-id", "FYERS_ACCESS_TOKEN": "fixture-secret"}
         out = io.StringIO()
-        with patch.dict(os.environ, creds), patch("trading.history.build_opener") as builder:
-            builder.return_value.open.return_value = response
+        with patch.dict(os.environ, creds), patch("requests.adapters.HTTPAdapter.send",
+                return_value=http_response(200, raw)) as send:
             with contextlib.redirect_stdout(out):
                 rc = main(["--archive", str(self.root), "fetch-history", "NIFTY", "2023-08-02"])
-            req = builder.return_value.open.call_args.args[0]
-            redirect = builder.call_args.args[0]
-            self.assertIsNone(redirect.redirect_request(None, None, 302, "", {}, "https://invalid"))
+            send.assert_called_once()
+            req, = send.call_args.args
+            self.assertEqual(send.call_args.kwargs["timeout"], 15)
+            self.assertTrue(send.call_args.kwargs["stream"])
         self.assertEqual(rc, 1)
-        self.assertEqual(json.loads(out.getvalue())["minute_check"]["status"], "calendar_unknown")
-        self.assertEqual(req.full_url.split("?")[0], HISTORY_URL)
-        self.assertEqual(req.get_method(), "GET")
-        self.assertEqual(parse_qs(urlsplit(req.full_url).query),
+        result = json.loads(out.getvalue())
+        self.assertEqual(result["minute_check"]["status"], "calendar_unknown")
+        self.assertEqual((self.root / result["capture_id"] / "response.bin").read_bytes(), raw)
+        self.assertEqual(req.url.split("?")[0], "https://api-t1.fyers.in/data/history")
+        self.assertEqual(req.method, "GET")
+        self.assertEqual(req.headers["Authorization"], "fixture-id:fixture-secret")
+        self.assertEqual(req.headers["version"], "3")
+        self.assertEqual(parse_qs(urlsplit(req.url).query),
                          {k: [v] for k, v in QUERY.parameters().items()})
         self.assertNotIn("fixture-secret", out.getvalue())
         with contextlib.redirect_stdout(status := io.StringIO()):
@@ -159,21 +172,49 @@ class ArchiveTests(unittest.TestCase):
         self.assertFalse(json.loads(status.getvalue())["entries_enabled"])
 
     def test_missing_credentials_and_provider_failures(self):
-        with patch.dict(os.environ, {}, clear=True), patch("trading.history.build_opener") as builder:
+        with patch.dict(os.environ, {}, clear=True), patch("requests.adapters.HTTPAdapter.send") as send:
             with self.assertRaisesRegex(HistoryError, "required"):
                 fetch_history(QUERY)
-            builder.assert_not_called()
-        errors = [HTTPError(HISTORY_URL, 429, "sensitive detail", {}, None),
-                  URLError("sensitive detail"), TimeoutError("sensitive detail")]
+            send.assert_not_called()
+        errors = [http_response(429, b"sensitive detail"), ConnectionError("sensitive detail"),
+                  TimeoutError("sensitive detail")]
         with patch.dict(os.environ, {"FYERS_APP_ID": "id", "FYERS_ACCESS_TOKEN": "token"}):
             for error in errors:
-                with patch("trading.history.build_opener") as builder:
-                    builder.return_value.open.side_effect = error
+                with patch("requests.adapters.HTTPAdapter.send", side_effect=[error]) as send:
                     with self.assertRaises(HistoryError) as caught:
                         fetch_history(QUERY)
                     self.assertNotIn("sensitive detail", str(caught.exception))
-                    builder.return_value.open.assert_called_once()
+                    send.assert_called_once()
         self.assertFalse(self.root.exists())
+
+    def test_sdk_capture_limits_and_redirects(self):
+        for response, reason in [
+            (http_response(302, b"", {"Location": "https://example.invalid/"}), "HTTP 302"),
+            (http_response(200, b"x" * (CAPTURE_LIMIT + 1)), "capture limit"),
+        ]:
+            with patch.dict(os.environ, {"FYERS_APP_ID": "id", "FYERS_ACCESS_TOKEN": "token"}), \
+                    patch("requests.adapters.HTTPAdapter.send", return_value=response) as send:
+                with self.assertRaisesRegex(HistoryError, reason):
+                    fetch_history(QUERY)
+                send.assert_called_once()
+                self.assertTrue(response.raw.closed)
+
+    def test_sdk_capture_preserves_malformed_or_ambiguous_success_for_quarantine(self):
+        for raw in [b"invalid JSON", b'{"s":"ok","candles":[],"candles":[]}']:
+            with patch.dict(os.environ, {"FYERS_APP_ID": "id", "FYERS_ACCESS_TOKEN": "token"}), \
+                    patch("requests.adapters.HTTPAdapter.send", return_value=http_response(200, raw)):
+                receipt = self.capture(fetch_history(QUERY))
+                self.assertEqual(receipt["quality"], "rejected")
+                self.assertEqual((self.root / receipt["capture_id"] / "response.bin").read_bytes(), raw)
+
+    def test_sdk_discards_interrupted_success_even_if_received_bytes_are_valid_json(self):
+        raw = body(ROW)
+        response = http_response(200, raw, {"Content-Length": str(len(raw) + 1)})
+        with patch.dict(os.environ, {"FYERS_APP_ID": "id", "FYERS_ACCESS_TOKEN": "token"}), \
+                patch("requests.adapters.HTTPAdapter.send", return_value=response):
+            with self.assertRaisesRegex(HistoryError, "before a complete response"):
+                self.capture(fetch_history(QUERY))
+            self.assertFalse(self.root.exists())
 
     def test_history_denial_reports_only_safe_diagnostics(self):
         for status, raw, expected in [
@@ -182,18 +223,17 @@ class ArchiveTests(unittest.TestCase):
             (403, b'<html>private detail</html>', "without a recognized FYERS error code"),
             (403, b'{"s":"error","code":"private detail"}', "without a recognized FYERS error code"),
         ]:
-            stream = io.BytesIO(raw)
+            response = http_response(status, raw)
             with self.subTest(status=status, expected=expected), patch.dict(os.environ, {
                 "FYERS_APP_ID": "fixture-id", "FYERS_ACCESS_TOKEN": "fixture-token",
-            }), patch("trading.history.build_opener") as builder:
-                builder.return_value.open.side_effect = HTTPError(HISTORY_URL, status, "", {}, stream)
+            }), patch("requests.adapters.HTTPAdapter.send", return_value=response) as send:
                 with contextlib.redirect_stderr(out := io.StringIO()):
                     self.assertEqual(main(["--archive", str(self.root), "fetch-history",
                                            "NIFTY", "2026-03-09"]), 2)
                 self.assertIn(expected, out.getvalue())
                 self.assertNotIn("private detail", out.getvalue())
-                self.assertTrue(stream.closed)
-                builder.return_value.open.assert_called_once()
+                self.assertTrue(response.raw.closed)
+                send.assert_called_once()
                 self.assertFalse(self.root.exists())
 
     def test_opaque_403_support_evidence_is_allowlisted(self):
@@ -213,8 +253,7 @@ class ArchiveTests(unittest.TestCase):
                 headers["Set-Cookie"] = "private detail"
                 if media == "text/html":
                     headers["cf-mitigated"] = "challenge"
-                with HTTPError(HISTORY_URL, 403, "private detail", headers, io.BytesIO(raw)) as error:
-                    line = _http_failure(error)
+                line = _http_failure(403, headers, raw)
                 for item in expected:
                     self.assertIn(item, line)
                 self.assertIn("UTC=", line)

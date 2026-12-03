@@ -2,7 +2,7 @@
 
 **3 December 2026 · Stage 1 development in progress · Entries disabled**
 
-Authenticated FYERS history captures in the project archive: **0**. One genuine public FYERS contract-master snapshot contains **6,938** in-scope option listings. The calendar and raw/Parquet reconciliation are implemented for the first coverage check. Verified historical option quotes and MegaBull paper executions: **0**. There is no performance or profitability estimate.
+The archive contains **two verified FYERS index history captures** for 9 March 2026. NIFTY and BANKNIFTY each passed the 375-minute coverage check. One genuine public FYERS contract-master snapshot contains **6,938** in-scope option listings. Verified historical option quotes and MegaBull paper executions: **0**. There is no performance or profitability estimate.
 
 ## Initial assessment
 
@@ -48,7 +48,7 @@ Research will consume versioned datasets and emit candidates. A separate portfol
 
 ## Known limitations and remaining work
 
-- No genuine authenticated dataset or order lifecycle has passed integration testing. Underlying candles alone cannot price an option, reconstruct an executable spread, set an actual lot size or qualify a strategy.
+- Authenticated index history has been verified for one trading day. Historical option prices, executable spreads, date-specific contract lot sizes and the order lifecycle still require independent evidence.
 - Calendar coverage is limited to five reviewed cash-market dates. Intraday halts, other special sessions, later amendments, derivatives session schedules and contract changes need independent sources. Calendar agreement verifies scheduled minute coverage only.
 - Capture directories allow concurrent local writes and retain interrupted batches. Recovery of pending directories is manual. Integrity checks detect accidental changes to present captures. Detection of whole-directory deletion, externally anchored audit history, restricted deployment ACLs, automatic backup and restore testing are pending.
 - Status reads the archive to verify hashes. Benchmark a PostgreSQL-backed catalog and incremental checks before large-scale collection. Long-running collection, token renewal, cross-process rate limiting and disk monitoring are pending.
@@ -71,7 +71,7 @@ On 3 December 2026 the application downloaded the genuine public FYERS NSE deriv
 
 ## Exact next task
 
-**Capture and verify 9 March 2026 for both indices.** Use the authenticated PowerShell session or sign in again using the README helper. With the required historical-data permission and date entitlement, run both fetch commands and `verify-session`. Record each capture ID, row count, first/last timestamps, gaps, raw/Parquet comparison and any provider error category. Keep the gate open on any mismatch or unavailable entitlement. Then probe the authorized expired-F&O API for a documented historical contract and record actual fields, date coverage and missing values before designing backtests.
+**Verify one documented expired option contract through FYERS.** From the authenticated PowerShell session, use the read-only expired-F&O API to check entitlement and record the actual fields, date coverage and missing values for that contract. The underlying-index session gate for 9 March 2026 has passed.
 
 ## FYERS authentication milestone · 3 December 2026
 
@@ -86,3 +86,24 @@ The signed-in operator reported HTTP 403 for 9 March 2026. The original collecto
 The signed-in retry returned an unclassified 403. A separate credential-free comparison request from the project interpreter to the same symbol, resolution and date at 08:45:06 UTC on 3 December 2026 returned HTTP 403, media type `text/plain`, and CF-Ray `a6414b18999eb155-BLR`. There was no JSON error code or Cloudflare challenge header on that comparison. Its Ray ID belongs solely to that request. The cause of the signed-in denial is still undetermined. The next action is provider investigation of this trace and the app's history access. Resume authenticated capture after FYERS identifies the correction.
 
 The collector now includes the UTC time, bounded response classification and validated correlation metadata on unclassified denials. All 28 tests passed in the project virtual environment. The two-index session gate returned exit 1 and entries remain disabled.
+
+**FYERS authentication retry, 3 December 2026.** Confirmed the workspace uses the FYERS-only collector and removed the two stale bytecode files from the temporary provider trial. All 28 project tests passed. A fresh Windows PowerShell 5.1 sign-in completed the code exchange and the real read-only profile check. The verified credentials are process-scoped to that sign-in window. Historical candle access remains an independent open gate following the earlier 403.
+
+### FYERS SDK history collector, 3 December 2026
+
+`fetch-history` now calls the official synchronous Python method `FyersModel.history(data=...)` using `fyers-apiv3==3.3.0`. A response hook preserves the original HTTP 200 body before SDK JSON parsing. The collector applies a 15-second network timeout, rejects redirects, bounds response size and retains the existing sanitized HTTP diagnostics. The SDK and its dependencies are pinned in `requirements.lock`. [FYERS historical data](https://fyers.in/api-docs/v3/api/market-data/historical-data)
+
+All 31 automated tests passed in the project virtual environment, and `pip check` found no broken requirements. Offline tests used the installed SDK with fixtures at its network boundary and verified the prepared request, byte-for-byte archival, quarantine, interrupted reads, size limits, redirects and HTTP denials. The SDK's aiohttp dependency emitted a Python deprecation warning. The 9 March 2026 session check returned exit 1 because both index captures are missing. The workstation reported `NO TRADE`.
+
+The next task is one NIFTY history request for 9 March 2026 from the authenticated PowerShell window. This development process lacked the required credential pair for a live SDK request. If the request succeeds, inspect the minute check before fetching BANKNIFTY and verifying the session. If it returns another unclassified 403, give FYERS support the sanitized diagnostic from that specific request.
+
+### First verified two-index session, 3 December 2026
+
+An independent `verify-session 2026-03-09` run under the capture owner's Windows account exited 0. Each capture contains 375 minute starts from 09:15 through 15:29 IST. Every raw OHLCV row matched its Parquet row, with zero missing or unexpected minutes and zero archive issues.
+
+| Underlying | Verified capture ID |
+|---|---|
+| NIFTY | `1abd4816fe2cefadad7a99813158baa61b9400dc4f3116cde28a62faba851906` |
+| BANKNIFTY | `d425d92b7d45bf0fedc1819bf2e8f06dc18e7e4b796c3ce988110867508ce42d` |
+
+All 31 regression tests passed. The SDK dependency emitted its previously recorded deprecation warning. Stage 1 continues with expired-option data verification. Entries remain disabled.
