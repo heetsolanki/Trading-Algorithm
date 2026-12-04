@@ -1,8 +1,8 @@
 # Development status
 
-**3 December 2026 · Stage 1 development in progress · Entries disabled**
+**4 December 2026 · Stage 1 development in progress · Entries disabled**
 
-The archive contains **two verified FYERS index history captures** for 9 March 2026. NIFTY and BANKNIFTY each passed the 375-minute coverage check. One genuine public FYERS contract-master snapshot contains **6,938** in-scope option listings. Verified historical option quotes and MegaBull paper executions: **0**. There is no performance or profitability estimate.
+The archive contains **two FYERS index captures and two aligned option captures** for 9 March 2026, plus one option capture for 26 March 2025. Each contains 375 scheduled minutes. All three option captures include open interest, implied volatility and four Greeks. March 9 open, high, low and last traded prices agree with NSE for both options. Traded quantity and final open interest disagree. One public FYERS contract-master snapshot contains 6,938 in-scope option listings. Verified historical bid/ask quotes and MegaBull paper executions: **0**. There is no performance or profitability estimate.
 
 ## Initial assessment
 
@@ -48,7 +48,7 @@ Research will consume versioned datasets and emit candidates. A separate portfol
 
 ## Known limitations and remaining work
 
-- Authenticated index history has been verified for one trading day. Historical option prices, executable spreads, date-specific contract lot sizes and the order lifecycle still require independent evidence.
+- Authenticated index history covers one trading day, and option candles cover one contract-day. Executable spreads, point-in-time contract specifications across the universe and the order lifecycle still require independent evidence.
 - Calendar coverage is limited to five reviewed cash-market dates. Intraday halts, other special sessions, later amendments, derivatives session schedules and contract changes need independent sources. Calendar agreement verifies scheduled minute coverage only.
 - Capture directories allow concurrent local writes and retain interrupted batches. Recovery of pending directories is manual. Integrity checks detect accidental changes to present captures. Detection of whole-directory deletion, externally anchored audit history, restricted deployment ACLs, automatic backup and restore testing are pending.
 - Status reads the archive to verify hashes. Benchmark a PostgreSQL-backed catalog and incremental checks before large-scale collection. Long-running collection, token renewal, cross-process rate limiting and disk monitoring are pending.
@@ -71,7 +71,9 @@ On 3 December 2026 the application downloaded the genuine public FYERS NSE deriv
 
 ## Exact next task
 
-**Verify one documented expired option contract through FYERS.** From the authenticated PowerShell session, use the read-only expired-F&O API to check entitlement and record the actual fields, date coverage and missing values for that contract. The underlying-index session gate for 9 March 2026 has passed.
+**Next independent task:** implement a versioned PostgreSQL audit catalog for verified capture IDs, source hashes, and reproducible replay inputs. Exercise migrations, repeat imports and rollback against a local test database. Filesystem receipts and original Parquet remain the source evidence.
+
+**Pending external evidence:** the operator emailed FYERS about minute option volume and OI and is awaiting a reply. Keep both fields unqualified. When an answer arrives, compare its units, timestamp convention and revision policy against the archived records before changing their status. Index-price replay can proceed independently.
 
 ## FYERS authentication milestone · 3 December 2026
 
@@ -107,3 +109,97 @@ An independent `verify-session 2026-03-09` run under the capture owner's Windows
 | BANKNIFTY | `d425d92b7d45bf0fedc1819bf2e8f06dc18e7e4b796c3ce988110867508ce42d` |
 
 All 31 regression tests passed. The SDK dependency emitted its previously recorded deprecation warning. Stage 1 continues with expired-option data verification. Entries remain disabled.
+
+### First verified expired-option capture, 4 December 2026
+
+Implemented `probe-expired-option` and offline `verify-expired-option` for the documented March 2025 NIFTY 23,000 call. The probe uses one SDK historical-data request for 26 March. Original response bytes and request provenance are hashed and stored separately from index candles. The verifier reproduces the report from those bytes. It checks contract identity, resolution, schema, duplicate fields, timestamps, OHLCV, and scheduled minute coverage. The report retains provider column names and counts null OI and Greek values by field. [FYERS expired F&O data](https://fyers.in/api-docs/v3/api/market-data/expired-fo-data/get-expired-fo-data/)
+
+All 35 automated tests passed. Offline tests exercised the installed SDK's prepared GET, capture and replay, tampering, partial and empty responses, null fields, invalid rows and the missing-credentials guard. The dependency's previously noted deprecation warning persists.
+
+The authenticated operator obtained capture `b03a2ad352eaadedd0844b56a8426b60c283cead3d34846a1e7537d5cce74bb7`. A separate offline invocation under the capture owner's Windows account verified raw SHA-256 `36c8fd57c3a4dd59b882ea60ff121bc5d75c0bbe443a21cec9362178be773b7b` and reproduced the receipt with exit 0. FYERS returned schema version 1, with 375 one-minute candles starting at 09:15 through 15:29 IST. No missing or unexpected minutes were found. All six optional columns (open interest, implied volatility, delta, gamma, theta and vega) had zero nulls. FYERS marked Greek observations as of candle close. This establishes historical access for the sampled contract and date. Bid/ask, market depth, cross-date coverage and backtest eligibility remain unverified. Stage 1 is open and entries are disabled.
+
+The exchange specified a 75-unit NIFTY market lot for this March 2025 expiry. The corrected transition schedule explicitly covers 27 March 2025. This lot size is dated exchange evidence, stored separately from the FYERS candle response. [NSE contract-size revision](https://nsearchives.nseindia.com/content/circulars/FAOP64625.pdf) · [NSE corrected transition schedule](https://nsearchives.nseindia.com/content/circulars/FAOP64672.pdf)
+
+### Option Parquet verification, 4 December 2026
+
+Created the v1 option Parquet projection from the verified FYERS raw capture. Its SHA-256 is `48388bf77b774ad3ad4cf92c1f05eed91de1468a415e8721493b9a250c642824`. All 375 rows, decimal fields, timestamps and provenance matched the expected projection when read back from disk. The file records both UTC minute start and earliest modeled availability at candle close. Actual publication or delivery delay is unknown. The projection handles this reviewed contract-day and schema.
+
+All 35 automated tests passed after adding projection creation, idempotent re-verification, null preservation, decimal precision and tamper checks. A changed Parquet column failed verification even with a matching replacement checksum. Later stages remain closed.
+
+### Dated NSE listings and FYERS cross-check, 4 December 2026
+
+Downloaded the exchange's contract master and final F&O bhavcopy for 9 March 2026 and pinned their original compressed bytes. The contract master contains some rows with a 10 March start date. The verifier takes the dated daily-report rows as its membership evidence and checks identity, start date, expiry, strike, side and lot size against the master. It retains zero-transaction entries. [NSE master](https://nsearchives.nseindia.com/content/fo/NSE_FO_contract_09032026.csv.gz) · [NSE final bhavcopy](https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_20260309_F_0000.csv.zip)
+
+| Underlying | NSE session records | With trades | Matched call | Expiry | Lot |
+|---|---:|---:|---|---|---:|
+| NIFTY | 2,082 | 1,172 | `NSE:NIFTY2631024000CE` | 10 March 2026 | 65 |
+| BANKNIFTY | 1,084 | 493 | `NSE:BANKNIFTY26MAR56000CE` | 30 March 2026 | 30 |
+
+The signed-in FYERS discovery run archived four responses. A separate offline replay of capture `4defbc35c59fb4b1eb23c6a709744b57162db0856119bd8b22af12a266464def` passed. The NIFTY expiry returned 498 option symbols, including all 252 in the NSE daily report for that expiry. BANKNIFTY returned 866, including all 342 for its sampled expiry. The 246 and 524 additional FYERS symbols respectively have no membership evidence from this session report.
+
+All 3,166 dated NSE records were published in an NSE-only Parquet file and reconciled row by row with the exchange files. Parquet SHA-256 is `a7ff569d81c6e1d72cbdf9bdaf7a6bcae0774c7547eddbd1fd6f4602bacdaa68`. All 38 automated tests passed. Coverage includes wrong-day and future-start rejection, lot/strike and identity mismatches, malformed and duplicate discovery responses, the four SDK routes/calls, offline replay, tampering, and the dated projection. The existing SDK deprecation warning persists. Market-open eligibility, intraday option coverage, bid/ask spreads and execution quality are still unverified. Stage 1 remains in `NO TRADE`.
+
+### Option and index minute alignment, 4 December 2026
+
+Implemented `capture-option-session` and offline `verify-option-session` for the two 9 March calls. The collector revalidates the FYERS/NSE listing receipt and both index captures, preserves each option response separately, and reuses previous captures after an interruption. The verifier reports unpaired timestamps and nullable fields. A complete pair is joined by UTC minute start and written to versioned Parquet with both original capture IDs, raw hashes, the discovery ID and earliest modeled candle-close availability.
+
+The signed-in shell obtained both FYERS option histories. A separate offline verification of the owner-protected files returned exit 0. Each pair contained 375 matched UTC minute starts, no missing or unexpected timestamps and zero nulls in the requested optional columns. FYERS reported candle-close Greeks. Raw-to-Parquet reconciliation passed for each option and paired projection.
+
+| Call | Option capture ID | Paired Parquet SHA-256 |
+|---|---|---|
+| NIFTY 24,000 CE | `f928bb8522c857a85136bada76af7c6ea1d08f208411d1d48d291d89612ab2b3` | `82f727a2600ee23e8f6acb70a89c583247f2a9439d6c61323130a3da041096e0` |
+| BANKNIFTY 56,000 CE | `e6500642badddddb0ccf44985f9e7e322b1f97997c3261f71f57b796b73714ca` | `e69fc62003ebae350280d9a4c3e740209b657751e9e0594a7356821fb702785b` |
+
+### Independent session totals, 4 December 2026
+
+`verify-option-day` rechecked the aligned captures and the NSE final bhavcopy. It returned exit 1. Both calls matched on open, high, low and last traded price. The following are original FYERS minute aggregates and NSE final values, with NSE traded contracts multiplied by the dated lot size.
+
+| Call | FYERS summed quantity | NSE quantity | FYERS final minute OI | NSE final OI |
+|---|---:|---:|---:|---:|
+| NIFTY 24,000 CE | 340,900,583 | 340,900,560 | 4,941,690 | 4,390,815 |
+| BANKNIFTY 56,000 CE | 2,281,375 | 2,281,350 | 387,990 | 386,700 |
+
+Ten NIFTY and fifteen BANKNIFTY minute quantities were not multiples of the dated lot sizes. Neither option reached the exchange's final OI in any observed minute. The cause is unverified. The independent comparison preserves all source values and excludes the official closing price from the last-trade check. Actual arrival latency, bid/ask, executable spread and fill quality remain unverified.
+
+All 42 automated tests passed, including resume after interrupted collection and provider denial, offline reproduction, tamper detection, null preservation, mismatched minute keys, dated volume units and last-price comparisons. The SDK deprecation warning persists. Stage 1 and `NO TRADE` remain in effect.
+
+### FYERS daily-resolution cross-check, 4 December 2026
+
+The signed-in shell acquired the two FYERS daily candles with OI via the official SDK. Each HTTP response and its request metadata have an independent immutable receipt. Separate offline verification returned `both_daily_observed=true`. FYERS daily open, high, low, official close, quantity and OI agreed exactly with the final NSE report for both calls. FYERS minute open, high, low and last trade also agreed with the corresponding exchange fields. Minute volume and final minute OI disagreed with both daily sources; `verify-daily-options` returned exit 1.
+
+| Contract | Daily FYERS capture ID | Minute quantity minus daily | Final minute OI minus daily |
+|---|---|---:|---:|
+| NIFTY 24,000 CE | `c315aa95b72055d6867bd3e64b0cdd652b15e6a15fd1d15ccdc66409984ae0bc` | +23 | +550,875 |
+| BANKNIFTY 56,000 CE | `b6cf351a67b37060947f8f14757d21b526628721fc0f8dae33eee0b968032b77` | +25 | +1,290 |
+
+FYERS describes candle volume as traded quantity and provides OI per candle. The reviewed documentation does not specify a cutoff or revision process sufficient to explain these historical minute values. No daily values were redistributed across minutes. Keep the original series, separate price definitions and source hashes available for independent investigation. [FYERS expired-option fields](https://fyers.in/api-docs/v3/api/market-data/expired-fo-data/get-expired-fo-data/)
+
+All 44 automated tests passed. The added tests cover SDK daily request parameters, one-row and Indian-date validation, null OI, offline replay, comparison with both close definitions and preservation of mismatches. Stage 1 remains open and the workstation remains in `NO TRADE` mode.
+
+### Minute volume and OI evidence, 4 December 2026
+
+Archived the 6 March NSE final F&O bhavcopy (SHA-256 `925bcb068f8edcce4752913f1ff1be9a1c3f522cfd2b923f06abc73cf64d4a28`). Instrument identities and lot sizes agree across both sessions. For both calls the March 6 final OI plus the March 9 published OI change equals the March 9 final OI. The opening FYERS minute exactly matches the March 6 final OI. [6 March exchange data](https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_20260306_F_0000.csv.zip) · [9 March exchange data](https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_20260309_F_0000.csv.zip)
+
+| Call | Opening OI | Observed OI changes | Minutes between consecutive changes | Last changed candle start (IST) | Non-lot volumes |
+|---|---:|---:|---|---|---:|
+| NIFTY 24,000 CE | 587,665 | 125 | 123 intervals of 3 minutes, 1 of 4 | 15:29 | 10 |
+| BANKNIFTY 56,000 CE | 66,870 | 124 | 2 intervals of 2 minutes, 117 of 3, 4 of 4 | 15:27 | 15 |
+
+FYERS describes a three-minute update cadence for its live option-chain and market-depth APIs. The expired-option endpoint defines volume as traded quantity and supplies OI stored for the candle. The observed cadence is broadly consistent with the live description. The documentation reviewed does not establish the historical observation cutoff, publication time, corrections, or a conversion explaining non-lot quantities. NSE specifies timestamped intraday F&O market and OI feed products. No independent March 9 intraday records were obtained in this increment. [FYERS live OI guidance](https://fyers.in/community/t/option-chain-data/21655) · [FYERS expired-option fields](https://fyers.in/api-docs/v3/api/market-data/expired-fo-data/get-expired-fo-data/) · [NSE F&O snapshot specification](https://nsearchives.nseindia.com/web/mediaattachment/2026-01/Snapshot_15_FAO_v15_20260105111657.pdf) · [NSE historical trade data](https://betanseapi.nseindia.com/static/market-data/eod-historical-data-subscription)
+
+`inspect-option-minutes` reproduced the discrepancies offline and returned exit 1. All 45 automated tests passed, including timestamped volume residues, exclusion of missing OI observations from cadence comparisons, and rejection of prior-session identity or OI-change mismatches. Minute volume and OI remain unqualified for replay; Stage 1 remains in `NO TRADE`.
+
+#### FYERS support request (awaiting reply)
+
+We are reconciling expired NSE option candles from `GET /data/history/fno/expired/historical-data` for 9 March 2026, using resolutions `1` and `1D` with `include_oi=1`. All 375 minute timestamps are present for each option. Daily volume and OI agree with the NSE final bhavcopy.
+
+1. How is the minute volume calculated, and what can produce quantities outside whole market lots? At the 09:15 IST candle start, `NSE:NIFTY2631024000CE` has 2,832,640 units (lot 65, remainder 5) and `NSE:BANKNIFTY26MAR56000CE` has 25,773 (lot 30, remainder 3). The minute sums exceed the daily values by 23 and 25 units respectively. Are adjustments or revisions included at either resolution?
+2. Which OI snapshot and effective timestamp are assigned to each historical minute? The final NIFTY minute shows 4,941,690 against daily OI of 4,390,815, and BANKNIFTY shows 387,990 against 386,700. Both first-minute values match the prior exchange close. When does finalized OI become available, and can the historical minute OI be revised afterward?
+
+### Offline index-price replay, 4 December 2026
+
+Implemented `replay-index-prices` with DuckDB 2.0.1 and pinned it in the Windows runtime lock. The CLI reads checked index Parquet bytes, restricts inputs to index OHLC, and orders events by modeled candle-close time and symbol. Each result identifies the source receipts, raw and Parquet hashes, calendar version, chosen timeframe and cutoff. Duplicate equivalent receipts contribute one series. Archive integrity problems, conflicting versions, incomplete session grids or timestamps without a UTC offset stop replay.
+
+The real 9 March archive returned zero events at 09:15:59.999999 IST and one event per index at 09:16:00. At 15:30 the counts across both indices were 750 one-minute, 250 three-minute, 150 five-minute, 50 fifteen-minute and 24 thirty-minute bars. The last complete thirty-minute bar ended at 15:15. Every run reported `NO TRADE`.
+
+All 50 automated tests passed, and `pip check` found no broken dependencies. New tests check cutoff precision, offset conversion, deterministic ordering, exact decimal OHLC aggregation, source IDs, duplicate suppression, archive rejection, incomplete windows and invariance of earlier events after a future price change. The SDK's previous deprecation warning persists. Coverage is limited to one genuine index session. Session admission is retrospective and close-time availability is modeled. Strategy evaluation, fills, replay catalog persistence and PostgreSQL migration/recovery validation remain open.

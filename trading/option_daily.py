@@ -1,0 +1,164 @@
+"""Compare aligned FYERS minute candles with the separately archived NSE final bhavcopy."""
+
+import csv
+import io
+import zipfile
+from collections import Counter
+from datetime import datetime
+from decimal import Decimal
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from .alignment import option_session, session_option_capture
+from .archive import digest
+from .history import IST
+from .listings import BHAV, DAY, NSE_HASHES, SAMPLES
+
+PRIOR_DAY = "2026-03-06"
+PRIOR_BHAV = "BhavCopy_NSE_FO_0_0_0_20260306_F_0000.csv.zip"
+PRIOR_SHA256 = "925bcb068f8edcce4752913f1ff1be9a1c3f522cfd2b923f06abc73cf64d4a28"
+
+
+def compare_day(table, row):
+    # Compare the final traded price. NSE also publishes a distinct official close.
+    last_oi = table["option_open_interest"][-1].as_py()
+    volume = int(row["TtlTradgVol"])
+    lot = int(row["NewBrdLotQty"])
+    quantities = table["option_volume"].to_pylist()
+    open_interest = table["option_open_interest"].to_pylist()
+    exchange_oi = int(row["OpnIntrst"])
+    checks = {
+        "open": (table["option_open"][0].as_py(), Decimal(row["OpnPric"])),
+        "high": (max(table["option_high"].to_pylist()), Decimal(row["HghPric"])),
+        "low": (min(table["option_low"].to_pylist()), Decimal(row["LwPric"])),
+        "last": (table["option_close"][-1].as_py(), Decimal(row["LastPric"])),
+        "quantity": (sum(quantities), volume * lot),
+        "open_interest": (last_oi, exchange_oi),
+    }
+    comparisons = {field: dict(fyers=str(fyers) if fyers is not None else None, nse=str(nse),
+                               matches=fyers == nse) for field, (fyers, nse) in checks.items()}
+    return dict(all_match=all(v["matches"] for v in comparisons.values()), fields=comparisons,
+                nse_official_close=row["ClsPric"], nse_volume_contracts=volume, lot_size=lot,
+                fyers_minutes_with_non_lot_quantity=sum(q % lot != 0 for q in quantities),
+                fyers_minutes_at_nse_final_oi=open_interest.count(exchange_oi),
+                fyers_oi_null_minutes=open_interest.count(None))
+
+
+def _exchange_rows(listing_root, filename, checksum, day, pairs):
+    compressed = (listing_root / filename).read_bytes()
+    if digest(compressed) != checksum:
+        raise ValueError("Daily NSE file checksum mismatch")
+    rows = {}
+    with zipfile.ZipFile(io.BytesIO(compressed)) as bundle, bundle.open(filename.removesuffix(".zip")) as data:
+        for row in csv.DictReader(io.TextIOWrapper(data, encoding="utf-8-sig", newline=""), strict=True):
+            symbol = "NSE:" + row["FinInstrmNm"]
+            if symbol not in pairs:
+                continue
+            if symbol in rows or (row["TradDt"], row["BizDt"], row["Src"], row["Sgmt"], row["FinInstrmTp"]) != (
+                    day, day, "NSE", "FO", "IDO"):
+                raise ValueError("Ambiguous NSE row for daily option reconciliation")
+            rows[symbol] = row
+    if rows.keys() != pairs.keys():
+        raise ValueError("Missing NSE sample in daily comparison")
+    return rows
+
+
+def minute_evidence(table, row, prior):
+    identity = ("FinInstrmId", "TckrSymb", "FininstrmActlXpryDt", "StrkPric", "OptnTp", "NewBrdLotQty")
+    if any(prior[key] != row[key] for key in identity):
+        raise ValueError("Contract identity or lot size changed between exchange sessions")
+    lot = int(row["NewBrdLotQty"])
+    previous, final = int(prior["OpnIntrst"]), int(row["OpnIntrst"])
+    if final - previous != int(row["ChngInOpnIntrst"]):
+        raise ValueError("Prior-session OI disagrees with the exchange daily change")
+    # Convert epoch milliseconds directly, independent of optional Arrow timezone packages.
+    starts = [datetime.fromtimestamp(ms // 1000, IST) for ms in table["start_utc"].cast(pa.int64()).to_pylist()]
+    quantities = table["option_volume"].to_pylist()
+    oi = table["option_open_interest"].to_pylist()
+    anomalies = [dict(start_ist=t.isoformat(), quantity=q, remainder_units=q % lot)
+                 for t, q in zip(starts, quantities) if q % lot]
+    # A changed adjacent observation is evidence of a value change, not of feed delivery time.
+    changes = [i for i in range(1, len(oi)) if None not in (oi[i-1], oi[i]) and oi[i-1] != oi[i]]
+    intervals = Counter(int((starts[b] - starts[a]).total_seconds() // 60)
+                        for a, b in zip(changes, changes[1:]) if None not in oi[a:b+1])
+    return dict(volume_non_lot_minutes=anomalies, lot_size=lot,
+                prior_session=PRIOR_DAY, nse_prior_oi=previous, nse_final_oi=final,
+                nse_change_oi=int(row["ChngInOpnIntrst"]), fyers_first_oi=oi[0], fyers_last_oi=oi[-1],
+                first_oi_matches_prior=oi[0] == previous if oi[0] is not None else None,
+                observed_oi_changes=len(changes), oi_change_interval_minutes=dict(sorted(intervals.items())),
+                last_observed_oi_change_ist=starts[changes[-1]].isoformat() if changes else None,
+                oi_null_minutes=oi.count(None))
+
+
+def reconcile_day(index_root, option_root, listing_root, *, inspect_minutes=False):
+    session = option_session(index_root, option_root, listing_root, capture=False)
+    if not session["both_aligned"]:
+        raise ValueError("Daily comparison requires two verified, aligned option sessions")
+    pairs = {pair["option_symbol"]: pair for pair in session["pairs"].values()}
+    current = _exchange_rows(listing_root, BHAV, NSE_HASHES[BHAV], DAY, pairs)
+    prior = _exchange_rows(listing_root, PRIOR_BHAV, PRIOR_SHA256, PRIOR_DAY, pairs) if inspect_minutes else {}
+    results = {}
+    for symbol, pair in pairs.items():
+        file = pair["paired_parquet"]
+        raw = Path(file["path"]).read_bytes()
+        if digest(raw) != file["parquet_sha256"]:
+            raise ValueError("Aligned projection changed before daily verification")
+        table = pq.ParquetFile(pa.BufferReader(raw)).read()
+        row = current[symbol]
+        results[symbol] = dict(option_capture_id=pair["option_capture_id"],
+                               paired_parquet_sha256=file["parquet_sha256"], **compare_day(table, row))
+        if inspect_minutes:
+            results[symbol]["minute_evidence"] = minute_evidence(table, row, prior[symbol])
+    provenance = dict(prior_nse_sha256=PRIOR_SHA256) if inspect_minutes else {}
+    return dict(session=DAY, listing_capture_id=session["listing_capture_id"], nse_sha256=NSE_HASHES[BHAV], **provenance,
+                options=results, all_match=all(r["all_match"] for r in results.values()), decision="NO TRADE")
+
+
+def _compare_resolutions(minute, daily):
+    comparisons = {}
+    for key in ("open", "high", "low", "quantity", "open_interest"):
+        field = minute["fields"][key]
+        value = daily[key]
+        comparisons[key] = dict(fyers_daily=value, fyers_minutes=field["fyers"], nse_final=field["nse"],
+                                daily_matches_minutes=value is not None and field["fyers"] is not None
+                                and Decimal(value) == Decimal(field["fyers"]),
+                                daily_matches_nse=value is not None and Decimal(value) == Decimal(field["nse"]))
+    close = Decimal(daily["close"])
+    last = minute["fields"]["last"]
+    return dict(fields=comparisons, close=dict(fyers_daily=daily["close"], fyers_minute_last=last["fyers"],
+                nse_last=last["nse"], nse_official_close=minute["nse_official_close"],
+                matches_minute_last=close == Decimal(last["fyers"]), matches_nse_last=close == Decimal(last["nse"]),
+                matches_nse_official_close=close == Decimal(minute["nse_official_close"])))
+
+
+def check_daily_source(index_root, option_root, listing_root, *, capture):
+    baseline = reconcile_day(index_root, option_root, listing_root)
+    results = {}
+    listing_id = baseline["listing_capture_id"]
+    for name, exchange_symbol in SAMPLES.items():
+        symbol = "NSE:" + exchange_symbol
+        minute = baseline["options"][symbol]
+        folder = option_root / "daily" / listing_id / name
+        evidence = session_option_capture(folder, symbol, capture, resolution="1D")
+        result = dict(minute_capture_id=minute["option_capture_id"], comparable=False)
+        results[symbol] = result
+        if evidence is None:
+            result["status"] = "missing capture"
+            continue
+        receipt, _ = evidence
+        daily = receipt["report"]
+        result.update(daily_capture_id=receipt["capture_id"], daily_raw_sha256=receipt["raw_sha256"],
+                      status=daily["quality"], daily_report=daily)
+        if daily["quality"] == "provider_error":
+            capture = False
+        if daily["quality"] in ("observed", "partial"):
+            result.update(_compare_resolutions(minute, daily), comparable=daily["quality"] == "observed")
+    compared = all(r["comparable"] for r in results.values())
+    agree = compared and baseline["all_match"] and all(
+        all(field["daily_matches_minutes"] and field["daily_matches_nse"] for field in r["fields"].values())
+        and (r["close"]["matches_nse_last"] or r["close"]["matches_nse_official_close"])
+        for r in results.values())
+    return dict(session=DAY, listing_capture_id=listing_id, nse_sha256=baseline["nse_sha256"],
+                both_daily_observed=compared, comparable_fields_agree=agree, options=results, decision="NO TRADE")

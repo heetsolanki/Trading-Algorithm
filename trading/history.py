@@ -50,7 +50,7 @@ class _RejectRedirect(HTTPRedirectHandler):
         return None  # Never forward the Authorization header.
 
 
-def _http_failure(status, headers, raw) -> str:
+def _http_failure(status, headers, raw, endpoint="/data/history") -> str:
     message = f"FYERS returned HTTP {status}"
     if status not in (401, 403):
         return message
@@ -84,17 +84,32 @@ def _http_failure(status, headers, raw) -> str:
         if headers.get("cf-mitigated") == "challenge":
             evidence.append("Cloudflare challenge indicated")
         return (f"{message} without a recognized FYERS error code. "
-                f"GET /data/history ({', '.join(evidence)}). Give this diagnostic to FYERS support.")
+                f"GET {endpoint} ({', '.join(evidence)}). Give this diagnostic to FYERS support.")
     message += f" (FYERS code {code})."
     if code in (-8, -15, -16, -17):
         return f"{message} Sign in again with the same Non-Trading App."
     if code == -403:
+        if endpoint != "/data/history":
+            return f"{message} Check expired F&O historical-data access for this app and account."
         return (f"{message} Check Historical Data under the Non-Trading App's Market Data permissions. "
                 "After a permission change, sign in again to issue a fresh token.")
     return message
 
 
 def fetch_history(query: HistoryRequest) -> bytes:
+    return fetch_sdk_history(query.parameters(), method="history")
+
+
+SDK_PATHS = {
+    "history": "/data/history",
+    "fno_historical_data": "/data/history/fno/expired/historical-data",
+    "expiry_dates": "/data/history/fno/expired/expiry-dates",
+    "history_underlying_symbols": "/data/history/fno/expired/underlying-symbols",
+}
+
+
+def fetch_sdk_history(parameters, *, method: str) -> bytes:
+    endpoint = SDK_PATHS[method]  # Only the four read-only SDK methods above are reachable.
     app_id = os.environ.get("FYERS_APP_ID", "").strip()
     token = os.environ.get("FYERS_ACCESS_TOKEN", "").strip()
     if not app_id or not token:
@@ -129,10 +144,10 @@ def fetch_history(query: HistoryRequest) -> bytes:
                         break
             except (OSError, RequestException):
                 if status != 200:
-                    failure = _http_failure(status, response.headers, None)
+                    failure = _http_failure(status, response.headers, None, endpoint)
                 raise HistoryError(failure) from None
             if status != 200:
-                failure = _http_failure(status, response.headers, bytes(data))
+                failure = _http_failure(status, response.headers, bytes(data), endpoint)
                 raise HistoryError(failure)
             if len(data) > limit:
                 failure = "FYERS response exceeded the single-day capture limit"
@@ -145,7 +160,7 @@ def fetch_history(query: HistoryRequest) -> bytes:
     with client.service.session as session:
         session.get = partial(session.get, timeout=15, allow_redirects=False, stream=True)
         session.hooks["response"].append(capture)
-        client.history(data=query.parameters())
+        getattr(client, method)(data=parameters)
     # The SDK converts transport exceptions to dictionaries, including hook failures.
     if body is None:
         raise HistoryError(failure)
@@ -166,7 +181,7 @@ def _price(value):
         raise HistoryError("non-numeric price")
     price = Decimal(value)
     if not price.is_finite() or price <= 0 or price.adjusted() >= 18:
-        raise HistoryError("invalid index price")
+        raise HistoryError("invalid candle price")
     if price.as_tuple().exponent < -8:
         raise HistoryError("price exceeds supported precision")
     return price
@@ -182,13 +197,16 @@ def decode_history(body: bytes, query: HistoryRequest):
         raise HistoryError("provider did not report success")
     if "code" in payload and payload["code"] != 200:
         raise HistoryError("provider status and code disagree")
-    rows = payload.get("candles")
+    return decode_minute_rows(payload.get("candles"), query.day)
+
+
+def decode_minute_rows(rows, day):
     if not isinstance(rows, list):
         raise HistoryError("missing candle array")
     if len(rows) > 1440:
         raise HistoryError("too many minute candles for one civil date")
     records, gaps = [], []
-    start = int(datetime.combine(query.day, datetime.min.time(), IST).timestamp())
+    start = int(datetime.combine(day, datetime.min.time(), IST).timestamp())
     previous = None
     for row in rows:
         if not isinstance(row, list) or len(row) != 6:

@@ -27,6 +27,35 @@ def _write(path: Path, data: bytes):
         os.fsync(stream.fileno())
 
 
+def publish_projection(folder: Path, filename: str, expected: pa.Table):
+    parent = folder.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    if not folder.exists():
+        with tempfile.TemporaryDirectory(dir=parent, prefix=".pending-") as temp:
+            stage = Path(temp) / "capture"
+            stage.mkdir()
+            sink = pa.BufferOutputStream()
+            pq.write_table(expected, sink)
+            contents = sink.getvalue().to_pybytes()
+            _write(stage / filename, contents)
+            _write(stage / "sha256.txt", digest(contents).encode("ascii"))
+            try:
+                stage.rename(folder)
+            except OSError:
+                if not folder.is_dir():
+                    raise
+                # A concurrent invocation may have published first. Verify its files below.
+    path = folder / filename
+    contents = path.read_bytes()
+    parquet_hash = digest(contents)
+    if (folder / "sha256.txt").read_bytes() != parquet_hash.encode("ascii"):
+        raise ValueError("Parquet checksum mismatch")
+    stored = pq.ParquetFile(pa.BufferReader(contents)).read()
+    if not stored.equals(expected, check_metadata=True):
+        raise ValueError("Parquet values, schema or provenance disagree with the raw capture")
+    return dict(parquet_sha256=parquet_hash, path=str(path), rows=stored.num_rows, raw_parquet_match=True)
+
+
 def save_capture(root: Path, query: HistoryRequest, body: bytes) -> dict:
     received = datetime.now(timezone.utc).isoformat()
     root.mkdir(parents=True, exist_ok=True)
