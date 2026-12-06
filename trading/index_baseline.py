@@ -1,6 +1,7 @@
 """Expanding-session reference forecasts on verified, matured index research rows."""
 
 from collections import defaultdict
+from datetime import datetime
 from decimal import Decimal, localcontext
 
 from .archive import json_digest
@@ -8,7 +9,16 @@ from .history import SYMBOLS
 from .index_features import CALCULATION, fraction_text
 
 
-def index_baseline(research):
+def _non_overlapping_rows(rows):
+    previous_end = None
+    for row in rows:
+        anchor = datetime.fromisoformat(row["anchor_available_at_utc"])
+        if previous_end is None or anchor >= previous_end:
+            yield row
+            previous_end = datetime.fromisoformat(row["outcome_available_at_utc"])
+
+
+def index_baseline(research, *, non_overlapping=False):
     by_session = defaultdict(list)
     for row in research["rows"]:
         by_session[row["session"]].append(row)
@@ -27,7 +37,8 @@ def index_baseline(research):
             by_symbol = {}
             for symbol in SYMBOLS.values():
                 rows = [r for r in daily_rows if r["symbol"] == symbol]
-                outcomes = [Decimal(r["realized_return"]) for r in rows]
+                selected = list(_non_overlapping_rows(rows)) if non_overlapping else rows
+                outcomes = [Decimal(r["realized_return"]) for r in selected]
                 forecast = fraction_text(totals[symbol] / counts[symbol]) if counts[symbol] else None
                 mean_mae = zero_mae = None
                 if forecast is not None and outcomes:
@@ -36,16 +47,20 @@ def index_baseline(research):
                     zero_mae = fraction_text(sum(abs(y) for y in outcomes) / len(outcomes))
                     scored_rows += len(outcomes)
                 by_symbol[symbol] = dict(training_rows=counts[symbol], training_through_utc=last_maturity[symbol],
-                                         mean_forecast=forecast, eligible_outcomes=len(outcomes),
+                                         mean_forecast=forecast, eligible_outcomes=len(rows),
                                          mean_forecast_mae=mean_mae, zero_forecast_mae=zero_mae)
+                if non_overlapping:
+                    intervals = [(r["anchor_available_at_utc"], r["outcome_available_at_utc"]) for r in selected]
+                    by_symbol[symbol].update(selected_outcomes=len(selected), intervals_sha256=json_digest(intervals))
                 # Incorporate this symbol's outcomes only after scoring its entire session.
                 if rows:
-                    totals[symbol] += sum(outcomes)
+                    totals[symbol] += sum(Decimal(r["realized_return"]) for r in rows)
                     counts[symbol] += len(rows)
                     last_maturity[symbol] = rows[-1]["outcome_available_at_utc"]
             folds.append(dict(session=day, replay_id=session["replay_id"], rows_sha256=json_digest(daily_rows),
                               symbols=by_symbol))
-    return dict(format_version=1, source=research["source"], sessions=research["sessions"],
+    sampling = {"evaluation_sampling": "first eligible anchor, then next anchor at or after prior maturity"} if non_overlapping else {}
+    return dict(format_version=1, source=research["source"], sessions=research["sessions"], **sampling,
                 as_of_utc=research["as_of_utc"], availability=research["availability"],
                 bar_minutes=research["bar_minutes"], window_bars=research["window_bars"],
                 horizon_minutes=research["horizon_minutes"], research_rows_sha256=research["rows_sha256"],

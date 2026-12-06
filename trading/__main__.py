@@ -70,7 +70,8 @@ def main(argv=None):
     research.add_argument("--horizon-minutes", required=True, type=int)
     research.add_argument("--window-bars", required=True, type=int)
     commands.add_parser("index-research-rows", parents=[research], help="Pair historical anchor features with matured returns")
-    commands.add_parser("index-baseline", parents=[research], help="Score fixed index return references on later sessions")
+    baseline = commands.add_parser("index-baseline", parents=[research], help="Score fixed index return references on later sessions")
+    baseline.add_argument("--non-overlapping", action="store_true", help="Score from the first eligible anchor at disjoint intervals within each session")
     commands.add_parser("reconcile-index-archive", help="Compare every index capture with the local PostgreSQL catalog")
     register = commands.add_parser("register-index-capture", help="Register one verified index receipt by capture ID")
     register.add_argument("capture_id")
@@ -122,7 +123,7 @@ def main(argv=None):
                 result = index_research_rows(result, args.window_bars, args.horizon_minutes)
                 if args.command == "index-baseline":
                     from .index_baseline import index_baseline
-                    result = index_baseline(result)
+                    result = index_baseline(result, non_overlapping=args.non_overlapping)
             elif args.command == "index-outcomes":
                 from .index_outcomes import realized_index_returns
                 result = realized_index_returns(result, args.horizon_minutes)

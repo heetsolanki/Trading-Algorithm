@@ -312,7 +312,7 @@ $tuesday = 'a0cf6dfc3b8542461ebe703dd1aa44e84965ebfabe033747567c46a6853bb74d'
 
 The March 10 fold uses 900 earlier observations and scores 300 outcomes per index. The earlier three folds reproduce the March 9 checksum.
 
-## Capture the March 11–13 development sessions
+## Reproduce the March 11–13 development results
 
 The March 11–13 captures are complete. To repeat the forecast check offline in the catalog shell, use the earlier four pins and append the three session-close pins.
 
@@ -323,6 +323,10 @@ $week = @($thursday, $friday, $monday, $tuesday,
     '669992bac68bddf3d91d5de31836ec503f9c62ffe794b015b860aa3fcaf4d171')
 .\.venv\Scripts\python.exe -m trading index-baseline @week --window-bars 15 --horizon-minutes 60 --as-of 2026-03-13T15:30:00+05:30
 ```
+
+Append `--non-overlapping` to score only the first eligible anchor in each session and subsequent anchors at or after the preceding outcome close. This yields five hourly windows per index per evaluation session. The forecast still uses every eligible training row on earlier dates. The output includes selected counts and a timestamp-pair digest per index.
+
+### Repeat the capture batch
 
 From the repository root in the same private PowerShell window used for March 10, run:
 

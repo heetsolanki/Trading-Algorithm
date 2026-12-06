@@ -71,7 +71,7 @@ On 3 December 2026 the application downloaded the genuine public FYERS NSE deriv
 
 ## Exact next task
 
-Check sensitivity to overlapping evaluation outcomes across the seven development sessions. Freeze the existing training sets and forecasts. Within each index and session, start at the first eligible anchor and take the next anchor at or after the preceding outcome close. Reproduce the selected intervals and both errors from raw closes and check cutoff behavior. Keep the original every-minute evaluation as the primary result. Reserve separate, unseen dates for final holdout evaluation.
+Before fitting a feature-based forecast, record a reproducible development experiment specification (master plan §§8.3 and 11). Pin the seven development sessions, the anchor-time feature, the forecast rule, the two existing references, the horizon, both evaluation sampling rules and the error measure. Test that the training set excludes the evaluation session and that final-holdout inputs cannot enter development runs. All seven dates are already inspected. New FYERS captures are unnecessary for this engineering step.
 
 **Pending external evidence:** the operator emailed FYERS about minute option volume and OI and is awaiting a reply. Keep both fields unqualified. When an answer arrives, compare its units, timestamp convention and revision policy against the archived records before changing their status. Index-price replay can proceed independently.
 
@@ -441,3 +441,18 @@ Mean absolute error in basis points of index return, with the predetermined 15-b
 | 13 | 1,800 | 29.04 | 28.69 | 29.60 | 30.25 |
 
 Each comparison used 300 matured outcomes per index and day. Zero had lower error in four of the six comparisons. Seven dates produced 3,600 scored outcomes across six evaluation sessions. An independent rational-arithmetic check of the original closes reproduced all forecasts and errors. The ordered fold digest was `656885775e761282d17dccf9d8dfb4833eb7b7577a4d57f3a810025720a81b53`. All 86 distinct tests passed across the PostgreSQL and protected-archive runs. All dates remain development data.
+
+### Non-overlapping outcome sensitivity, 6 December 2026
+
+`index-baseline --non-overlapping` starts each index and session at its first eligible anchor and accepts the next anchor at or after the preceding outcome close. Each of the six evaluation sessions supplied five hourly windows per index, giving 60 scored outcomes across both indices. Training still used all eligible outcomes from earlier sessions. The primary and sensitivity runs reproduced the same research-row SHA-256 and forecasts.
+
+| March session | NIFTY prior mean | NIFTY zero | BANKNIFTY prior mean | BANKNIFTY zero |
+|---|---:|---:|---:|---:|
+| 6 | 16.52 | 7.46 | 12.41 | 12.05 |
+| 9 | 12.90 | 12.45 | 29.47 | 31.34 |
+| 10 | 17.99 | 20.21 | 28.63 | 28.28 |
+| 11 | 30.13 | 23.50 | 26.19 | 23.66 |
+| 12 | 18.44 | 19.00 | 23.94 | 21.87 |
+| 13 | 31.07 | 30.82 | 33.64 | 34.09 |
+
+Values are mean absolute errors in basis points. On March 11–13 the lower-error reference in each index/day comparison was the same under both sampling rules. Both indices observe the same market sessions, and the fixed anchor schedule samples a single starting offset. Independent raw-close calculations reproduced the intervals and errors. Cutoff checks verified the first and second hourly maturities. The sensitivity fold digest was `6ee5b2d33cfe1ea84e5c8b1b229636bdb569ad18299373198592d204e3744a8c`. All 87 distinct tests passed, including eight protected-archive checks. Forecast skill and execution profitability remain unverified. Entries stay disabled.

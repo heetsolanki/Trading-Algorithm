@@ -251,6 +251,9 @@ class ObservedFeaturesTests(unittest.TestCase):
         self.assertEqual((report["scored_rows"], report["decision"], report["entries_enabled"]),
                          (3600, "NO TRADE", False))
         self.assertEqual([f["replay_id"] for f in report["folds"]], list(pins))
+        disjoint = self.command(*args, "2026-03-13T15:30:00+05:30", "--non-overlapping")
+        self.assertEqual(disjoint["research_rows_sha256"], report["research_rows_sha256"])
+        self.assertEqual(disjoint["scored_rows"], 60)
         prior = {}
         for i, (pin, fold) in enumerate(zip(pins, report["folds"], strict=True)):
             for symbol, capture in self.command("verify-catalog-replay", pin)["captures"].items():
@@ -261,6 +264,16 @@ class ObservedFeaturesTests(unittest.TestCase):
                 outcomes = [round(closes[j+60] / closes[j] - 1, 12) for j in range(15, len(closes)-60)]
                 history = prior.setdefault(symbol, [])
                 metrics = fold["symbols"][symbol]
+                sampled = disjoint["folds"][i]["symbols"][symbol]
+                for key in ("training_rows", "training_through_utc", "mean_forecast", "eligible_outcomes"):
+                    self.assertEqual(sampled[key], metrics[key])
+                self.assertEqual(sampled["selected_outcomes"], 5)
+                intervals = [
+                    [datetime.fromtimestamp(candles[k][0] + 60, timezone.utc).isoformat() for k in (j, j + 60)]
+                    for j in range(15, len(closes) - 60, 60)
+                ]
+                encoded = json.dumps(intervals, separators=(",", ":")).encode()
+                self.assertEqual(sampled["intervals_sha256"], hashlib.sha256(encoded).hexdigest())
                 self.assertEqual((metrics["training_rows"], metrics["eligible_outcomes"]), (300*i, 300))
                 if history:
                     average = round(statistics.mean(history), 12)
@@ -268,6 +281,10 @@ class ObservedFeaturesTests(unittest.TestCase):
                     self.assertEqual(Fraction(metrics["zero_forecast_mae"]), round(statistics.mean(map(abs, outcomes)), 12))
                     self.assertEqual(Fraction(metrics["mean_forecast_mae"]),
                                      round(statistics.mean(abs(y - average) for y in outcomes), 12))
+                    subset = outcomes[::60]
+                    self.assertEqual(Fraction(sampled["zero_forecast_mae"]), round(statistics.mean(map(abs, subset)), 12))
+                    self.assertEqual(Fraction(sampled["mean_forecast_mae"]),
+                                     round(statistics.mean(abs(y - average) for y in subset), 12))
                     prior_close = report["folds"][i-1]["session"] + "T10:00:00+00:00"
                     self.assertEqual(metrics["training_through_utc"], prior_close)
                 else:
@@ -294,3 +311,14 @@ class ObservedFeaturesTests(unittest.TestCase):
         tuesday = self.command(*args, "2026-03-10T15:30:00+05:30")
         self.assertEqual(tuesday["folds_sha256"], "cada69682826c579e46314d03054a9a26e05e2b56637fc4648189d7a9a09ec82")
         self.assertEqual(tuesday["folds"], report["folds"][:4])
+
+    def test_disjoint_score_adds_a_second_window_only_at_its_maturity(self):
+        args = ("index-baseline", *SEVEN_DAYS, "--window-bars", "15", "--horizon-minutes", "60",
+                "--non-overlapping", "--as-of")
+        for clock, selected in (("10:30:59.999999", 0), ("10:31:00", 1),
+                                ("11:30:59.999999", 1), ("11:31:00", 2)):
+            result = self.command(*args, f"2026-03-13T{clock}+05:30")
+            self.assertEqual(result["scored_rows"], 50 + 2 * selected)
+            for metrics in result["folds"][-1]["symbols"].values():
+                self.assertEqual((metrics["training_rows"], metrics["selected_outcomes"]), (1800, selected))
+                self.assertEqual(metrics["mean_forecast_mae"] is None, selected == 0)
