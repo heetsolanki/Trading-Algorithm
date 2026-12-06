@@ -2,7 +2,7 @@
 
 **6 December 2026 · Stage 1 development in progress · Entries disabled**
 
-The archive contains **eight FYERS index receipts covering six distinct index series** across 5, 6 and 9 March 2026, two aligned option captures for 9 March 2026, and one option capture for 26 March 2025. Each series contains 375 scheduled minutes. Three March 9 NIFTY receipts contain identical observations. All three option captures include open interest, implied volatility and four Greeks. March 9 open, high, low and last traded prices agree with NSE for both options. Traded quantity and final open interest disagree. One public FYERS contract-master snapshot contains 6,938 in-scope option listings. Verified historical bid/ask quotes and MegaBull paper executions: **0**. There is no performance or profitability estimate.
+The archive contains **ten FYERS index receipts covering eight distinct index series** across 5, 6, 9 and 10 March 2026, two aligned option captures for 9 March 2026, and one option capture for 26 March 2025. Each series contains 375 scheduled minutes. Three March 9 NIFTY receipts contain identical observations. All three option captures include open interest, implied volatility and four Greeks. March 9 open, high, low and last traded prices agree with NSE for both options. Traded quantity and final open interest disagree. One public FYERS contract-master snapshot contains 6,938 in-scope option listings. Verified historical bid/ask quotes and MegaBull paper executions: **0**. There is no performance or profitability estimate.
 
 ## Initial assessment
 
@@ -48,7 +48,7 @@ Research consumes versioned index replays and can now assemble timestamped featu
 
 ## Known limitations and remaining work
 
-- Authenticated index history covers three trading days. Option candles cover three contract-days, including two calls aligned with those indices. Executable spreads, point-in-time specifications across the universe and the order lifecycle still require independent evidence.
+- Authenticated index history covers four trading days. Option candles cover three contract-days, including two calls aligned with those indices. Executable spreads, point-in-time specifications across the universe and the order lifecycle still require independent evidence.
 - Calendar coverage is limited to six reviewed cash-market dates. Intraday halts, other special sessions, later amendments, derivatives session schedules and contract changes need independent sources. Calendar agreement verifies scheduled minute coverage only.
 - Capture directories allow concurrent local writes and retain interrupted batches. Recovery of pending directories is manual. Archive-wide reconciliation detects loss of any registered index receipt. Loss of a receipt that was never registered requires a separate trusted inventory or backup to detect. Externally anchored history, deployment ACL review and automated backups remain pending.
 - Full catalog reconciliation and single-receipt verification have a local baseline. Chronological replay has been timed for one, two and three sessions. Larger archives, peak resource use, scheduled monitoring, long-running collection, token renewal and cross-process rate limiting remain unverified.
@@ -71,7 +71,7 @@ On 3 December 2026 the application downloaded the genuine public FYERS NSE deriv
 
 ## Exact next task
 
-Acquire the missing NIFTY and BANKNIFTY March 10 receipts through the existing FYERS collector. The v2 cash calendar is ready. The authenticated shell is the remaining collection dependency. Use the commands under “Capture the March 10 development session” in the README. Check the raw/Parquet minute grid, register both receipts, reconcile the archive, and pin the one-minute replay at the session close. Then run the fixed March 5/6/9 reference specification on March 10 with the four chronological pins. Compare per-index mean absolute error against zero using the 15-return window and 60-minute horizon. Retain the result regardless of which reference has the smaller error. Reserve a later untouched holdout separately.
+Extend the calendar and capture both indices for the next consecutive development block, March 11–13. Use the same one-minute bars, 15-return window, 60-minute horizon and two forecasts. For each date, train on eligible outcomes in all earlier selected sessions, then score both indices after maturity. Retain every session's result and report missing data explicitly. Reserve separate, unseen dates for final holdout evaluation.
 
 **Pending external evidence:** the operator emailed FYERS about minute option volume and OI and is awaiting a reply. Keep both fields unqualified. When an answer arrives, compare its units, timestamp convention and revision policy against the archived records before changing their status. Index-price replay can proceed independently.
 
@@ -406,3 +406,16 @@ The archive test independently computed all four forecast/error comparisons from
 NSE Clearing lists March 10 as normal rolling trade date 2026047. The v2 calendar records 375 scheduled cash-market minute starts from 09:15 through 15:29 IST. Receipt verification and recovery use the calendar digest recorded in each replay. Repeating a dated replay with an identical v1 schedule preserves its existing ID. Bulk coverage uses v2. [NSE March trade dates, Annexure A](https://nsearchives.nseindia.com/content/circulars/CMPT72632.pdf) · [NSE equity market hours](https://www.nseindia.com/static/market-data/market-timings)
 
 The archive-owner `verify-session 2026-03-10` run returned exit 1, both symbols missing, zero archive issues and `NO TRADE`. The collector process lacked its FYERS credential pair. No March 10 provider response or forecast score is available. All 84 distinct regression tests passed, including PostgreSQL backup/restore and the seven protected-archive checks. Dependency checks passed.
+
+### March 10 development result, 6 December 2026
+
+Both indices had 375 scheduled minutes, exact raw-to-Parquet agreement and zero missing or unexpected timestamps. Both receipts registered and the full catalog matched all ten receipts. The one-minute replay ID is `a0cf6dfc3b8542461ebe703dd1aa44e84965ebfabe033747567c46a6853bb74d`. Its 750 events reproduced SHA-256 `8168adc23c0335b616b2e29edeae939ef34ba9cd4a70483b17a763bff806ea4a`.
+
+Each index's forecast used 900 eligible outcomes through the March 9 close and scored 300 outcomes on March 10. Mean absolute errors below are in basis points of index return. A smaller value means a smaller average forecast error.
+
+| Index | Prior-session mean | Zero-return reference |
+|---|---:|---:|
+| NIFTY | 15.9620 | 18.0369 |
+| BANKNIFTY | 22.6992 | 22.4849 |
+
+Each series of 300 hourly outcomes contains at most five non-overlapping intervals, counting an interval beginning at the preceding close as eligible. An independent raw-close test reproduced every fold's forecasts and errors and verified the earlier three-session digest. The four-session fold digest is `cada69682826c579e46314d03054a9a26e05e2b56637fc4648189d7a9a09ec82`. All 84 distinct tests passed, including seven protected-archive tests. Dependency checks passed. March 10 is development evidence. Entries remain disabled.

@@ -32,7 +32,7 @@ Complete authorization in the browser, then copy the full redirected address int
 
 ## Read the result
 
-The verified index sessions are 5, 6 and 9 March 2026. Each contains all 375 scheduled one-minute candles for both NIFTY and BANKNIFTY. To check a session offline as the archive owner, run `.\.venv\Scripts\python.exe -m trading verify-session 2026-03-05` with the desired date. All three returned `both_indices_complete: true` and an empty `archive_issues` list.
+The verified index sessions are 5, 6, 9 and 10 March 2026. Each contains all 375 scheduled one-minute candles for both NIFTY and BANKNIFTY. To check a session offline as the archive owner, run `.\.venv\Scripts\python.exe -m trading verify-session 2026-03-10` with the desired date. All four returned `both_indices_complete: true` and an empty `archive_issues` list.
 
 `fetch-history` uses the official FYERS v3 Python SDK’s synchronous `FyersModel.history(data=...)` method. The SDK sends one GET to `https://api-t1.fyers.in/data/history`. The collector preserves the original response body for validation and hashing. The install setting above builds the SDK’s pinned aiohttp dependency in pure Python on Windows CPython 3.15. [FYERS historical data](https://fyers.in/api-docs/v3/api/market-data/historical-data)
 
@@ -188,7 +188,7 @@ The scoped backup contains the catalog parameters and receipt, plus the manifest
 
 ## Reconcile the full index archive
 
-All eight FYERS index receipts matched PostgreSQL. March 5 and 6 each have one receipt per index. March 9 has three equivalent NIFTY receipts and one BANKNIFTY receipt. Each date has pinned replays for all five supported bar widths. Each one-minute replay contains 750 OHLC events.
+All ten FYERS index receipts matched PostgreSQL. March 5, 6 and 10 each have one receipt per index. March 9 has three equivalent NIFTY receipts and one BANKNIFTY receipt. The first three dates have pinned replays for all five supported bar widths. March 10 has a one-minute pin. Each one-minute replay contains 750 OHLC events.
 
 With the local catalog running, the following read-only commands reproduce the March 6 and March 9 receipts respectively.
 
@@ -301,15 +301,13 @@ Each row binds the features at a completed anchor bar to the same index's realiz
 
 For each index, the forecast is the mean eligible horizon return across earlier selected sessions, rounded half-even to 12 decimal places. It stays fixed throughout the evaluation session. The first session provides training history. Each later session reports the mean absolute error of that forecast and of a fixed zero return on the same matured rows. Values use fractional index returns. A null error means that either training history or a mature evaluation outcome is missing. The input and fold digests support offline reproduction. The March development dates share overlapping outcomes and provide no independent holdout or execution evidence.
 
-## Capture the March 10 development session
+## Reproduce the March 10 development check
 
-From the repository root, run the following in the archive owner's PowerShell window. The helper uses the existing FYERS Non-Trading App. An already authenticated window can start at the first `fetch-history` command.
+The receipts are already registered. Run the following offline using the previous three pins and the local catalog settings above.
 
 ```powershell
-.\scripts\Connect-Fyers.ps1
-.\.venv\Scripts\python.exe -m trading fetch-history NIFTY 2026-03-10
-if ($LASTEXITCODE -eq 0) { .\.venv\Scripts\python.exe -m trading fetch-history BANKNIFTY 2026-03-10 }
-.\.venv\Scripts\python.exe -m trading verify-session 2026-03-10
+$tuesday = 'a0cf6dfc3b8542461ebe703dd1aa44e84965ebfabe033747567c46a6853bb74d'
+.\.venv\Scripts\python.exe -m trading index-baseline $thursday $friday $monday $tuesday --window-bars 15 --horizon-minutes 60 --as-of 2026-03-10T15:30:00+05:30
 ```
 
-After verification succeeds, register the two receipt IDs and reconcile the archive using the local catalog instructions above. Use `catalog-index-replay 2026-03-10 --as-of 2026-03-10T15:30:00+05:30` to pin the one-minute session. Append its replay ID to the three prior pins in `index-baseline` and advance the cutoff to the March 10 close. Keep the window and horizon fixed for this development check.
+The March 10 fold uses 900 earlier observations and scores 300 outcomes per index. The earlier three folds reproduce the March 9 checksum.

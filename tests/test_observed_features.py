@@ -36,9 +36,10 @@ MARCH5_PINS = {
     30: "300963a8c485018d95f26a362272ca6c56b9435e0dfbe0bd0f5af11951600bde",
 }
 THREE_DAYS = {width: (MARCH5_PINS[width], *pins) for width, pins in TIMEFRAME_PINS.items()}
+FOUR_DAYS = (*THREE_DAYS[1], "a0cf6dfc3b8542461ebe703dd1aa44e84965ebfabe033747567c46a6853bb74d")
 
 
-@unittest.skipUnless(os.getenv("TRADING_TEST_OBSERVED") == "1", "requires protected March 5, 6 and 9 captures")
+@unittest.skipUnless(os.getenv("TRADING_TEST_OBSERVED") == "1", "requires protected March 2026 captures")
 class ObservedFeaturesTests(unittest.TestCase):
     def command(self, *args):
         with contextlib.redirect_stdout(io.StringIO()) as out:
@@ -240,11 +241,11 @@ class ObservedFeaturesTests(unittest.TestCase):
             self.assertEqual(early["rows"], report["rows"][:count])
 
     def test_reference_forecasts_and_errors_match_prior_sessions_raw_closes(self):
-        pins = THREE_DAYS[1]
+        pins = FOUR_DAYS
         args = ("index-baseline", *reversed(pins), "--window-bars", "15", "--horizon-minutes", "60", "--as-of")
-        report = self.command(*args, "2026-03-09T15:30:00+05:30")
+        report = self.command(*args, "2026-03-10T15:30:00+05:30")
         self.assertEqual((report["scored_rows"], report["decision"], report["entries_enabled"]),
-                         (1200, "NO TRADE", False))
+                         (1800, "NO TRADE", False))
         self.assertEqual([f["replay_id"] for f in report["folds"]], list(pins))
         prior = {}
         for i, (pin, fold) in enumerate(zip(pins, report["folds"], strict=True)):
@@ -282,3 +283,7 @@ class ObservedFeaturesTests(unittest.TestCase):
                 if count == 0:
                     self.assertEqual(early["evidence"], "INSUFFICIENT DATA")
                     self.assertIsNone(metrics["mean_forecast_mae"])
+
+        monday = self.command(*args, "2026-03-09T15:30:00+05:30")
+        self.assertEqual(monday["folds_sha256"], "cdfd0d9cd03bb49e2740dc547733a5c744cf3a8a51d505848a4d1259e02e2ec7")
+        self.assertEqual(monday["folds"], report["folds"][:3])
