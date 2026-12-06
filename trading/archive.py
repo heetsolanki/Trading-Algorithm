@@ -192,8 +192,8 @@ def scan_index_captures(root, calendar, requested_day=None):
     return groups, issues
 
 
-def coverage(root: Path, *, requested_day: date | None = None) -> dict:
-    version, calendar = load_calendar()
+def coverage(root: Path, *, requested_day: date | None = None, calendar_version=None) -> dict:
+    version, calendar = load_calendar(requested_day=requested_day, version=calendar_version)
     groups, issues = scan_index_captures(root, calendar, requested_day)
     if requested_day is not None:
         for symbol in SYMBOLS.values():

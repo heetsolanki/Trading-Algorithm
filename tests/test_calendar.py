@@ -14,7 +14,7 @@ import pyarrow.parquet as pq
 
 from trading.__main__ import main
 from trading.archive import coverage, digest, save_capture
-from trading.calendar import CALENDAR_PATH, assess_minutes, load_calendar
+from trading.calendar import CALENDAR_PATH, REVIEWED_SHA256, V1_SHA256, assess_minutes, load_calendar
 from trading.history import IST, HistoryRequest
 
 
@@ -60,6 +60,23 @@ class CalendarTests(unittest.TestCase):
         check = assess_minutes(self.sessions[holiday], [off_hours])
         self.assertEqual(check["unexpected_epoch"], [[off_hours, off_hours + 60]])
         self.assertEqual(self.verify(date(2026, 3, 4))[1]["sessions"][0]["calendar"]["kind"], "unknown")
+
+    def test_march_10_schedule_and_pinned_calendar_versions(self):
+        day = date(2026, 3, 10)
+        code, audit = self.verify(day)
+        self.assertEqual(code, 1)
+        self.assertFalse(audit["both_indices_complete"])
+        for session in audit["sessions"]:
+            info = session["calendar"]
+            self.assertEqual((info["kind"], info["open_ist"], info["close_ist"], info["expected_minutes"]),
+                             ("regular", "09:15", "15:30", 375))
+            self.assertEqual(info["version"], REVIEWED_SHA256)
+            self.assertIn("https://nsearchives.nseindia.com/content/circulars/CMPT72632.pdf", info["sources"])
+        self.assertEqual(self.verify(DAY)[1]["calendar_version"], V1_SHA256)
+        legacy = coverage(self.root, requested_day=day, calendar_version=V1_SHA256)
+        self.assertEqual(legacy["sessions"][0]["calendar"]["kind"], "unknown")
+        with self.assertRaisesRegex(ValueError, "Unknown reviewed"):
+            coverage(self.root, requested_day=DAY, calendar_version="0"*64)
 
     def test_detect_missing_edges_internal_gap_and_out_of_session(self):
         starts = set(range(self.start, self.end, 60))

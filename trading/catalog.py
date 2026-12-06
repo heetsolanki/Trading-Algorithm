@@ -150,9 +150,10 @@ def pinned_replay(root, params, ids):
         day = date.fromisoformat(params["session"])
         cutoff = datetime.fromisoformat(params["as_of_utc"])
         bar_minutes = params["bar_minutes"]
+        calendar_version = params["calendar_version"]
     except (KeyError, ValueError, TypeError):
         raise ValueError("Invalid replay parameters in audit catalog") from None
-    return replay_index_prices(root, day, cutoff, bar_minutes, capture_ids=ids)
+    return replay_index_prices(root, day, cutoff, bar_minutes, capture_ids=ids, calendar_version=calendar_version)
 
 
 def _verified_sessions(root, replay_ids):

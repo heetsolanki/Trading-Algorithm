@@ -10,12 +10,14 @@ from pathlib import Path
 from .history import IST
 
 
-CALENDAR_PATH = Path(__file__).with_name("data") / "nse_cash_sessions_v1.csv"
-REVIEWED_SHA256 = "de33d81f5080370744a43ba946f68c6cd7a1be64ae3f315b27b295b1bef8714b"
+CALENDAR_PATH = Path(__file__).with_name("data") / "nse_cash_sessions_v2.csv"
+REVIEWED_SHA256 = "4e6ff959ce590e9018506870e30a3ef3d84d6200e1720efd5dbef4788e33a344"
+V1_PATH = CALENDAR_PATH.with_name("nse_cash_sessions_v1.csv")
+V1_SHA256 = "de33d81f5080370744a43ba946f68c6cd7a1be64ae3f315b27b295b1bef8714b"
 NORMAL_HOURS = "https://betanseapi.nseindia.com/static/market-data/market-timings"
 REFERENCES = {
     code: f"https://nsearchives.nseindia.com/content/circulars/{code}.pdf"
-    for code in ("MSD73126", "CMTR72349", "CMTR71775")
+    for code in ("MSD73126", "CMTR72349", "CMTR71775", "CMPT72632")
 }
 
 
@@ -35,11 +37,11 @@ class Session:
         return range(int(start.timestamp()), int(end.timestamp()), 60)
 
 
-def load_calendar():
+def _read_calendar(path, expected_version):
     # Normalize platform line endings so the published data version is portable.
-    data = CALENDAR_PATH.read_bytes().replace(b"\r\n", b"\n")
+    data = path.read_bytes().replace(b"\r\n", b"\n")
     version = hashlib.sha256(data).hexdigest()
-    if version != REVIEWED_SHA256:
+    if version != expected_version:
         raise ValueError("NSE calendar differs from the reviewed version")
     sessions = {}
     for row in csv.DictReader(io.StringIO(data.decode("ascii"))):
@@ -57,6 +59,20 @@ def load_calendar():
             raise ValueError("Invalid NSE calendar interval")
         sessions[day] = Session(day, kind, opens, closes, row["circular"])
     return version, sessions
+
+
+def load_calendar(*, requested_day=None, version=None):
+    if version == V1_SHA256:
+        return _read_calendar(V1_PATH, V1_SHA256)
+    if version not in (None, REVIEWED_SHA256):
+        raise ValueError("Unknown reviewed NSE calendar version")
+    current = _read_calendar(CALENDAR_PATH, REVIEWED_SHA256)
+    if version is None and requested_day is not None:
+        # Preserve the receipt ID for a current schedule already reviewed in v1.
+        previous = _read_calendar(V1_PATH, V1_SHA256)
+        if requested_day in previous[1] and previous[1][requested_day] == current[1].get(requested_day):
+            return previous
+    return current
 
 
 def describe(day, version, sessions):

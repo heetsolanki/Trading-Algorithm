@@ -39,7 +39,8 @@ def _prices(root, capture_id, symbol):
                         parquet_sha256=receipt["parquet_sha256"])
 
 
-def replay_index_prices(root: Path, day: date, as_of: datetime, bar_minutes: int = 1, *, capture_ids=None):
+def replay_index_prices(root: Path, day: date, as_of: datetime, bar_minutes: int = 1, *,
+                        capture_ids=None, calendar_version=None):
     import duckdb
 
     if as_of.utcoffset() is None:
@@ -48,7 +49,7 @@ def replay_index_prices(root: Path, day: date, as_of: datetime, bar_minutes: int
         raise ValueError("Unsupported index replay timeframe")
     as_of = as_of.astimezone(timezone.utc)
     cutoff_ms = (as_of - EPOCH) // timedelta(milliseconds=1)
-    audit = coverage(root, requested_day=day)
+    audit = coverage(root, requested_day=day, calendar_version=calendar_version)
     if (audit["archive_issues"] or {s["symbol"] for s in audit["sessions"]} != set(SYMBOLS.values())
             or any(s["minute_check"]["status"] != "complete" for s in audit["sessions"])):
         raise ValueError("Index replay requires complete, conflict-free captures of both indices and an intact archive")
