@@ -66,9 +66,11 @@ def main(argv=None):
     pairs.add_argument("--window-bars", type=int, required=True)
     outcomes = commands.add_parser("index-outcomes", parents=[timeline], help="Report matured same-session index returns")
     outcomes.add_argument("--horizon-minutes", required=True, type=int)
-    research = commands.add_parser("index-research-rows", parents=[timeline], help="Pair historical anchor features with matured returns")
+    research = argparse.ArgumentParser(add_help=False, parents=[timeline])
     research.add_argument("--horizon-minutes", required=True, type=int)
     research.add_argument("--window-bars", required=True, type=int)
+    commands.add_parser("index-research-rows", parents=[research], help="Pair historical anchor features with matured returns")
+    commands.add_parser("index-baseline", parents=[research], help="Score fixed index return references on later sessions")
     commands.add_parser("reconcile-index-archive", help="Compare every index capture with the local PostgreSQL catalog")
     register = commands.add_parser("register-index-capture", help="Register one verified index receipt by capture ID")
     register.add_argument("capture_id")
@@ -112,12 +114,15 @@ def main(argv=None):
             from .catalog import verify_catalog_replay
             result = verify_catalog_replay(args.archive, args.replay_id)
         elif args.command in ("replay-catalog-sessions", "index-returns", "index-relationships",
-                              "index-outcomes", "index-research-rows"):
+                              "index-outcomes", "index-research-rows", "index-baseline"):
             from .catalog import replay_catalog_sessions
             result = replay_catalog_sessions(args.archive, args.replay_ids, args.as_of)
-            if args.command == "index-research-rows":
+            if args.command in ("index-research-rows", "index-baseline"):
                 from .index_outcomes import index_research_rows
                 result = index_research_rows(result, args.window_bars, args.horizon_minutes)
+                if args.command == "index-baseline":
+                    from .index_baseline import index_baseline
+                    result = index_baseline(result)
             elif args.command == "index-outcomes":
                 from .index_outcomes import realized_index_returns
                 result = realized_index_returns(result, args.horizon_minutes)

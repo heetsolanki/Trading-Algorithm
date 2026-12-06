@@ -238,3 +238,47 @@ class ObservedFeaturesTests(unittest.TestCase):
                               ("2026-03-06T10:30:59.999999", 600), ("2026-03-09T10:31:00", 1202)):
             early = self.command(*args, *THREE_DAYS[1], "--as-of", cutoff + "+05:30")
             self.assertEqual(early["rows"], report["rows"][:count])
+
+    def test_reference_forecasts_and_errors_match_prior_sessions_raw_closes(self):
+        pins = THREE_DAYS[1]
+        args = ("index-baseline", *reversed(pins), "--window-bars", "15", "--horizon-minutes", "60", "--as-of")
+        report = self.command(*args, "2026-03-09T15:30:00+05:30")
+        self.assertEqual((report["scored_rows"], report["decision"], report["entries_enabled"]),
+                         (1200, "NO TRADE", False))
+        self.assertEqual([f["replay_id"] for f in report["folds"]], list(pins))
+        prior = {}
+        for i, (pin, fold) in enumerate(zip(pins, report["folds"], strict=True)):
+            for symbol, capture in self.command("verify-catalog-replay", pin)["captures"].items():
+                raw = (Path("var/history") / capture["capture_id"] / "response.bin").read_bytes()
+                self.assertEqual(hashlib.sha256(raw).hexdigest(), capture["raw_sha256"])
+                candles = json.loads(raw, parse_float=Fraction)["candles"]
+                closes = [Fraction(c[4]) for c in candles]
+                outcomes = [round(closes[j+60] / closes[j] - 1, 12) for j in range(15, len(closes)-60)]
+                history = prior.setdefault(symbol, [])
+                metrics = fold["symbols"][symbol]
+                self.assertEqual((metrics["training_rows"], metrics["eligible_outcomes"]), (300*i, 300))
+                if history:
+                    average = round(statistics.mean(history), 12)
+                    self.assertEqual(Fraction(metrics["mean_forecast"]), average)
+                    self.assertEqual(Fraction(metrics["zero_forecast_mae"]), round(statistics.mean(map(abs, outcomes)), 12))
+                    self.assertEqual(Fraction(metrics["mean_forecast_mae"]),
+                                     round(statistics.mean(abs(y - average) for y in outcomes), 12))
+                    prior_close = report["folds"][i-1]["session"] + "T10:00:00+00:00"
+                    self.assertEqual(metrics["training_through_utc"], prior_close)
+                else:
+                    for field in ("mean_forecast", "mean_forecast_mae", "zero_forecast_mae", "training_through_utc"):
+                        self.assertIsNone(metrics[field])
+                history.extend(outcomes)
+
+        for cutoff, count in (("2026-03-06T10:30:59.999999", 0), ("2026-03-06T10:31:00", 2),
+                              ("2026-03-07T12:00:00", 600)):
+            early = self.command(*args, cutoff + "+05:30")
+            self.assertEqual(early["scored_rows"], count)
+            self.assertEqual(len(early["folds"]), 2)
+            self.assertEqual(early["folds"][0], report["folds"][0])
+            for symbol, metrics in early["folds"][1]["symbols"].items():
+                self.assertEqual(metrics["mean_forecast"], report["folds"][1]["symbols"][symbol]["mean_forecast"])
+                self.assertEqual(metrics["eligible_outcomes"], count // 2)
+                if count == 0:
+                    self.assertEqual(early["evidence"], "INSUFFICIENT DATA")
+                    self.assertIsNone(metrics["mean_forecast_mae"])

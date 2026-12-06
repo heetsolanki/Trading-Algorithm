@@ -292,3 +292,11 @@ With the same three replay IDs and catalog connection, run the following command
 ```
 
 Each row binds the features at a completed anchor bar to the same index's realized return at the outcome close. The inclusive cutoff applies to outcome maturity. Session-opening warm-up removes 90 of 1,890 mature outcomes at these settings. The result includes both timestamps, replay IDs and the ordered row digest. All three dates are development data.
+
+## Score the index return references
+
+```powershell
+.\.venv\Scripts\python.exe -m trading index-baseline $thursday $friday $monday --window-bars 15 --horizon-minutes 60 --as-of 2026-03-09T15:30:00+05:30
+```
+
+For each index, the forecast is the mean eligible horizon return across earlier selected sessions, rounded half-even to 12 decimal places. It stays fixed throughout the evaluation session. The first session provides training history. Each later session reports the mean absolute error of that forecast and of a fixed zero return on the same matured rows. Values use fractional index returns. A null error means that either training history or a mature evaluation outcome is missing. The input and fold digests support offline reproduction. The March development dates share overlapping outcomes and provide no independent holdout or execution evidence.

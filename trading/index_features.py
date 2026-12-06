@@ -13,7 +13,7 @@ CALCULATION = Context(prec=80, rounding=ROUND_HALF_EVEN)
 SCALE = Decimal("0.000000000001")
 
 
-def _fraction_text(value):
+def fraction_text(value):
     rounded = value.quantize(SCALE)
     return format(rounded if rounded else abs(rounded), "f")
 
@@ -22,7 +22,7 @@ def simple_return(close, prior_close):
     if prior_close is None:
         return None
     with localcontext(CALCULATION):
-        return _fraction_text((close - prior_close) / prior_close)
+        return fraction_text((close - prior_close) / prior_close)
 
 
 def index_returns(timeline):
@@ -68,7 +68,7 @@ def index_relationships(returns, window):
                     pairs.clear()
                 else:
                     x, y = (Decimal(values[SYMBOLS[s]]) for s in ("NIFTY", "BANKNIFTY"))
-                    spread = _fraction_text(y - x)
+                    spread = fraction_text(y - x)
                     pairs.append((x, y))
                     if len(pairs) > window:
                         pairs.popleft()
@@ -77,11 +77,11 @@ def index_relationships(returns, window):
                         my = sum(b for _, b in pairs) / window
                         xx = sum((a - mx)**2 for a, _ in pairs)
                         yy = sum((b - my)**2 for _, b in pairs)
-                        nifty_sd = _fraction_text((xx / (window - 1)).sqrt())
-                        bank_sd = _fraction_text((yy / (window - 1)).sqrt())
+                        nifty_sd = fraction_text((xx / (window - 1)).sqrt())
+                        bank_sd = fraction_text((yy / (window - 1)).sqrt())
                         if xx and yy:
                             xy = sum((a - mx) * (b - my) for a, b in pairs)
-                            correlation = _fraction_text(xy / (xx * yy).sqrt())
+                            correlation = fraction_text(xy / (xx * yy).sqrt())
                 rows.append(dict(session=session, available_at_utc=end, bank_minus_nifty_return=spread,
                                  window_observations=len(pairs), nifty_return_sd=nifty_sd,
                                  banknifty_return_sd=bank_sd, pearson_correlation=correlation))
