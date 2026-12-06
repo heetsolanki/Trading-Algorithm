@@ -1,26 +1,23 @@
 """Transactional PostgreSQL receipts for verified offline index replays."""
 
-import json
 import os
 import re
+from collections import defaultdict
 from contextlib import contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import psycopg
 from psycopg.types.json import Jsonb
 
-from .archive import digest
+from .archive import _read_capture, digest, json_digest, scan_index_captures
+from .calendar import load_calendar
 from .history import SYMBOLS
 from .replay import replay_index_prices
 
 
 MIGRATION = Path(__file__).with_name("migrations") / "001_index_catalog.sql"
 INDEX_ORDER = (SYMBOLS["NIFTY"], SYMBOLS["BANKNIFTY"])
-
-
-def _hash(value):
-    return digest(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode())
 
 
 @contextmanager
@@ -54,14 +51,15 @@ def _schema(conn, *, install):
     versions = conn.execute("SELECT version, sha256 FROM trading_audit.migration ORDER BY version").fetchall()
     if versions != expected:
         raise ValueError("PostgreSQL audit catalog migration version or checksum mismatch")
+    return not exists
 
 
 def _record(replay):
     params = {k: v for k, v in replay.items() if k not in ("events", "event_count", "captures")}
     params["replay_format_version"] = 1
     ids = tuple(replay["captures"][s]["capture_id"] for s in INDEX_ORDER)
-    replay_id = _hash(dict(parameters=params, captures=replay["captures"]))
-    return replay_id, params, ids, replay["event_count"], _hash(replay["events"])
+    replay_id = json_digest(dict(parameters=params, captures=replay["captures"]))
+    return replay_id, params, ids, replay["event_count"], json_digest(replay["events"])
 
 
 def _read(conn, replay_id):
@@ -72,21 +70,27 @@ def _read(conn, replay_id):
     return row
 
 
+def _catalog_capture(conn, capture_id, values, *, insert):
+    created = False
+    if insert:
+        cursor = conn.execute("""INSERT INTO trading_audit.index_capture
+                                 (capture_id, provider, symbol, session_date, raw_sha256, parquet_sha256)
+                                 VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT (capture_id) DO NOTHING""",
+                              (capture_id, *values))
+        created = cursor.rowcount == 1
+    stored = conn.execute("""SELECT provider, symbol, session_date, raw_sha256, parquet_sha256
+                             FROM trading_audit.index_capture WHERE capture_id = %s""", (capture_id,)).fetchone()
+    if stored != values:
+        raise ValueError("Catalog capture disagrees with verified archive evidence")
+    return created
+
+
 def _reconcile(conn, replay, *, insert):
     replay_id, params, ids, count, events_hash = _record(replay)
     for symbol, capture in replay["captures"].items():
         values = (replay["source"], symbol, date.fromisoformat(replay["session"]),
                   capture["raw_sha256"], capture["parquet_sha256"])
-        if insert:
-            conn.execute("""INSERT INTO trading_audit.index_capture
-                            (capture_id, provider, symbol, session_date, raw_sha256, parquet_sha256)
-                            VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT (capture_id) DO NOTHING""",
-                         (capture["capture_id"], *values))
-        stored = conn.execute("""SELECT provider, symbol, session_date, raw_sha256, parquet_sha256
-                                 FROM trading_audit.index_capture WHERE capture_id = %s""",
-                              (capture["capture_id"],)).fetchone()
-        if stored != values:
-            raise ValueError("Catalog capture disagrees with verified archive evidence")
+        _catalog_capture(conn, capture["capture_id"], values, insert=insert)
     if insert:
         conn.execute("""INSERT INTO trading_audit.index_replay
                         (replay_id, parameters, nifty_capture, banknifty_capture, event_count, events_sha256)
@@ -105,21 +109,143 @@ def catalog_replay(root, day, cutoff, bar_minutes):
         return _reconcile(conn, replay, insert=True)
 
 
-def verify_catalog_replay(root, replay_id):
-    if not re.fullmatch(r"[0-9a-f]{64}", replay_id):
-        raise ValueError("Expected a SHA-256 replay ID")
+def register_index_capture(root, capture_id):
+    if not re.fullmatch(r"[0-9a-f]{64}", capture_id):
+        raise ValueError("Expected a SHA-256 index capture ID")
+    version, calendar = load_calendar()
+    groups, issues = scan_index_captures(root, calendar)
+    if issues:
+        raise ValueError("Index archive contains incomplete or corrupt evidence")
+    for (symbol, day), captures in groups.items():
+        session = dict(captures)
+        if capture_id in session:
+            break
+    else:
+        raise ValueError("Index capture ID is absent from the archive")
+    meta = session[capture_id]
+    if meta["quality"] != "observed" or meta["minute_check"]["status"] != "complete":
+        raise ValueError("Index registration requires a complete observed calendar session")
+    if any(peer["quality"] != "observed" or peer["observations_sha256"] != meta["observations_sha256"]
+           for peer in session.values()):
+        raise ValueError("Conflicting index evidence for this symbol and session")
+    with database() as conn:
+        _schema(conn, install=True)
+        peers = conn.execute("""SELECT capture_id, raw_sha256, parquet_sha256 FROM trading_audit.index_capture
+                                WHERE provider = %s AND symbol = %s AND session_date = %s""",
+                             (meta["source"], symbol, day)).fetchall()
+        for key, raw_hash, parquet_hash in peers:
+            if key not in session:
+                raise ValueError("Registered same-session capture is absent from the verified archive")
+            if (raw_hash, parquet_hash) != (session[key]["raw_sha256"], session[key]["parquet_sha256"]):
+                raise ValueError("Catalog capture disagrees with verified archive evidence")
+        values = (meta["source"], symbol, day, meta["raw_sha256"], meta["parquet_sha256"])
+        created = _catalog_capture(conn, capture_id, values, insert=True)
+    return dict(capture_id=capture_id, created=created, provider=meta["source"], symbol=symbol,
+                session_date=day.isoformat(), rows=meta["rows"], calendar_version=version,
+                observations_sha256=meta["observations_sha256"], decision="NO TRADE", entries_enabled=False)
+
+
+def pinned_replay(root, params, ids):
+    try:
+        day = date.fromisoformat(params["session"])
+        cutoff = datetime.fromisoformat(params["as_of_utc"])
+        bar_minutes = params["bar_minutes"]
+    except (KeyError, ValueError, TypeError):
+        raise ValueError("Invalid replay parameters in audit catalog") from None
+    return replay_index_prices(root, day, cutoff, bar_minutes, capture_ids=ids)
+
+
+def _verified_sessions(root, replay_ids):
+    if not replay_ids or any(not re.fullmatch(r"[0-9a-f]{64}", key) for key in replay_ids):
+        raise ValueError("Expected a SHA-256 replay ID for each selected session")
+    sessions = []
     with database() as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         _schema(conn, install=False)
-        params, nifty, bank, _, _ = _read(conn, replay_id)
+        for key in replay_ids:
+            params, nifty, bank, _, _ = _read(conn, key)
+            replay = pinned_replay(root, params, dict(zip(INDEX_ORDER, (nifty, bank))))
+            if _record(replay)[0] != key:
+                raise ValueError("Catalog replay ID disagrees with verified inputs")
+            receipt = _reconcile(conn, replay, insert=False)
+            sessions.append((params, receipt, replay["events"]))
+    return sessions
+
+
+def verified_catalog_record(root, replay_id):
+    (params, receipt, _), = _verified_sessions(root, [replay_id])
+    return dict(parameters=params, receipt=receipt)
+
+
+def verify_catalog_replay(root, replay_id):
+    return verified_catalog_record(root, replay_id)["receipt"]
+
+
+def replay_catalog_sessions(root, replay_ids, as_of):
+    """Return the visible prefix of explicitly selected, verified catalog replays."""
+    if as_of.utcoffset() is None:
+        raise ValueError("Replay cutoff must include a UTC offset")
+    cutoff = as_of.astimezone(timezone.utc)
+    sessions = sorted(_verified_sessions(root, replay_ids), key=lambda s: s[0]["session"])
+    if len({params["session"] for params, _, _ in sessions}) != len(sessions):
+        raise ValueError("Choose only one pinned replay per session date")
+    if len({params["bar_minutes"] for params, _, _ in sessions}) != 1:
+        raise ValueError("Choose pinned replays with the same bar duration")
+    slices, events = [], []
+    for params, receipt, session_events in sessions:
+        visible = [e for e in session_events if datetime.fromisoformat(e["available_at_utc"]) <= cutoff]
+        slices.append(dict(session=params["session"], replay_id=receipt["replay_id"],
+                           event_count=len(visible), events_sha256=json_digest(visible)))
+        events.extend(visible)
+    return dict(source="FYERS", decision="NO TRADE", entries_enabled=False, as_of_utc=cutoff.isoformat(),
+                availability="modeled candle close", bar_minutes=sessions[0][0]["bar_minutes"],
+                sessions=slices, event_count=len(events), events_sha256=json_digest(events), events=events)
+
+
+def reconcile_index_archive(root):
+    with database() as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        _schema(conn, install=False)
+        rows = conn.execute("""SELECT capture_id, provider, symbol, session_date, raw_sha256, parquet_sha256
+                               FROM trading_audit.index_capture""").fetchall()
+    registered = {key: values for key, *values in rows}
+    matched, changed, uncataloged, issues = [], [], [], []
+    observations = defaultdict(list)
+    try:
+        entries = sorted(root.iterdir())
+    except FileNotFoundError:
+        entries = []
+        issues.append(dict(issue="archive root missing"))
+    fields = ("provider", "symbol", "session_date", "raw_sha256", "parquet_sha256")
+    for path in entries:
+        key = path.name
+        if not re.fullmatch("[0-9a-f]{64}", key):
+            issues.append(dict(issue="incomplete capture" if key.startswith(".pending-") else "unexpected archive entry"))
+            continue
         try:
-            day = date.fromisoformat(params["session"])
-            cutoff = datetime.fromisoformat(params["as_of_utc"])
-            bar_minutes = params["bar_minutes"]
-        except (KeyError, ValueError, TypeError):
-            raise ValueError("Invalid replay parameters in audit catalog") from None
-        replay = replay_index_prices(root, day, cutoff, bar_minutes,
-                                     capture_ids=dict(zip(INDEX_ORDER, (nifty, bank))))
-        if _record(replay)[0] != replay_id:
-            raise ValueError("Catalog replay ID disagrees with verified inputs")
-        return _reconcile(conn, replay, insert=False)
+            meta, _ = _read_capture(path)
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            problem = dict(capture_id=key, issue="unreadable or corrupt capture")
+            (changed if key in registered else issues).append(problem)
+            continue
+        symbol = meta["request"]["symbol"]
+        day = meta["request"]["range_from"]
+        if meta["rows"]:
+            observations[(symbol, day, meta["observations_sha256"])].append(key)
+        if key not in registered:
+            uncataloged.append(dict(capture_id=key, provider=meta["source"], symbol=symbol,
+                                    session_date=day, quality=meta["quality"], rows=meta["rows"]))
+            continue
+        values = (meta["source"], symbol, date.fromisoformat(day), meta["raw_sha256"], meta.get("parquet_sha256"))
+        different = [f for f, local, db in zip(fields, values, registered[key]) if local != db]
+        if different:
+            changed.append(dict(capture_id=key, issue="catalog metadata mismatch", fields=different))
+        else:
+            matched.append(key)
+    missing = sorted(registered.keys() - {path.name for path in entries})
+    duplicates = [dict(symbol=symbol, session_date=day, observations_sha256=checksum, capture_ids=ids)
+                  for (symbol, day, checksum), ids in sorted(observations.items()) if len(ids) > 1]
+    return dict(decision="NO TRADE", entries_enabled=False, registered_count=len(registered),
+                matched=matched, missing_registered=missing, changed_registered=changed,
+                uncataloged=uncataloged, archive_issues=issues, equivalent_receipts=duplicates,
+                catalog_matches_archive=not (missing or changed or uncataloged or issues))

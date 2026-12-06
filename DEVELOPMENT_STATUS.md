@@ -1,8 +1,8 @@
 # Development status
 
-**4 December 2026 · Stage 1 development in progress · Entries disabled**
+**6 December 2026 · Stage 1 development in progress · Entries disabled**
 
-The archive contains **two FYERS index captures and two aligned option captures** for 9 March 2026, plus one option capture for 26 March 2025. Each contains 375 scheduled minutes. All three option captures include open interest, implied volatility and four Greeks. March 9 open, high, low and last traded prices agree with NSE for both options. Traded quantity and final open interest disagree. One public FYERS contract-master snapshot contains 6,938 in-scope option listings. Verified historical bid/ask quotes and MegaBull paper executions: **0**. There is no performance or profitability estimate.
+The archive contains **eight FYERS index receipts covering six distinct index series** across 5, 6 and 9 March 2026, two aligned option captures for 9 March 2026, and one option capture for 26 March 2025. Each series contains 375 scheduled minutes. Three March 9 NIFTY receipts contain identical observations. All three option captures include open interest, implied volatility and four Greeks. March 9 open, high, low and last traded prices agree with NSE for both options. Traded quantity and final open interest disagree. One public FYERS contract-master snapshot contains 6,938 in-scope option listings. Verified historical bid/ask quotes and MegaBull paper executions: **0**. There is no performance or profitability estimate.
 
 ## Initial assessment
 
@@ -28,7 +28,7 @@ The starting checkout on `main` contained a two-line README and a Python .gitign
 | 5 · Full paper | Verify autonomous scheduling, strategy competition, forward qualification, suspension and user intervention on drawdown. Complete stability and backup/restore drills. |
 | 6 · Final evaluation | Evaluate forward net returns, uncertainty, risk, execution quality and operational reliability. Complete the Windows handover and document any failed criteria. |
 
-Research will consume versioned datasets and emit candidates. A separate portfolio and risk manager will authorize paper intents against reconciled PostgreSQL state. Only the paper adapter will possess execution credentials. Research, analytics and the risk engine are outstanding development work.
+Research consumes versioned index replays and can now assemble timestamped features and realized outcomes. Candidate discovery and qualification remain open. A separate portfolio and risk manager will authorize paper intents against reconciled PostgreSQL state. Only the paper adapter will possess execution credentials.
 
 ## First increment · Historical capture
 
@@ -48,10 +48,10 @@ Research will consume versioned datasets and emit candidates. A separate portfol
 
 ## Known limitations and remaining work
 
-- Authenticated index history covers one trading day, and option candles cover one contract-day. Executable spreads, point-in-time contract specifications across the universe and the order lifecycle still require independent evidence.
+- Authenticated index history covers three trading days. Option candles cover three contract-days, including two calls aligned with those indices. Executable spreads, point-in-time specifications across the universe and the order lifecycle still require independent evidence.
 - Calendar coverage is limited to five reviewed cash-market dates. Intraday halts, other special sessions, later amendments, derivatives session schedules and contract changes need independent sources. Calendar agreement verifies scheduled minute coverage only.
-- Capture directories allow concurrent local writes and retain interrupted batches. Recovery of pending directories is manual. Integrity checks detect accidental changes to present captures. Detection of whole-directory deletion, externally anchored audit history, restricted deployment ACLs, automatic backup and restore testing are pending.
-- Status reads the archive to verify hashes. Benchmark a PostgreSQL-backed catalog and incremental checks before large-scale collection. Long-running collection, token renewal, cross-process rate limiting and disk monitoring are pending.
+- Capture directories allow concurrent local writes and retain interrupted batches. Recovery of pending directories is manual. Archive-wide reconciliation detects loss of any registered index receipt. Loss of a receipt that was never registered requires a separate trusted inventory or backup to detect. Externally anchored history, deployment ACL review and automated backups remain pending.
+- Full catalog reconciliation and single-receipt verification have a local baseline. Chronological replay has been timed for one, two and three sessions. Larger archives, peak resource use, scheduled monitoring, long-running collection, token renewal and cross-process rate limiting remain unverified.
 - All later roadmap items remain open, including the actual risk engine, simulation, trading dashboard, installation automation, Windows launcher and market-session stability tests. No unresolved test failure in the delivered slice.
 
 ## Second increment · Calendar and data reconciliation
@@ -71,7 +71,7 @@ On 3 December 2026 the application downloaded the genuine public FYERS NSE deriv
 
 ## Exact next task
 
-**Next independent task:** implement a versioned PostgreSQL audit catalog for verified capture IDs, source hashes, and reproducible replay inputs. Exercise migrations, repeat imports and rollback against a local test database. Filesystem receipts and original Parquet remain the source evidence.
+Implement a chronological reference forecast for index movement (master plan §§8.3 and 11). On each selected evaluation session, freeze the per-index mean realized return from eligible rows in strictly earlier selected sessions. Compare its absolute error with a zero-return reference only as each evaluation outcome matures. Record training and evaluation coverage and reproducible input hashes. Exercise March 6 and 9 as development folds using March 5 as the initial history. Reserve fresh dates for later validation. All three March dates have already been inspected.
 
 **Pending external evidence:** the operator emailed FYERS about minute option volume and OI and is awaiting a reply. Keep both fields unqualified. When an answer arrives, compare its units, timestamp convention and revision policy against the archived records before changing their status. Index-price replay can proceed independently.
 
@@ -203,3 +203,194 @@ Implemented `replay-index-prices` with DuckDB 2.0.1 and pinned it in the Windows
 The real 9 March archive returned zero events at 09:15:59.999999 IST and one event per index at 09:16:00. At 15:30 the counts across both indices were 750 one-minute, 250 three-minute, 150 five-minute, 50 fifteen-minute and 24 thirty-minute bars. The last complete thirty-minute bar ended at 15:15. Every run reported `NO TRADE`.
 
 All 50 automated tests passed, and `pip check` found no broken dependencies. New tests check cutoff precision, offset conversion, deterministic ordering, exact decimal OHLC aggregation, source IDs, duplicate suppression, archive rejection, incomplete windows and invariance of earlier events after a future price change. The SDK's previous deprecation warning persists. Coverage is limited to one genuine index session. Session admission is retrospective and close-time availability is modeled. Strategy evaluation, fills, replay catalog persistence and PostgreSQL migration/recovery validation remain open.
+
+### PostgreSQL index replay catalog, 4 December 2026
+
+Added a checksummed schema migration, transactional index capture and replay registration, and a read-only verifier. A replay ID binds the calendar, cutoff, timeframe, replay format and both FYERS receipts and hashes. Verification loads those exact captures, reruns DuckDB, and compares the ordered event digest and count. Imports fail on conflicting evidence. The local PostgreSQL 18.7 instance uses Windows single sign-on and IPv4 loopback. Binaries, cluster data and the local dump are under ignored `var`.
+
+The genuine 9 March 2026 replay through 15:30 IST produced 750 one-minute events. Two imports left two capture rows and one replay row. A PostgreSQL custom-format schema dump restored into a fresh database in one transaction. The verifier rebuilt the same 750 events using the restored catalog and original archive.
+
+| Evidence | SHA-256 |
+|---|---|
+| Replay ID | `1efdb6b060ab1f28ba71cff0a6972a81af16a6c1eedcab625c7fbe56610150a6` |
+| Ordered price events | `1bfe71ec44390cd3e92c827529f8b9c252f26bcd1438448b1838999e2ac81c40` |
+| Local database dump | `7f5e0b9908dd998a4d058f3a52a9b4de0b6c422ecffb1470ba55846f7327abfb` |
+
+All 54 tests passed with the PostgreSQL tests enabled. They exercised concurrent first imports, repeat imports, pinned capture deletion, altered event evidence, migration checksum rejection and transaction rollback after both DDL and data errors. The first rollback test placed its deliberately broken migration inside the market archive, which correctly rejected the unexpected file before reaching the database. Moving that fixture outside the archive exercised the intended database constraint failure. Dependency checks passed. The existing SDK dependency deprecation warning persists.
+
+The restore drill covered the database catalog on this machine. Recovery after loss of the original market files, off-device backup and production database roles remain open. No operator action is required now. Review the FYERS reply when received. Minute option volume and OI remain unqualified, and Stage 1 remains in `NO TRADE`.
+
+### Index replay and source-file recovery, 4 December 2026
+
+Implemented `backup-index-replay` and `restore-index-replay`. A scoped logical export records one verified PostgreSQL replay and copies the four original evidence files for each of its two pinned FYERS index captures. The backup metadata SHA-256 binds the parameters, event digest and capture references. Each manifest also pins the request metadata. Restore verifies these bytes in a staging directory and reconciles the replay before publishing. An identical retry can finish or verify a previous restore. Existing nonmatching evidence causes an error.
+
+| Genuine 9 March drill | Result |
+|---|---|
+| Backup directory | `var/index-replay-backup-20260309` |
+| Backup metadata SHA-256 | `7e6bb37c29fa799a5932c49aac97cf8c618f4be3f476a784bbc9a350a4152151` |
+| Fresh destination database and archive | `trading_recovery_20260309_ddcaf3172b`, `var/index-replay-restored-20260309` |
+| Recovered data | Two capture rows, one replay row, 750 ordered OHLC events |
+| Reproduced event SHA-256 | `1bfe71ec44390cd3e92c827529f8b9c252f26bcd1438448b1838999e2ac81c40` |
+
+The restore process blocked Python file opens and directory enumeration under the original history root and recorded zero attempts. A separate retry reproduced the same digest. A missing raw response and an altered Parquet file in scratch copies each returned exit 2 before the destination archive was published. The real backup and original evidence were preserved.
+
+All 56 automated tests passed with PostgreSQL integration enabled. New cases cover recovery into an empty database after moving the fixture source away, readback with the fixture backup also moved away, retry, exclusion of an unreferenced receipt, missing and altered versions of all four file types, an incorrect backup digest and preservation of a nonmatching destination. Dependency checks passed. The existing SDK dependency deprecation warning persists.
+
+The database server was stopped after verification. No user action is needed. This drill covers one replay on one machine using the installed calendar, application and dependencies. Scheduled and off-device backups, full application recovery and production access controls remain open. Stage 1 remains in `NO TRADE`.
+
+### Full index archive reconciliation, 4 December 2026
+
+Added `reconcile-index-archive`. It compares every PostgreSQL index capture row from one read-only snapshot with the local receipts. Each intact receipt is checked against its original response, request metadata and Parquet. The shared archive reader also verifies provider, instrument and other provenance fields across the files. Equivalent observations are grouped by symbol, date and normalized candle hash. Distinct receipt IDs remain visible.
+
+| Genuine March 9 archive | Result |
+|---|---|
+| Registered captures verified | 2 of 2, NIFTY and BANKNIFTY |
+| Missing or changed registered captures | 0 |
+| Additional intact receipts | 2 NIFTY receipts, each with 375 rows |
+| Unreadable or incomplete entries | 0 |
+| CLI exit | 1 for the two uncataloged receipts |
+
+The additional receipt IDs are `d08ccd38f8ec3dfbe2e0a2813bb741ad1f146ca6a43fa2f450eb4c231bd89e6f` and `e21d43182a675a43c3d9a1eb9a57892508a635424dc78efb5eb50bb79ca1fe3c`. Both share normalized observations SHA-256 `7566545053af7732b6844798fdbd40013edf91e9ecd7f0bf42ab69e475a54d0a` with the pinned NIFTY capture. In a scratch copy that omitted the entire pinned NIFTY directory, the command correctly reported that exact ID missing, both equivalents uncataloged and BANKNIFTY matched. Both genuine checks used PostgreSQL with read-only transactions enforced.
+
+All 59 tests passed with PostgreSQL integration enabled. Regression cases include receipt-level matching, loss of an archive root, divergent database metadata, damaged capture bytes, an interrupted capture, an empty uncataloged response, and files with recomputed checksums but inconsistent source or instrument metadata. Dependency checks passed. The existing SDK dependency deprecation warning persists. The local server was stopped after verification.
+
+No user action is required. The audit covers local index receipts and reads the filesystem after taking its database snapshot. It does not establish completeness beyond recorded evidence or benchmark large-scale collection. FYERS option minute volume and OI remain unqualified. Stage 1 remains in `NO TRADE`.
+
+### Individual index receipt registration, 4 December 2026
+
+Added `register-index-capture` for one explicitly named receipt. It verifies raw and Parquet values, provenance, the reviewed session grid, and agreement among same-symbol, same-day receipts. Under the catalog write lock it checks existing same-session rows against the archive before inserting and reading back the selected capture. It can register either index independently.
+
+Both additional genuine NIFTY receipts listed above were inserted. Each immediate retry returned `created=false`. Full reconciliation then returned exit 0 with four matched rows, zero uncataloged receipts, zero missing or changed receipts and no archive issues. The catalog still held one replay. Before and after registration, a fresh replay reproduced the same two pinned inputs, 750 ordered events and event SHA-256 `1bfe71ec44390cd3e92c827529f8b9c252f26bcd1438448b1838999e2ac81c40` under replay ID `1efdb6b060ab1f28ba71cff0a6972a81af16a6c1eedcab625c7fbe56610150a6`.
+
+All 64 automated tests passed with PostgreSQL enabled. The new cases exercised digest validation, concurrent first registration and retries, rollback on disagreement with a cataloged peer, missing or corrupt evidence, conflicting observations, empty responses, incomplete session edges and preservation of the pinned replay. Dependency checks passed. The existing SDK dependency deprecation warning persists.
+
+No user action is required. Coverage remains one genuine index session. Registration currently scans the local index archive. Large-scale scan cost and storage capacity monitoring remain open. Stage 1 remains in `NO TRADE` while the FYERS option minute volume and OI investigation is pending.
+
+### Archive storage capacity, 4 December 2026
+
+Added the offline `storage-report` command. It measures logical file bytes and queries the volume for each configured evidence root. It counts pending data, reports access errors and missing required capture or projection files, and preserves measurable subtotals when another path is unavailable. It performs no collection or cleanup.
+
+| Market evidence | Files | File bytes |
+|---|---:|---:|
+| Index history | 16 | 166,298 |
+| Contract master | 2 | 15,791,841 |
+| Expired options and projections | 20 | 286,867 |
+| Exchange listings, discovery and projections | 10 | 4,942,518 |
+| **Total** | **48** | **21,187,524** |
+
+At 17:17 IST the workspace volume reported 60,808,155,136 free bytes out of 104,856,547,328. Both genuine CLI runs returned exit 1. The development account could measure seven files totaling 20,694,364 bytes. The archive owner could measure 44 files totaling 5,342,541 bytes and received access errors on the contract master and the NSE listings projection. These two subtotals overlap. To reconstruct the table, the owner's subtotal was combined with only the two contract files (15,791,841 bytes) and the two projection files (53,142 bytes) measured by the development account. Independent PowerShell file counts and lengths agreed for all disjoint parts. Across the accessible portions there were no pending markers or missing required files reported.
+
+All 68 automated tests passed with PostgreSQL integration enabled. New coverage includes exact counts, overlapping or missing roots, denied directory enumeration, links, volume query failures, pending bytes, and required files for observed and empty captures. Dependency checks passed. The existing SDK dependency deprecation warning persists. The test server was stopped after the run.
+
+This baseline measures regular-file lengths on one workstation. Free space is a point-in-time sample. Single-identity coverage, physical allocation, scheduled monitoring and large-scale growth remain unverified. No operator action is required. Stage 1 remains in `NO TRADE`.
+
+### Reconciliation and pinned replay benchmark, 4 December 2026
+
+Ran `scripts/benchmark_index.py` at 21:50 IST against local PostgreSQL 18.7 using Windows sign-in and read-only transactions. The index archive held four verified receipts, 16 files and 166,298 bytes. The pinned March 9 replay covered NIFTY and BANKNIFTY, one minute per candle through 15:30 IST. Each operation ran in a fresh CLI process. PostgreSQL startup and the subsequent test suite were outside the timer. Each pair ran reconciliation before replay. OS and database caches were left in their normal state.
+
+| End-to-end wall time (ms) | First | Five subsequent samples | Repeated median |
+|---|---:|---|---:|
+| Reconcile full index archive | 790.475 | 406.330, 401.212, 354.228, 343.431, 358.248 | 358.248 |
+| Verify cataloged DuckDB replay | 659.154 | 524.549, 567.408, 463.978, 453.454, 469.384 | 469.384 |
+
+| SHA-256 reproduced in every pair | Digest |
+|---|---|
+| Canonical reconciliation JSON | `999d43083d708ada084fa96a3d91d4729f250e91cb4507d5090e3859007599df` |
+| Canonical replay receipt JSON | `a787360e8552930218ac1ec5aa650e71e3a128e7fc812a02d8683728687046cd` |
+| Ordered 750 events | `1bfe71ec44390cd3e92c827529f8b9c252f26bcd1438448b1838999e2ac81c40` |
+
+All 12 timed invocations succeeded. A separate run with an intentionally incorrect expected event digest exited 1 before reporting timings. All 68 automated tests passed with PostgreSQL enabled, and dependency checks passed. The existing SDK dependency deprecation warning persists. The server was stopped after testing. These timings apply to one small archive and include Python startup. Throughput on larger archives and live trading latency remain unmeasured.
+
+**Operator action for the next session.** From the project root, use `.\scripts\Connect-Fyers.ps1` with the existing Non-Trading App. After profile verification succeeds, run `.\.venv\Scripts\python.exe -m trading fetch-history NIFTY 2026-03-06` in that same window. If it returns exit 0, run the corresponding `BANKNIFTY` command. The helper sets the two required variables in that PowerShell process. Keep credentials in the local masked prompts. No API request was sent during the preflight. The FYERS option volume and OI investigation remains separate and Stage 1 stays in `NO TRADE`.
+
+### Second verified index session, 4 December 2026
+
+The operator supplied the March 6 FYERS captures. Offline verification of both March 6 and March 9 returned exit 0. Every index-day had 375 scheduled minutes, zero missing or unexpected timestamps, and exact raw-to-Parquet agreement. The March 6 capture IDs are `22c178cf0f92eccb07ada4773231488ee05646233176b34106ed0569fe8b4949` for NIFTY and `3e7c3ff2603bcdc1cbed05366407f7b7fe21c91cbd4c9836df573815887940a4` for BANKNIFTY.
+
+| Session | Replay ID at 15:30 IST | Ordered event SHA-256 |
+|---|---|---|
+| March 6 | `da9e2761837b7557e0f8250765548fd9609bef4dca81877be4edd7d10cd3c32f` | `df376a9f85452410c96698956c08c34423d131aecc27018a846b88016203e95c` |
+| March 9 | `1efdb6b060ab1f28ba71cff0a6972a81af16a6c1eedcab625c7fbe56610150a6` | `1bfe71ec44390cd3e92c827529f8b9c252f26bcd1438448b1838999e2ac81c40` |
+
+The March 6 insertion and repeat returned the same receipt. Read-only verification reproduced both replays. An independent calculation parsed the pinned original responses, reconstructed the one-minute OHLC events using decimal prices and candle-close availability, sorted by UTC availability and symbol, and matched both ordered digests. There were 750 unique symbol/minute events per day. The full catalog reconciled six captures and contained two replay rows. The March 9 digest matched the earlier benchmark.
+
+All 68 automated tests passed with PostgreSQL enabled. Dependency checks passed. The existing SDK dependency deprecation warning persists. The local server was stopped after verification. No operator action is required. These checks establish reproducibility for two sessions. Strategy performance, executable prices and disputed option volume and OI remain unqualified. Stage 1 remains in `NO TRADE`.
+
+### Chronological replay across March 6 and 9, 4 December 2026
+
+Added `replay-catalog-sessions` to reproduce selected receipts in one read-only catalog snapshot and expose the events available through an inclusive cutoff. Both genuine receipts were supplied in reverse order. The output was chronological by availability time and symbol. A separate calculation reconstructed one-minute OHLC events directly from the four pinned FYERS responses, checked their raw checksums and compared the complete visible event list and both daily slice hashes at each cutoff.
+
+| Cutoff (IST) | Visible events |
+|---|---:|
+| Friday 15:29:59.999999 | 748 |
+| Friday 15:30:00 | 750 |
+| Saturday and Sunday, each at noon | 750 |
+| Monday 09:15:00 and 09:15:59.999999 | 750 |
+| Monday 09:16:00 | 752 |
+| Monday 15:30:00 | 1,500 |
+
+All eight cutoffs matched. From Friday close through the instant before Monday's first candle close, the event digest equaled Friday's pinned digest. At Monday close each 750-event slice reproduced its previously recorded daily SHA-256. The combined ordered digest was `8faff51e1b496f9a31c9bdc1e3f099e59db867ee9373046648d8bf10fc68f174`.
+
+All 70 automated tests passed with PostgreSQL enabled, including the session boundary, reversed inputs, preserved prefixes, duplicate dates, mixed bar durations, existing receipt cutoffs and corrupt catalog evidence. Dependency checks passed. The previous SDK dependency deprecation warning persists. The local server was stopped after verification. Session membership is retrospective, and actual delivery latency remains unverified. No operator action is needed. Stage 1 remains in `NO TRADE`.
+
+### Within-session index returns, 4 December 2026
+
+`index-returns` produced 1,500 chronological rows and 1,496 simple returns across the March 6 and March 9 pins. The four session-opening values were null. Two unit tests passed and a separate read-only test matched every close and return to exact rational arithmetic on the archived raw responses. The 754 rows available at Monday 09:17 IST equaled the prefix of the close-of-day result. The full row SHA-256 was `490bddcd7f46cb8642e47fa8172860c04c9f5524fd9b4c0ba2896ebfd38846bf`. The price-only result is descriptive. No operator action is needed.
+
+### Synchronized index return windows, 4 December 2026
+
+Across the two sessions, `index-relationships --window-bars 15` produced 750 aligned rows including 720 complete volatility and correlation windows. All matched independent calculations using the standard-library sample standard deviation and Pearson correlation to the reported 12 decimal places within floating-point tolerance. All return spreads matched exact rational subtraction. The genuine prefix check, three feature unit tests and both protected-data tests passed. The full row digest was `9d1c3bdc8eaadf7eb72dc1dc1dfbea11c4517f96e144d72e047a9847a8e9d5ae`. Two sessions provide descriptive evidence only. No operator action is needed.
+
+### Index features across all supported bar durations, 5 December 2026
+
+Two read-only archive tests passed against ten pinned replay receipts. The table covers both Indian sessions and both indices. Each return used the last original FYERS minute close in its completed interval. All paired spreads, sample standard deviations and defined correlations matched independent calculations.
+
+| Bar minutes | Index bars | Within-session returns | Complete five-return paired windows |
+|---:|---:|---:|---:|
+| 1 | 1,500 | 1,496 | 740 |
+| 3 | 500 | 496 | 240 |
+| 5 | 300 | 296 | 140 |
+| 15 | 100 | 96 | 40 |
+| 30 | 48 | 44 | 14 |
+
+The last complete 30-minute bar ends at 15:15 IST on both days. The 15 remaining minutes still appear at eligible shorter resolutions. The ten receipt IDs are pinned in `tests/test_observed_features.py`. No operator action is needed for this check.
+
+### March 9 paired option and underlying prices, 5 December 2026
+
+`option-price-moves` reverified the two retrospective sample calls and reproduced 750 paired minutes. Each option's daily open, high, low and last trade agreed with the pinned NSE final bhavcopy. An independent test read both original option responses and both original index responses, matched every timestamp and closing price, and reproduced all 748 pairs of fractional returns. The other two rows are the first close of each contract. The ordered row SHA-256 was `15713aa06a4fc0955dbc39eece69cab19802bb95725a3fa440bbc762290828e7`. Cutoffs before the first close, at the first close and at noon matched full-session prefixes. The sample and exchange cross-check use end-of-day evidence. Bid/ask, fills, live delivery time, volume and OI remain unqualified.
+
+The PostgreSQL-enabled test run passed 74 tests, with the three protected-data tests run separately. All three passed against the archive. Dependency checks passed. The existing aiohttp deprecation warning persists. No operator action is needed for the two-call replay. A separate March 5 preflight found both index captures missing and neither credential variable present in the collector process.
+
+### Realized index outcomes by horizon, 5 December 2026
+
+`index-outcomes` exposes a historical outcome at its ending candle close, with separate timestamps and prices for the anchor and the outcome. Both closes must belong to the same index and session. On the March 6 and 9 one-minute replays, the 1-, 5-, 15-, 60- and 180-minute horizons yielded 1,496, 1,480, 1,440, 1,260 and 780 outcomes respectively. All were independently reconstructed from the original responses. The audit also reproduced the 60-minute horizon on 30-minute bars and verified cutoff behavior for all six configurations. The one-minute bars' 60-minute outcome row SHA-256 was `d431b11018d527c7f6d81d29e77df7bbc669d81fae8e082a331c1a976f29ea82`.
+
+The final PostgreSQL-enabled run passed 75 tests. The four protected-data tests passed in a separate read-only catalog run, bringing the total to 79 passed and zero failed. The dependency check passed. The existing aiohttp deprecation warning persists. Outcomes overlap and cover two dates. Forecast skill, independent holdout evidence and strategy performance remain unverified. Stage 1 stays in `NO TRADE`.
+
+### Three verified index sessions, 5 December 2026
+
+Both March 5 captures reconciled with their Parquet files and the complete 375-minute grid. The capture IDs were `dc26a742eab84f9c59bedb4904a8c985411d8130b2677f2b3de8d1183d8299a6` for NIFTY and `89267ae618f2098e960911e054ff75c4a938e48030ef24553dda60875838a8f5` for BANKNIFTY. Both registered successfully. All eight index receipts matched the catalog. Five March 5 replay pins were created, covering every supported bar width.
+
+On March 5, 6 and 9, 2,250 unique one-minute OHLC events matched the original FYERS responses. The test supplied the replay IDs in reverse order and compared each visible prefix with an independently reconstructed timeline at 13 cutoffs. These included the instants before and at every first and final candle close, and Saturday noon. The full timeline SHA-256 was `4840c166002a250d9bd2c7efe3d19e9b1902ffb06a712bc2ce4f632d2a226793`. The earlier two-session timeline, return and 15-bar relationship digests reproduced exactly.
+
+Across the three dates the five supported bar widths passed raw-close, return and paired-window checks. The one-minute series yielded 2,244 within-session returns. The realized outcome tests covered 1, 5, 15, 60 and 180 minutes on one-minute bars and 60 minutes on 30-minute bars. All 75 standard and PostgreSQL tests passed. All five protected-data tests passed separately. Dependency checks passed. Actual feed latency and predictive performance remain unverified. No operator action is needed.
+
+### Workstation replay timings, 5 December 2026
+
+Timed the full chronological CLI against the same eight-receipt archive (32 files, 332,562 bytes). Each size ran in a separate block with one initial invocation and five repeats, using fresh Python processes and normal caches. The cutoff was March 9 at 15:30 IST. Each run checked the serialized events against an independent raw-candle checksum and verified the complete command output was stable. The original reconciliation benchmark also passed. Supplying an intentionally incorrect digest terminated the timeline benchmark before it returned timings.
+
+| Sessions selected | Events | Initial time (ms) | Five-repeat median (ms) |
+|---|---:|---:|---:|
+| March 5 | 750 | 1,142.995 | 1,172.208 |
+| March 5, 6 | 1,500 | 1,330.895 | 972.802 |
+| March 5, 6, 9 | 2,250 | 1,324.797 | 1,593.076 |
+
+All 18 measured commands passed. Wall times include process startup, archive verification, database reads, DuckDB replay and JSON output. The two-session median was lower than the one-session median in this run. This small, sequential benchmark cannot establish throughput at larger archive sizes. No operator action is needed.
+
+### Verified offline research rows, 6 December 2026
+
+`index-research-rows` joins each index's trailing features at its anchor close with a same-symbol, same-session return available at the later outcome close. On the three one-minute replay pins, a 15-return window and 60-minute horizon yielded 1,890 mature outcomes. Removing 90 warm-up rows left 1,800 eligible rows. At 10:30:59.999999 IST on March 5 the result was empty. At 10:31 it contained the first two outcomes. The three-session archive test compared every join and checked four cutoff prefixes. A separate unit test changed a later close and verified that only the outcome changed.
+
+All 82 distinct tests passed across the PostgreSQL-enabled suite and six read-only archive tests. The existing Windows virtual environment passed `pip check`. The FYERS SDK dependency still emits the recorded aiohttp deprecation warning.
+
+The three sessions were selected retrospectively. Adjacent 60-minute outcomes overlap, actual publication latency remains unknown, and these dates are reserved for development. The pending FYERS minute-volume and OI discrepancy, missing executable quotes and unverified fills still prevent execution-quality estimates. Portfolio risk enforcement, cost-aware backtesting, untouched holdout validation, strategy qualification and MegaBull paper reconciliation remain open. The policy retains the ₹50,000 baseline and entries stay disabled.

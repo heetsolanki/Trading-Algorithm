@@ -4,7 +4,7 @@ import csv
 import io
 import zipfile
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -12,8 +12,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from .alignment import option_session, session_option_capture
-from .archive import digest
-from .history import IST
+from .archive import digest, json_digest
+from .history import IST, SYMBOLS
+from .index_features import simple_return
 from .listings import BHAV, DAY, NSE_HASHES, SAMPLES
 
 PRIOR_DAY = "2026-03-06"
@@ -21,22 +22,24 @@ PRIOR_BHAV = "BhavCopy_NSE_FO_0_0_0_20260306_F_0000.csv.zip"
 PRIOR_SHA256 = "925bcb068f8edcce4752913f1ff1be9a1c3f522cfd2b923f06abc73cf64d4a28"
 
 
+def _daily_prices(table, row):
+    # NSE publishes a last traded price and a separate official close.
+    return {
+        "open": (table["option_open"][0].as_py(), Decimal(row["OpnPric"])),
+        "high": (max(table["option_high"].to_pylist()), Decimal(row["HghPric"])),
+        "low": (min(table["option_low"].to_pylist()), Decimal(row["LwPric"])),
+        "last": (table["option_close"][-1].as_py(), Decimal(row["LastPric"])),
+    }
+
+
 def compare_day(table, row):
-    # Compare the final traded price. NSE also publishes a distinct official close.
-    last_oi = table["option_open_interest"][-1].as_py()
     volume = int(row["TtlTradgVol"])
     lot = int(row["NewBrdLotQty"])
     quantities = table["option_volume"].to_pylist()
     open_interest = table["option_open_interest"].to_pylist()
     exchange_oi = int(row["OpnIntrst"])
-    checks = {
-        "open": (table["option_open"][0].as_py(), Decimal(row["OpnPric"])),
-        "high": (max(table["option_high"].to_pylist()), Decimal(row["HghPric"])),
-        "low": (min(table["option_low"].to_pylist()), Decimal(row["LwPric"])),
-        "last": (table["option_close"][-1].as_py(), Decimal(row["LastPric"])),
-        "quantity": (sum(quantities), volume * lot),
-        "open_interest": (last_oi, exchange_oi),
-    }
+    checks = _daily_prices(table, row)
+    checks.update(quantity=(sum(quantities), volume * lot), open_interest=(open_interest[-1], exchange_oi))
     comparisons = {field: dict(fyers=str(fyers) if fyers is not None else None, nse=str(nse),
                                matches=fyers == nse) for field, (fyers, nse) in checks.items()}
     return dict(all_match=all(v["matches"] for v in comparisons.values()), fields=comparisons,
@@ -92,20 +95,66 @@ def minute_evidence(table, row, prior):
                 oi_null_minutes=oi.count(None))
 
 
-def reconcile_day(index_root, option_root, listing_root, *, inspect_minutes=False):
+def _daily_inputs(index_root, option_root, listing_root):
     session = option_session(index_root, option_root, listing_root, capture=False)
     if not session["both_aligned"]:
         raise ValueError("Daily comparison requires two verified, aligned option sessions")
     pairs = {pair["option_symbol"]: pair for pair in session["pairs"].values()}
     current = _exchange_rows(listing_root, BHAV, NSE_HASHES[BHAV], DAY, pairs)
+    return session, pairs, current
+
+
+def _paired_table(pair, columns=None):
+    file = pair["paired_parquet"]
+    raw = Path(file["path"]).read_bytes()
+    if digest(raw) != file["parquet_sha256"]:
+        raise ValueError("Aligned projection changed before daily verification")
+    return pq.ParquetFile(pa.BufferReader(raw)).read(columns=columns)
+
+
+def option_price_moves(index_root, option_root, listing_root, as_of):
+    """Replay two retrospectively selected calls using matched, completed minute closes."""
+    if as_of.utcoffset() is None:
+        raise ValueError("Option price cutoff must include a UTC offset")
+    as_of = as_of.astimezone(timezone.utc)
+    session, _, exchange = _daily_inputs(index_root, option_root, listing_root)
+    rows, inputs = [], {}
+    for name, pair in session["pairs"].items():
+        symbol = pair["option_symbol"]
+        table = _paired_table(pair, ["start_utc", "available_at_utc", "index_close",
+                                     "option_open", "option_high", "option_low", "option_close"])
+        if any(source != nse for source, nse in _daily_prices(table, exchange[symbol]).values()):
+            raise ValueError(f"Daily price reconciliation failed for {symbol}")
+        inputs[symbol] = dict(index_symbol=SYMBOLS[name], index_capture_id=pair["index_capture_id"],
+                              option_capture_id=pair["option_capture_id"],
+                              paired_parquet_sha256=pair["paired_parquet"]["parquet_sha256"])
+        prior_option = prior_index = None
+        for start, end, option, index in zip(*(table[c] for c in (
+                "start_utc", "available_at_utc", "option_close", "index_close")), strict=True):
+            # The verified option projection stores UTC timestamps in milliseconds.
+            end = datetime.fromtimestamp(end.value // 1000, timezone.utc)
+            if end > as_of:
+                break
+            start = datetime.fromtimestamp(start.value // 1000, timezone.utc)
+            option, index = option.as_py(), index.as_py()
+            rows.append(dict(option_symbol=symbol, index_symbol=SYMBOLS[name], start_utc=start.isoformat(),
+                             available_at_utc=end.isoformat(), option_close=str(option), index_close=str(index),
+                             option_return=simple_return(option, prior_option), index_return=simple_return(index, prior_index)))
+            prior_option, prior_index = option, index
+    rows.sort(key=lambda row: (row["available_at_utc"], row["option_symbol"]))
+    return dict(format_version=1, source="FYERS", session=DAY, selection="retrospective",
+                listing_capture_id=session["listing_capture_id"], inputs=inputs, nse_daily_sha256=NSE_HASHES[BHAV],
+                as_of_utc=as_of.isoformat(), availability="modeled candle close", row_count=len(rows),
+                rows_sha256=json_digest(rows), rows=rows, decision="NO TRADE", entries_enabled=False)
+
+
+def reconcile_day(index_root, option_root, listing_root, *, inspect_minutes=False):
+    session, pairs, current = _daily_inputs(index_root, option_root, listing_root)
     prior = _exchange_rows(listing_root, PRIOR_BHAV, PRIOR_SHA256, PRIOR_DAY, pairs) if inspect_minutes else {}
     results = {}
     for symbol, pair in pairs.items():
         file = pair["paired_parquet"]
-        raw = Path(file["path"]).read_bytes()
-        if digest(raw) != file["parquet_sha256"]:
-            raise ValueError("Aligned projection changed before daily verification")
-        table = pq.ParquetFile(pa.BufferReader(raw)).read()
+        table = _paired_table(pair)
         row = current[symbol]
         results[symbol] = dict(option_capture_id=pair["option_capture_id"],
                                paired_parquet_sha256=file["parquet_sha256"], **compare_day(table, row))

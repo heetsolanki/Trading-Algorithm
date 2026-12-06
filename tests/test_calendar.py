@@ -113,3 +113,27 @@ class CalendarTests(unittest.TestCase):
         other.write_bytes(CALENDAR_PATH.read_bytes().replace(b"15:30", b"15:29"))
         with patch("trading.calendar.CALENDAR_PATH", other), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(main(["--archive", str(self.root), "verify-session", str(DAY)]), 2)
+
+    def test_valid_file_checksums_with_inconsistent_provenance(self):
+        for name in ("request.json", "candles.parquet"):
+            receipt = self.capture("NIFTY", DAY, [self.start])
+            folder = self.root / receipt["capture_id"]
+            path = folder / name
+            manifest = json.loads((folder / "manifest.json").read_bytes())
+            if name == "request.json":
+                request = json.loads(path.read_bytes())
+                request["source"] = "other"
+                path.write_bytes(json.dumps(request).encode())
+                manifest["request_sha256"] = digest(path.read_bytes())
+            else:
+                table = pq.ParquetFile(path).read()
+                attrs = dict(table.schema.metadata)
+                attrs[b"symbol"] = b"other"
+                pq.write_table(table.replace_schema_metadata(attrs), path)
+                manifest["parquet_sha256"] = digest(path.read_bytes())
+            revised = json.dumps(manifest).encode()
+            (folder / "manifest.json").write_bytes(revised)
+            folder.rename(self.root / digest(revised))
+        audit = coverage(self.root)
+        self.assertFalse(audit["sessions"])
+        self.assertEqual(len(audit["archive_issues"]), 2)

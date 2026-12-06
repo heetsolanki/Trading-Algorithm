@@ -32,7 +32,7 @@ Complete authorization in the browser, then copy the full redirected address int
 
 ## Read the result
 
-The first verified session is 9 March 2026. Both NIFTY and BANKNIFTY have all 375 scheduled one-minute candles in the local archive. To reproduce the check without contacting FYERS, run `.\.venv\Scripts\python.exe -m trading verify-session 2026-03-09` from the repository root as the Windows user who captured the data. The expected result is `both_indices_complete: true` and an empty `archive_issues` list.
+The verified index sessions are 5, 6 and 9 March 2026. Each contains all 375 scheduled one-minute candles for both NIFTY and BANKNIFTY. To check a session offline as the archive owner, run `.\.venv\Scripts\python.exe -m trading verify-session 2026-03-05` with the desired date. All three returned `both_indices_complete: true` and an empty `archive_issues` list.
 
 `fetch-history` uses the official FYERS v3 Python SDK’s synchronous `FyersModel.history(data=...)` method. The SDK sends one GET to `https://api-t1.fyers.in/data/history`. The collector preserves the original response body for validation and hashing. The install setting above builds the SDK’s pinned aiohttp dependency in pure Python on Windows CPython 3.15. [FYERS historical data](https://fyers.in/api-docs/v3/api/market-data/historical-data)
 
@@ -135,3 +135,160 @@ From the Windows account that owns the index archive, supply the session date an
 The default timeframe is one minute. The 3-, 5-, 15- and 30-minute bars are derived from complete, consecutive one-minute candles starting at the session open. Each bar becomes visible at its modeled close. A short interval at the end of a session is omitted for a timeframe it cannot complete. Actual historical delivery latency is unknown.
 
 The command audits both index captures against the session calendar, original response and Parquet. Output identifies the selected capture IDs, file hashes and calendar version. Full-session checks determine sample eligibility retrospectively. The events contain only timestamps, index identity and OHLC. FYERS has been contacted about option volume and OI; this replay uses neither field. The workstation stays in `NO TRADE`.
+
+## Register and verify an index replay in PostgreSQL
+
+The local development cluster uses PostgreSQL 18.7 on `127.0.0.1:55439` and authenticates the archive owner's Windows account through SSPI. From the repository root on this workstation, start the instance if it is stopped, then use the existing `trading_catalog` database. FYERS sign-in is unnecessary for these commands. [PostgreSQL Windows binaries](https://www.enterprisedb.com/download-postgresql-binaries) · [PostgreSQL Windows authentication](https://www.postgresql.org/docs/18/sspi-auth.html)
+
+```powershell
+$pgCtl = '.\var\postgresql-18.7\pgsql\bin\pg_ctl.exe'
+& $pgCtl -D var/catalog-pgdata status
+if ($LASTEXITCODE -eq 3) { & $pgCtl -D var/catalog-pgdata -l var/catalog-pgdata/server.log -w start }
+$env:PGPORT = '55439'
+$env:PGUSER = $env:USERNAME
+$env:PGDATABASE = 'trading_catalog'
+.\.venv\Scripts\python.exe -m trading catalog-index-replay 2026-03-09 --as-of 2026-03-09T15:30:00+05:30
+.\.venv\Scripts\python.exe -m trading verify-catalog-replay 1efdb6b060ab1f28ba71cff0a6972a81af16a6c1eedcab625c7fbe56610150a6
+```
+
+On a fresh machine, provision a local PostgreSQL database and a role permitted to create the `trading_audit` schema. Set `PGPORT`, `PGDATABASE` and `PGUSER` for that instance. Where password authentication is required, supply an owner-restricted libpq password file using `PGPASSFILE`. The first import installs the schema transactionally. Repeating the same inputs checks the stored receipt. Verification reads the pinned raw and Parquet evidence again and checks the ordered event digest.
+
+To include the database integration tests in the full suite, use the dedicated local `trading_catalog_test` database with a role allowed to create disposable test databases. Each case creates and removes its own databases.
+
+```powershell
+$env:PGDATABASE = 'trading_catalog_test'
+$env:TRADING_TEST_POSTGRES = '1'
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+Remove-Item Env:TRADING_TEST_POSTGRES
+$env:PGDATABASE = 'trading_catalog'
+& $pgCtl -D var/catalog-pgdata -m fast -w stop
+```
+
+## Recover a cataloged index replay
+
+**No setup or action is pending on this workstation.** The March 9 drill recovered the replay into a separate PostgreSQL database and archive. The following commands are for repeating the procedure. They assume the project server is running and the Windows account and port are set as above.
+
+1. Select the source database. Supply the replay ID and a new backup directory under an existing parent. Keep the returned `backup_sha256` separately so recovery can check the backup against the original receipt.
+
+   ```powershell
+   $env:PGDATABASE = 'trading_catalog'
+   $replayId = '1efdb6b060ab1f28ba71cff0a6972a81af16a6c1eedcab625c7fbe56610150a6'
+   .\.venv\Scripts\python.exe -m trading backup-index-replay $replayId var/my-index-backup
+   ```
+
+2. To repeat verification using the **existing March 9 backup and recovery database**, use their recorded values below. For a fresh drill, select an empty local database, a new archive directory, and the trusted checksum for the chosen backup.
+
+   ```powershell
+   $env:PGDATABASE = 'trading_recovery_20260309_ddcaf3172b'
+   $checksum = '7e6bb37c29fa799a5932c49aac97cf8c618f4be3f476a784bbc9a350a4152151'
+   .\.venv\Scripts\python.exe -m trading restore-index-replay var/index-replay-backup-20260309 $checksum var/index-replay-restored-20260309
+   ```
+
+The scoped backup contains the catalog parameters and receipt, plus the manifest, request metadata, original response and Parquet for each pinned index. Restore checks file membership and hashes, reconstructs the catalog transactionally, then reads it back and replays prices from the restored archive. Success returns exit 0 and the reproduced event digest. Missing or changed evidence returns exit 2. Retrying verifies an identical existing restore. Recovery requires the compatible application, pinned calendar and runtime. The drill used same-disk storage and covers one replay.
+
+## Reconcile the full index archive
+
+All eight FYERS index receipts matched PostgreSQL. March 5 and 6 each have one receipt per index. March 9 has three equivalent NIFTY receipts and one BANKNIFTY receipt. Each date has pinned replays for all five supported bar widths. Each one-minute replay contains 750 OHLC events.
+
+With the local catalog running, the following read-only commands reproduce the March 6 and March 9 receipts respectively.
+
+```powershell
+.\.venv\Scripts\python.exe -m trading verify-catalog-replay da9e2761837b7557e0f8250765548fd9609bef4dca81877be4edd7d10cd3c32f
+.\.venv\Scripts\python.exe -m trading verify-catalog-replay 1efdb6b060ab1f28ba71cff0a6972a81af16a6c1eedcab625c7fbe56610150a6
+```
+
+To reproduce the check with the local server running and the catalog connection settings above, use `.\.venv\Scripts\python.exe -m trading reconcile-index-archive` with `PGDATABASE=trading_catalog`. The command reads a PostgreSQL snapshot and scans every entry in `var/history`. It compares capture IDs, provider, symbol, session date, and raw and Parquet hashes. Within each capture it also checks the request, manifest, Parquet provenance and original candle values.
+
+Exit 0 means the inventories match. Exit 1 returns discrepancies, including intact uncataloged receipts, missing or unreadable evidence and unfinished captures. Exit 2 means the check could not finish, for example because PostgreSQL was unavailable. `equivalent_receipts` groups matching observations for the same symbol and date while preserving each receipt ID. Use `verify-session` for calendar completeness and `verify-catalog-replay` for the ordered replay digest. A capture published during the scan may require a second run after collection finishes.
+
+To register a specific receipt, use `register-index-capture` with its capture ID and the same local connection settings. For example, repeating the following command on the current catalog returns `created=false` for one of the verified NIFTY receipts.
+
+```powershell
+.\.venv\Scripts\python.exe -m trading register-index-capture d08ccd38f8ec3dfbe2e0a2813bb741ad1f146ca6a43fa2f450eb4c231bd89e6f
+```
+
+Registration rechecks the local archive and the selected symbol's scheduled minutes. The selected capture must be complete and observed. All receipts for that symbol and date must agree on candle values, and previously cataloged receipts for the same session must be present with matching hashes. A successful first registration reports `created=true`. A retry verifies the existing row. The read-only reconciliation command remains available separately.
+
+## Measure archive storage
+
+Run `.\.venv\Scripts\python.exe -m trading storage-report` to sample file sizes and free space offline. It scans `var/history`, `var/contracts`, `var/expired-options` and the entire `var/listings` tree. The existing archive path options can select other disjoint roots. The measurement covers market evidence and its projections. Backups, restored copies, PostgreSQL files, logs, credentials and software caches under other roots fall outside that footprint.
+
+Each root reports its regular-file count, the sum of file lengths in bytes, bytes in pending captures, and free and total space on its volume. Pending bytes are included in the file total. Free space on a shared volume appears under each root and must be counted once. Filesystem allocation, compression, directory overhead and the rate of future collection can affect physical storage needs.
+
+Exit 0 indicates a completed measurement with no reported structural issues. Exit 1 includes partial measurements and identifies inaccessible paths, active or interrupted captures, or unavailable required files. Exit 2 indicates a configuration or command error. The report skips links and reports them. Use the archive verification commands for checksums and candle completeness.
+
+On 4 December the four roots held **48 files totaling 21,187,524 bytes (20.21 MiB)**. The volume had **56.63 GiB free** at measurement time. The totals were cross-checked under two Windows identities with different directory access. A run under either identity alone returns a partial report. No operator action is needed for this milestone.
+
+## Reproduce the March 9 index benchmark
+
+From the repository root, use the archive owner's Windows account with the local PostgreSQL server running and the `trading_catalog` connection settings above. The benchmark uses the normal read-only reconciliation and replay commands. It takes the pinned replay ID and an independently recorded SHA-256 for the ordered events.
+
+```powershell
+.\.venv\Scripts\python.exe scripts/benchmark_index.py 1efdb6b060ab1f28ba71cff0a6972a81af16a6c1eedcab625c7fbe56610150a6 1bfe71ec44390cd3e92c827529f8b9c252f26bcd1438448b1838999e2ac81c40
+```
+
+Each pair runs reconciliation first, then replay. Each command starts a new Python process. The timer covers process startup through exit, including archive verification, database access and JSON output. The runner checks each command's canonical JSON digest and compares each replay's ordered event digest to the supplied value. It returns a timing report only after every pair passes. The default is one initial pair and five additional pairs. Use `--repeats` to change the latter.
+
+For four verified receipts totaling 166,298 bytes, repeated medians were 358.248 ms for reconciliation and 469.384 ms for replay. All six pairs reproduced the same results, including 750 ordered events. The measurement describes one session on this workstation with normal cache behavior.
+
+## Replay the Friday close through the Monday open
+
+With the local catalog running and the archive owner's connection settings above, select the two pinned sessions and an inclusive cutoff. This example displays the event count at Monday's first completed minute.
+
+```powershell
+$friday = 'da9e2761837b7557e0f8250765548fd9609bef4dca81877be4edd7d10cd3c32f'
+$monday = '1efdb6b060ab1f28ba71cff0a6972a81af16a6c1eedcab625c7fbe56610150a6'
+$result = .\.venv\Scripts\python.exe -m trading replay-catalog-sessions $friday $monday --as-of 2026-03-09T09:16:00+05:30
+if ($LASTEXITCODE -eq 0) { ($result | ConvertFrom-Json).event_count }
+```
+
+The expected count is 752, including one newly available candle per index. At 09:15:59.999999 IST the count is 750. At Monday's close it is 1,500. The result includes ordered OHLC events, their SHA-256, and a count and digest for each session's visible events.
+
+Supply one replay ID per selected date, all with the same bar duration. The command verifies the selected receipts in a read-only PostgreSQL snapshot and returns events in session order. Each event must satisfy both its receipt's original cutoff and the requested cutoff. Session selection is explicit and retrospective. Candle close is the modeled availability time. Actual FYERS publication latency remains unverified.
+
+## Descriptive index price features
+
+With the same catalog settings and pinned IDs, run `index-returns $friday $monday --as-of 2026-03-09T15:30:00+05:30` through `python -m trading`. Each row contains a simple return in fractional units, calculated as the close change divided by the prior close for that index within that session. The first value per index and session is null. Results use decimal arithmetic and round half-even to 12 places. The input event digest, replay IDs, cutoff and feature row digest accompany each result.
+
+Use `index-relationships` with the same arguments and `--window-bars 15` to measure the BANKNIFTY minus NIFTY one-bar return, each index's trailing sample standard deviation, and their Pearson correlation. Each pair shares the same candle start and availability. The window counts consecutive pairs of observed returns within one session. The standard deviations are in fractional return units per bar. Correlation is null during warm-up and when either variance is zero. The window is a descriptive input and carries no fitted trading weight.
+
+The verified March 6 and 9 receipt IDs for 1-, 3-, 5-, 15- and 30-minute bars are in `TIMEFRAME_PINS` in `tests/test_observed_features.py`. Use the two IDs for the desired bar width. At 30 minutes, the last complete interval ends at 15:15 IST. To repeat the raw-close and window checks from the archive owner's shell, connect to the local `trading_catalog` as above, set `$env:TRADING_TEST_OBSERVED='1'`, then run `.\.venv\Scripts\python.exe -m unittest discover -s tests -p test_observed_features.py -v`.
+
+## Replay the March 9 option prices
+
+Run `.\.venv\Scripts\python.exe -m trading option-price-moves --as-of 2026-03-09T12:00:00+05:30` as the archive owner. It works offline and uses the March 9 NIFTY 24,000 call and BANKNIFTY 56,000 call. Each row pairs a completed option close with its underlying close and shows each one's simple return since its previous minute close. The first return for each instrument is null. Noon yields 330 paired rows and the full day yields 750.
+
+The contract sample and daily price checks are retrospective. Prices come from FYERS. The dated NSE file independently checks each option's daily open, high, low and last trade. The report records the raw capture IDs, aligned file checksums and exchange file checksum. It makes no use of traded quantity or open interest in calculating returns. Executable quotes and actual publication latency remain unverified.
+
+## Reproduce realized index outcomes
+
+With the local catalog and pins above, run `index-outcomes $friday $monday --horizon-minutes 60 --as-of 2026-03-09T15:30:00+05:30` through `python -m trading`. The one-minute replay produces 1,260 historical outcomes. Each row compares the anchor close with the same index's close one hour later in that session. The row becomes available at the later close. Choose a horizon from 1 to 180 minutes that is a multiple of the replay bar width. Overlapping outcomes share observations. Their count does not measure independent forecast performance.
+
+## Replay all three verified index sessions
+
+Use the catalog connection settings and the `$friday` and `$monday` pins above. The March 5 captures are already registered. The following command runs offline.
+
+```powershell
+$thursday = '8eb230960d3ebb06158dcaa1028b0539c32b01ed823c7d36d2018044b23e4644'
+$run = .\.venv\Scripts\python.exe -m trading replay-catalog-sessions $thursday $friday $monday --as-of 2026-03-09T15:30:00+05:30
+if ($LASTEXITCODE -eq 0) { $run | ConvertFrom-Json | Select-Object event_count, events_sha256 }
+```
+
+Expect 2,250 events and SHA-256 `4840c166002a250d9bd2c7efe3d19e9b1902ffb06a712bc2ce4f632d2a226793`. At Saturday noon the count is 1,500. At the first Monday close it is 1,502. The protected-data tests use the `THREE_DAYS` pins in `tests/test_observed_features.py` to verify the boundaries, index returns, paired windows and matured outcomes from the archived responses.
+
+To repeat the end-to-end three-session timing, run the following from the same catalog shell. The program checks the returned event list against the expected digest on every run. On this workstation the median of five repeated invocations was 1.593 seconds.
+
+```powershell
+$expected = '4840c166002a250d9bd2c7efe3d19e9b1902ffb06a712bc2ce4f632d2a226793'
+.\.venv\Scripts\python.exe scripts/benchmark_index.py $thursday $expected --also-replay $friday --also-replay $monday --as-of 2026-03-09T15:30:00+05:30
+```
+
+## Reproduce the index research rows
+
+With the same three replay IDs and catalog connection, run the following command in the archive owner's shell.
+
+```powershell
+.\.venv\Scripts\python.exe -m trading index-research-rows $thursday $friday $monday --window-bars 15 --horizon-minutes 60 --as-of 2026-03-09T15:30:00+05:30
+```
+
+Each row binds the features at a completed anchor bar to the same index's realized return at the outcome close. The inclusive cutoff applies to outcome maturity. Session-opening warm-up removes 90 of 1,890 mature outcomes at these settings. The result includes both timestamps, replay IDs and the ordered row digest. All three dates are development data.

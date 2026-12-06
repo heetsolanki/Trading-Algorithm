@@ -3,6 +3,7 @@
 import json
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,6 +13,7 @@ from trading.alignment import LISTING_CAPTURE, SESSION, option_session
 from trading.archive import save_capture
 from trading.history import HistoryRequest
 from trading.listings import SAMPLES
+from trading.option_daily import option_price_moves
 
 
 class AlignmentTests(unittest.TestCase):
@@ -77,6 +79,24 @@ class AlignmentTests(unittest.TestCase):
             self.assertEqual(pair["index_only_epoch"], [[self.minutes[-1], self.minutes[-1] + 60]])
             self.assertEqual(pair["option_only_epoch"], [[self.minutes[-1] + 60, self.minutes[-1] + 120]])
             self.assertNotIn("paired_parquet", pair)
+
+    def test_price_replay_requires_qualified_daily_prices_and_complete_alignment(self):
+        args = self.root / "index", self.root / "options", self.root
+        cutoff = datetime.fromtimestamp(self.minutes[1] + 60, timezone.utc)
+        with self.assertRaisesRegex(ValueError, "offset"):
+            option_price_moves(*args, cutoff.replace(tzinfo=None))
+        with self.assertRaisesRegex(ValueError, "two verified"):
+            option_price_moves(*args, cutoff)
+        with patch("trading.expired_option.fetch_sdk_history", side_effect=self.response):
+            self.run_session(True)
+        # Supply only NSE price fields. The feature has no daily volume or OI input.
+        prices = {f"NSE:{s}": dict(OpnPric="1", HghPric="5", LwPric="1", LastPric="2") for s in SAMPLES.values()}
+        with patch("trading.option_daily._exchange_rows", return_value=prices):
+            result = option_price_moves(*args, cutoff)
+            self.assertEqual([r["option_return"] for r in result["rows"]], [None, None] + ["0.000000000000"] * 2)
+            prices["NSE:" + SAMPLES["NIFTY"]]["LastPric"] = "3"
+            with self.assertRaisesRegex(ValueError, "price reconciliation"):
+                option_price_moves(*args, cutoff)
 
     def test_denial_stops_network_and_a_later_run_can_recover(self):
         with patch("trading.expired_option.fetch_sdk_history", return_value=b'{"s":"error","code":-16}') as fetch:

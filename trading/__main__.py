@@ -12,7 +12,7 @@ from .expired_option import probe, verify_probe
 from .history import SYMBOLS, HistoryRequest, fetch_history
 from .listings import capture_discovery, project_exchange, verify_discovery, verify_exchange
 from .option_parquet import project_option
-from .option_daily import check_daily_source, reconcile_day
+from .option_daily import check_daily_source, option_price_moves, reconcile_day
 from .policy import APPROVED_POLICY
 from .replay import BAR_MINUTES, replay_index_prices
 
@@ -22,9 +22,10 @@ def main(argv=None):
     parser.add_argument("--archive", type=Path, default=Path("var/history"))
     parser.add_argument("--master-archive", type=Path, default=Path("var/contracts"))
     parser.add_argument("--option-archive", type=Path, default=Path("var/expired-options"))
-    parser.add_argument("--listing-archive", type=Path, default=Path("var/listings/2026-03-09"))
+    parser.add_argument("--listing-archive", type=Path)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("status", help="Show policy and audit local capture integrity")
+    commands.add_parser("storage-report", help="Measure market archive file sizes and available volume space")
     commands.add_parser("fetch-contracts", help="Archive the public FYERS NSE F&O symbol master")
     commands.add_parser("verify-nse-listings", help="Verify the March 9 exchange contract evidence offline")
     commands.add_parser("project-nse-listings", help="Publish or verify the dated NSE option inventory offline")
@@ -32,6 +33,8 @@ def main(argv=None):
     commands.add_parser("capture-option-session", help="Fetch missing March 9 calls and check index alignment")
     commands.add_parser("verify-option-session", help="Reproduce the March 9 option/index alignment offline")
     commands.add_parser("verify-option-day", help="Compare option minute aggregates with the dated NSE report")
+    moves = commands.add_parser("option-price-moves", help="Replay March 9 call and underlying minute returns offline")
+    moves.add_argument("--as-of", required=True, type=datetime.fromisoformat, help="Inclusive timestamp with UTC offset")
     commands.add_parser("inspect-option-minutes", help="Locate volume anomalies and measure observed OI changes offline")
     commands.add_parser("capture-daily-options", help="Fetch missing FYERS daily bars and compare all three sources")
     commands.add_parser("verify-daily-options", help="Reproduce the FYERS minute, daily and NSE comparison offline")
@@ -54,24 +57,83 @@ def main(argv=None):
     commands.add_parser("catalog-index-replay", parents=[replay], help="Record verified index replay inputs in local PostgreSQL")
     catalog_check = commands.add_parser("verify-catalog-replay", help="Reproduce a pinned PostgreSQL replay receipt")
     catalog_check.add_argument("replay_id")
+    timeline = argparse.ArgumentParser(add_help=False)
+    timeline.add_argument("replay_ids", nargs="+")
+    timeline.add_argument("--as-of", type=datetime.fromisoformat, required=True, help="ISO timestamp with UTC offset")
+    commands.add_parser("replay-catalog-sessions", parents=[timeline], help="Replay pinned index sessions through an inclusive cutoff")
+    commands.add_parser("index-returns", parents=[timeline], help="Calculate within-session close-to-close returns")
+    pairs = commands.add_parser("index-relationships", parents=[timeline], help="Describe synchronized index returns")
+    pairs.add_argument("--window-bars", type=int, required=True)
+    outcomes = commands.add_parser("index-outcomes", parents=[timeline], help="Report matured same-session index returns")
+    outcomes.add_argument("--horizon-minutes", required=True, type=int)
+    research = commands.add_parser("index-research-rows", parents=[timeline], help="Pair historical anchor features with matured returns")
+    research.add_argument("--horizon-minutes", required=True, type=int)
+    research.add_argument("--window-bars", required=True, type=int)
+    commands.add_parser("reconcile-index-archive", help="Compare every index capture with the local PostgreSQL catalog")
+    register = commands.add_parser("register-index-capture", help="Register one verified index receipt by capture ID")
+    register.add_argument("capture_id")
+    backup = commands.add_parser("backup-index-replay", help="Copy one verified catalog record and its market evidence")
+    backup.add_argument("replay_id")
+    backup.add_argument("destination", type=Path)
+    restore = commands.add_parser("restore-index-replay", help="Recover an index replay into a separate archive and database")
+    restore.add_argument("backup", type=Path)
+    restore.add_argument("backup_sha256")
+    restore.add_argument("destination", type=Path)
     fetch = commands.add_parser("fetch-history", help="Capture one prior date of index minute bars")
     fetch.add_argument("underlying", choices=SYMBOLS)
     fetch.add_argument("day", type=date.fromisoformat, help="Indian civil date YYYY-MM-DD")
     args = parser.parse_args(argv)
+    if args.listing_archive is None:
+        args.listing_archive = Path("var/listings" if args.command == "storage-report" else "var/listings/2026-03-09")
     code = 0
     try:
-        if args.command == "catalog-index-replay":
+        if args.command == "storage-report":
+            from .storage import storage_capacity
+            result = storage_capacity(dict(index_history=args.archive, contracts=args.master_archive,
+                                           expired_options=args.option_archive, listings=args.listing_archive))
+            code = int(not result["complete"])
+        elif args.command == "register-index-capture":
+            from .catalog import register_index_capture
+            result = register_index_capture(args.archive, args.capture_id)
+        elif args.command == "reconcile-index-archive":
+            from .catalog import reconcile_index_archive
+            result = reconcile_index_archive(args.archive)
+            code = int(not result["catalog_matches_archive"])
+        elif args.command == "backup-index-replay":
+            from .recovery import backup_replay
+            result = backup_replay(args.archive, args.replay_id, args.destination)
+        elif args.command == "restore-index-replay":
+            from .recovery import restore_replay
+            result = restore_replay(args.backup, args.backup_sha256, args.destination)
+        elif args.command == "catalog-index-replay":
             from .catalog import catalog_replay
             result = catalog_replay(args.archive, args.day, args.as_of, args.bar_minutes)
         elif args.command == "verify-catalog-replay":
             from .catalog import verify_catalog_replay
             result = verify_catalog_replay(args.archive, args.replay_id)
+        elif args.command in ("replay-catalog-sessions", "index-returns", "index-relationships",
+                              "index-outcomes", "index-research-rows"):
+            from .catalog import replay_catalog_sessions
+            result = replay_catalog_sessions(args.archive, args.replay_ids, args.as_of)
+            if args.command == "index-research-rows":
+                from .index_outcomes import index_research_rows
+                result = index_research_rows(result, args.window_bars, args.horizon_minutes)
+            elif args.command == "index-outcomes":
+                from .index_outcomes import realized_index_returns
+                result = realized_index_returns(result, args.horizon_minutes)
+            elif args.command in ("index-returns", "index-relationships"):
+                from .index_features import index_relationships, index_returns
+                result = index_returns(result)
+                if args.command == "index-relationships":
+                    result = index_relationships(result, args.window_bars)
         elif args.command == "replay-index-prices":
             result = replay_index_prices(args.archive, args.day, args.as_of, args.bar_minutes)
         elif args.command in ("capture-daily-options", "verify-daily-options"):
             result = check_daily_source(args.archive, args.option_archive, args.listing_archive,
                                         capture=args.command == "capture-daily-options")
             code = int(not result["comparable_fields_agree"])
+        elif args.command == "option-price-moves":
+            result = option_price_moves(args.archive, args.option_archive, args.listing_archive, args.as_of)
         elif args.command in ("verify-option-day", "inspect-option-minutes"):
             result = reconcile_day(args.archive, args.option_archive, args.listing_archive,
                                    inspect_minutes=args.command == "inspect-option-minutes")

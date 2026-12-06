@@ -1,0 +1,240 @@
+"""Opt-in read-only cross-checks against the owner's pinned March 2026 evidence."""
+
+import contextlib
+import hashlib
+import io
+import json
+import os
+import statistics
+import unittest
+from datetime import datetime, timezone
+from decimal import Decimal
+from fractions import Fraction
+from pathlib import Path
+
+from trading.__main__ import main
+
+
+PINS = ("da9e2761837b7557e0f8250765548fd9609bef4dca81877be4edd7d10cd3c32f",
+        "1efdb6b060ab1f28ba71cff0a6972a81af16a6c1eedcab625c7fbe56610150a6")
+TIMEFRAME_PINS = {
+    1: PINS,
+    3: ("75f7dd573b9e0d038d7e716851a404216497ce2c74c4f2ed686755132d021d58",
+        "efb24b34543a6d3d545d69c3c01b584cbf33b631c4e06e8d40a1a1af14a14c21"),
+    5: ("3650e2392ae42416f41d5a962287ffb21d21da7cf6a8af2d83b8096e7b4cbfe0",
+        "e4da1ecf814437a517efeb865372cce5bdbf6c5bad3fa74342f0ea7247b6afbf"),
+    15: ("46f868a0ce52894e64471f91c84c92ee2a9310b2c6ef34bbc25ba6833a1156cc",
+         "e10d7bdd7d5d5e0b7895e72bc7a5a26b3bd58bbc429837bf5ca8c999d75b12ec"),
+    30: ("5b1464710b22bc0df227d76747ab3222455fd017b1fd3969aa67b363c1ed5a4e",
+         "3e1e51ceb585e268819c2b68266a50985a142540a0b10fba8abd91bea58478c5"),
+}
+MARCH5_PINS = {
+    1: "8eb230960d3ebb06158dcaa1028b0539c32b01ed823c7d36d2018044b23e4644",
+    3: "ea7eaa8ede5949abeda99dfffd0c6ccba6c037db509d030484c7f243532b0306",
+    5: "c2432e5aaa5a3d797a2da33e2fd4673055e0aa81b5d9d3daf2cfbe6077f1422b",
+    15: "d4048df6bd2431f215ddbc8c0bc97f47a4835d7ef629ab6c2f12ce9b770aa8f1",
+    30: "300963a8c485018d95f26a362272ca6c56b9435e0dfbe0bd0f5af11951600bde",
+}
+THREE_DAYS = {width: (MARCH5_PINS[width], *pins) for width, pins in TIMEFRAME_PINS.items()}
+
+
+@unittest.skipUnless(os.getenv("TRADING_TEST_OBSERVED") == "1", "requires protected March 5, 6 and 9 captures")
+class ObservedFeaturesTests(unittest.TestCase):
+    def command(self, *args):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(main(list(args)), 0)
+        return json.loads(out.getvalue())
+
+    def test_three_sessions_at_each_open_and_close(self):
+        expected = []
+        dates = ("2026-03-05", "2026-03-06", "2026-03-09")
+        pins = THREE_DAYS[1]
+        for day, pin in zip(dates, pins, strict=True):
+            captures = self.command("verify-catalog-replay", pin)["captures"]
+            self.assertEqual(set(captures), {"NSE:NIFTY50-INDEX", "NSE:NIFTYBANK-INDEX"})
+            for symbol, capture in captures.items():
+                raw = (Path("var/history") / capture["capture_id"] / "response.bin").read_bytes()
+                self.assertEqual(hashlib.sha256(raw).hexdigest(), capture["raw_sha256"])
+                candles = json.loads(raw, parse_float=Decimal)["candles"]
+                self.assertEqual(len(candles), 375)
+                for epoch, *values, _ in candles:
+                    start = datetime.fromtimestamp(epoch, timezone.utc)
+                    self.assertEqual(start.date().isoformat(), day)
+                    close = datetime.fromtimestamp(epoch + 60, timezone.utc)
+                    prices = dict(zip(("open", "high", "low", "close"), (format(v, ".8f") for v in values), strict=True))
+                    expected.append(dict(symbol=symbol, start_utc=start.isoformat(), available_at_utc=close.isoformat(), **prices))
+        expected.sort(key=lambda r: (r["available_at_utc"], r["symbol"]))
+        self.assertEqual(len({(r["start_utc"], r["symbol"]) for r in expected}), 2250)
+        cutoffs = [(f"{day}T{clock}+05:30", i * 750 + count) for i, day in enumerate(dates)
+                   for clock, count in (("09:15:59.999999", 0), ("09:16:00", 2),
+                                        ("15:29:59.999999", 748), ("15:30:00", 750))]
+        cutoffs.append(("2026-03-07T12:00:00+05:30", 1500))
+        for cutoff, count in cutoffs:
+            with self.subTest(cutoff=cutoff):
+                report = self.command("replay-catalog-sessions", *reversed(pins), "--as-of", cutoff)
+                self.assertEqual(report["events"], expected[:count])
+                self.assertEqual(report["event_count"], count)
+                self.assertEqual([s["replay_id"] for s in report["sessions"]], list(pins))
+        # Reproduce the previously published two-session result after the archive grew.
+        friday_monday = self.command("replay-catalog-sessions", *PINS, "--as-of", "2026-03-09T15:30:00+05:30")
+        self.assertEqual(friday_monday["events"], expected[750:])
+        self.assertEqual(friday_monday["events_sha256"], "8faff51e1b496f9a31c9bdc1e3f099e59db867ee9373046648d8bf10fc68f174")
+
+    def test_every_return_from_original_closes(self):
+        for width, pins in THREE_DAYS.items():
+            with self.subTest(minutes=width):
+                self.check_returns(width, pins)
+        early = self.command("index-returns", *PINS, "--as-of", "2026-03-09T09:17:00+05:30")
+        full = self.command("index-returns", *PINS, "--as-of", "2026-03-09T15:30:00+05:30")
+        self.assertEqual(full["rows_sha256"], "490bddcd7f46cb8642e47fa8172860c04c9f5524fd9b4c0ba2896ebfd38846bf")
+        self.assertEqual(early["rows"], full["rows"][:754])
+
+    def check_returns(self, width, pins):
+        expected = {}
+        for pin in pins:
+            receipt = self.command("verify-catalog-replay", pin)
+            for symbol, cap in receipt["captures"].items():
+                raw = (Path("var/history") / cap["capture_id"] / "response.bin").read_bytes()
+                self.assertEqual(hashlib.sha256(raw).hexdigest(), cap["raw_sha256"])
+                prior = None
+                minutes = json.loads(raw, parse_float=Fraction)["candles"]
+                for epoch, _, _, _, close, _ in minutes[width-1::width]:
+                    close = Fraction(close)
+                    available = datetime.fromtimestamp(epoch + 60, timezone.utc).isoformat()
+                    ret = round(close / prior - 1, 12) if prior is not None else None
+                    expected[symbol, available] = (close, ret)
+                    prior = close
+        full = self.command("index-returns", *pins, "--as-of", "2026-03-09T15:30:00+05:30")
+        actual = {(r["symbol"], r["available_at_utc"]):
+                  (Fraction(r["close"]), None if r["simple_return"] is None else Fraction(r["simple_return"]))
+                  for r in full["rows"]}
+        self.assertEqual(actual, expected)
+        series = 2 * len(pins)
+        count = series * (375 // width)
+        self.assertEqual((full["row_count"], full["available_returns"]), (count, count - series))
+
+    def test_every_paired_window(self):
+        for width, pins in THREE_DAYS.items():
+            with self.subTest(minutes=width):
+                self.check_paired_window(width, pins, 5)
+        report = self.check_paired_window(1, PINS, 15)
+        self.assertEqual(report["rows_sha256"], "9d1c3bdc8eaadf7eb72dc1dc1dfbea11c4517f96e144d72e047a9847a8e9d5ae")
+        self.check_paired_window(1, THREE_DAYS[1], 15)
+        early = self.command("index-relationships", *PINS, "--as-of", "2026-03-09T09:31:00+05:30",
+                             "--window-bars", "15")
+        self.assertEqual(early["rows"], report["rows"][:391])
+
+    def check_paired_window(self, width, pins, window):
+        cutoff = "2026-03-09T15:30:00+05:30"
+        source = self.command("index-returns", *pins, "--as-of", cutoff)
+        report = self.command("index-relationships", *pins, "--as-of", cutoff, "--window-bars", str(window))
+        self.assertEqual(report["input_returns_sha256"], source["rows_sha256"])
+        by_key = {(r["available_at_utc"], r["symbol"]): r["simple_return"] for r in source["rows"]}
+        daily = 375 // width
+        self.assertEqual(report["row_count"], len(pins) * daily)
+        for start in range(0, len(pins) * daily, daily):
+            xs, ys = [], []
+            for i, row in enumerate(report["rows"][start:start+daily]):
+                ts = row["available_at_utc"]
+                x, y = (by_key[ts, symbol] for symbol in ("NSE:NIFTY50-INDEX", "NSE:NIFTYBANK-INDEX"))
+                if i:
+                    self.assertEqual(Fraction(row["bank_minus_nifty_return"]), Fraction(y) - Fraction(x))
+                    xs.append(float(x))
+                    ys.append(float(y))
+                else:
+                    self.assertIsNone(row["bank_minus_nifty_return"])
+                self.assertEqual(row["window_observations"], min(i, window))
+                if i < window:
+                    for field in ("nifty_return_sd", "banknifty_return_sd", "pearson_correlation"):
+                        self.assertIsNone(row[field])
+                else:
+                    for field, estimate in (("nifty_return_sd", statistics.stdev(xs[-window:])),
+                                            ("banknifty_return_sd", statistics.stdev(ys[-window:])),
+                                            ("pearson_correlation", statistics.correlation(xs[-window:], ys[-window:]))):
+                        self.assertAlmostEqual(float(row[field]), estimate, delta=5.1e-13)
+        return report
+
+    def test_every_option_and_index_move_from_original_responses(self):
+        full = self.command("option-price-moves", "--as-of", "2026-03-09T15:30:00+05:30")
+        expected = {}
+        for symbol, evidence in full["inputs"].items():
+            name = {"NSE:NIFTY50-INDEX": "NIFTY", "NSE:NIFTYBANK-INDEX": "BANKNIFTY"}[evidence["index_symbol"]]
+            option_folder = Path("var/expired-options/listed") / full["listing_capture_id"] / name / evidence["option_capture_id"]
+            index_folder = Path("var/history") / evidence["index_capture_id"]
+            sources = []
+            for folder in (option_folder, index_folder):
+                manifest = (folder / "manifest.json").read_bytes()
+                self.assertEqual(hashlib.sha256(manifest).hexdigest(), folder.name)
+                raw = (folder / "response.bin").read_bytes()
+                self.assertEqual(hashlib.sha256(raw).hexdigest(), json.loads(manifest)["raw_sha256"])
+                sources.append(json.loads(raw, parse_float=Fraction)["candles"])
+            previous = None
+            for option, index in zip(*sources, strict=True):
+                self.assertEqual(option[0], index[0])
+                prices = (Fraction(option[4]), Fraction(index[4]))
+                start = datetime.fromtimestamp(option[0], timezone.utc).isoformat()
+                end = datetime.fromtimestamp(index[0] + 60, timezone.utc).isoformat()
+                returns = tuple(round(c / p - 1, 12) for c, p in zip(prices, previous)) if previous else (None, None)
+                expected[end, symbol] = (start, evidence["index_symbol"], *prices, *returns)
+                previous = prices
+        self.assertEqual(len(expected), 750)
+        self.assertEqual(full["row_count"], 750)
+        for key, row in zip(sorted(expected), full["rows"], strict=True):
+            self.assertEqual((row["available_at_utc"], row["option_symbol"]), key)
+            values = tuple(None if row[k] is None else Fraction(row[k])
+                           for k in ("option_close", "index_close", "option_return", "index_return"))
+            self.assertEqual((row["start_utc"], row["index_symbol"], *values), expected[key])
+        for cutoff, size in (("09:15:59.999999", 0), ("09:16:00", 2), ("12:00:00", 330)):
+            result = self.command("option-price-moves", "--as-of", f"2026-03-09T{cutoff}+05:30")
+            self.assertEqual(result["rows"], full["rows"][:size])
+
+    def test_matured_outcomes_from_raw_prices(self):
+        raw_by_day = {}
+        for pin in THREE_DAYS[1]:
+            for symbol, cap in self.command("verify-catalog-replay", pin)["captures"].items():
+                raw = (Path("var/history") / cap["capture_id"] / "response.bin").read_bytes()
+                self.assertEqual(hashlib.sha256(raw).hexdigest(), cap["raw_sha256"])
+                raw_by_day[pin, symbol] = json.loads(raw, parse_float=Fraction)["candles"]
+        for width, horizon in ((1, 1), (1, 5), (1, 15), (1, 60), (1, 180), (30, 60)):
+            with self.subTest(width=width, horizon=horizon):
+                expected = []
+                for (_, symbol), minutes in raw_by_day.items():
+                    closes = minutes[width-1::width]
+                    for anchor, end in zip(closes, closes[horizon//width:]):
+                        a = datetime.fromtimestamp(anchor[0] + 60, timezone.utc).isoformat()
+                        b = datetime.fromtimestamp(end[0] + 60, timezone.utc).isoformat()
+                        p, q = Fraction(anchor[4]), Fraction(end[4])
+                        expected.append((b, symbol, a, p, q, round(q / p - 1, 12)))
+                args = ("index-outcomes", *THREE_DAYS[width], "--horizon-minutes", str(horizon), "--as-of")
+                full = self.command(*args, "2026-03-09T15:30:00+05:30")
+                self.assertEqual([(r["outcome_available_at_utc"], r["symbol"], r["anchor_available_at_utc"],
+                                   Fraction(r["anchor_close"]), Fraction(r["outcome_close"]), Fraction(r["realized_return"]))
+                                  for r in full["rows"]], sorted(expected))
+                early = self.command(*args, "2026-03-09T12:15:59.999999+05:30")
+                self.assertEqual(early["rows"], [r for r in full["rows"]
+                                 if datetime.fromisoformat(r["outcome_available_at_utc"]) <=
+                                 datetime.fromisoformat("2026-03-09T12:15:59.999999+05:30")])
+
+    def test_research_rows_align_features_at_anchor_and_wait_for_maturity(self):
+        common = (*THREE_DAYS[1], "--as-of", "2026-03-09T15:30:00+05:30")
+        returns = self.command("index-returns", *common)
+        pairs = self.command("index-relationships", *common, "--window-bars", "15")
+        outcomes = self.command("index-outcomes", *common, "--horizon-minutes", "60")
+        feature_by_key = {(r["session"], r["symbol"], r["available_at_utc"]): r["simple_return"] for r in returns["rows"]}
+        complete = {(r["session"], r["available_at_utc"]): r for r in pairs["rows"] if r["window_observations"] == 15}
+        args = ("index-research-rows", "--horizon-minutes", "60", "--window-bars", "15")
+        report = self.command(*args, *common)
+        self.assertEqual((report["matured_outcomes"], report["excluded_warmup"], report["row_count"]), (1890, 90, 1800))
+        eligible = [r for r in outcomes["rows"] if (r["session"], r["anchor_available_at_utc"]) in complete]
+        for row, label in zip(report["rows"], eligible, strict=True):
+            for key in ("session", "symbol", "anchor_available_at_utc", "outcome_available_at_utc", "realized_return"):
+                self.assertEqual(row[key], label[key])
+            day, anchor, symbol = label["session"], label["anchor_available_at_utc"], label["symbol"]
+            expected = {k: complete[day, anchor][k] for k in ("bank_minus_nifty_return", "nifty_return_sd",
+                                                               "banknifty_return_sd", "pearson_correlation")}
+            expected["simple_return"] = feature_by_key[day, symbol, anchor]
+            self.assertEqual(row["features"], expected)
+        for cutoff, count in (("2026-03-05T10:30:59.999999", 0), ("2026-03-05T10:31:00", 2),
+                              ("2026-03-06T10:30:59.999999", 600), ("2026-03-09T10:31:00", 1202)):
+            early = self.command(*args, *THREE_DAYS[1], "--as-of", cutoff + "+05:30")
+            self.assertEqual(early["rows"], report["rows"][:count])

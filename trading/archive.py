@@ -20,6 +20,16 @@ def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def json_digest(value):
+    return digest(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode())
+
+
+def _parquet_metadata(meta):
+    return dict(source=meta["source"], symbol=meta["request"]["symbol"], resolution_minutes="1",
+                kind=meta["kind"], raw_sha256=meta["raw_sha256"], received_utc=meta["received_utc"],
+                quality=meta["quality"])
+
+
 def _write(path: Path, data: bytes):
     with path.open("xb") as stream:
         stream.write(data)
@@ -83,13 +93,9 @@ def save_capture(root: Path, query: HistoryRequest, body: bytes) -> dict:
                         first_utc=datetime.fromtimestamp(starts[0].value, timezone.utc).isoformat(),
                         last_utc=datetime.fromtimestamp(starts[-1].value, timezone.utc).isoformat())
             # Embed the provenance in the portable file as well as its receipt.
-            attrs = {"source": "FYERS", "symbol": query.parameters()["symbol"],
-                     "resolution_minutes": "1", "kind": meta["kind"],
-                     "raw_sha256": raw_hash, "received_utc": received,
-                     "quality": meta["quality"]}
             path = stage / "candles.parquet"
             with path.open("xb") as stream:
-                pq.write_table(table.replace_schema_metadata(attrs), stream)
+                pq.write_table(table.replace_schema_metadata(_parquet_metadata(meta)), stream)
                 stream.flush()
                 os.fsync(stream.fileno())
             meta["parquet_sha256"] = digest(path.read_bytes())
@@ -103,14 +109,22 @@ def save_capture(root: Path, query: HistoryRequest, body: bytes) -> dict:
 
 
 def _read_capture(path):
+    if path.is_symlink() or path.is_junction() or any(
+            (path / name).is_symlink() for name in ("manifest.json", "request.json", "response.bin", "candles.parquet")):
+        raise ValueError("linked capture evidence")
     manifest = (path / "manifest.json").read_bytes()
     if digest(manifest) != path.name:
         raise ValueError("manifest checksum")
     meta = json.loads(manifest)
     if meta["format_version"] != 1:
         raise ValueError("unsupported archive version")
-    if digest((path / "request.json").read_bytes()) != meta["request_sha256"]:
+    request = (path / "request.json").read_bytes()
+    if digest(request) != meta["request_sha256"]:
         raise ValueError("request checksum")
+    keys = ("format_version", "receipt_id", "source", "kind", "underlying", "request", "received_utc", "raw_sha256")
+    if (meta["source"] != "FYERS" or meta["kind"] != "historical_index_candles"
+            or json.loads(request) != {key: meta[key] for key in keys}):
+        raise ValueError("request provenance disagrees with index receipt")
     raw_path = path / "response.bin"
     raw = raw_path.read_bytes()
     if digest(raw) != meta["raw_sha256"]:
@@ -142,6 +156,10 @@ def _read_capture(path):
         expected = CANDLE_SCHEMA.set(0, pa.field("start_utc", pa.timestamp("ms", tz="UTC")))
         if not stored.schema.equals(expected):
             raise ValueError("Parquet schema disagrees with archive format")
+        attrs = stored.schema.metadata or {}
+        if any(not isinstance(v, str) or attrs.get(k.encode()) != v.encode()
+               for k, v in _parquet_metadata(meta).items()):
+            raise ValueError("Parquet provenance disagrees with index receipt")
         if not stored.cast(CANDLE_SCHEMA, safe=True).equals(original):
             raise ValueError("Parquet rows disagree with raw response")
         expected_hash = digest(original.to_batches()[0].serialize().to_pybytes())
@@ -156,8 +174,7 @@ def _read_capture(path):
     return meta, starts
 
 
-def coverage(root: Path, *, requested_day: date | None = None) -> dict:
-    version, calendar = load_calendar()
+def scan_index_captures(root, calendar, requested_day=None):
     groups = defaultdict(list)
     issues = []
     for path in sorted(root.iterdir()) if root.exists() else ():
@@ -170,8 +187,14 @@ def coverage(root: Path, *, requested_day: date | None = None) -> dict:
             if requested_day is None or requested_day == day:
                 meta["minute_check"] = assess_minutes(calendar.get(day), starts)
                 groups[(meta["request"]["symbol"], day)].append((path.name, meta))
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
             issues.append({"capture": path.name, "issue": "unreadable or corrupt capture"})
+    return groups, issues
+
+
+def coverage(root: Path, *, requested_day: date | None = None) -> dict:
+    version, calendar = load_calendar()
+    groups, issues = scan_index_captures(root, calendar, requested_day)
     if requested_day is not None:
         for symbol in SYMBOLS.values():
             groups.setdefault((symbol, requested_day), [])
