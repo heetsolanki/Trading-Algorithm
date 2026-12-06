@@ -37,6 +37,10 @@ MARCH5_PINS = {
 }
 THREE_DAYS = {width: (MARCH5_PINS[width], *pins) for width, pins in TIMEFRAME_PINS.items()}
 FOUR_DAYS = (*THREE_DAYS[1], "a0cf6dfc3b8542461ebe703dd1aa44e84965ebfabe033747567c46a6853bb74d")
+SEVEN_DAYS = (*FOUR_DAYS,
+              "d4b0e9759a0faaa9f7f5cb813d58d7b895b4347f9b8a53a14bf7ce9f64310a20",
+              "e1bd006a92b77ec81bb82d21f695757c684c9361a166df18ff0b2eb8d1e59c79",
+              "669992bac68bddf3d91d5de31836ec503f9c62ffe794b015b860aa3fcaf4d171")
 
 
 @unittest.skipUnless(os.getenv("TRADING_TEST_OBSERVED") == "1", "requires protected March 2026 captures")
@@ -241,11 +245,11 @@ class ObservedFeaturesTests(unittest.TestCase):
             self.assertEqual(early["rows"], report["rows"][:count])
 
     def test_reference_forecasts_and_errors_match_prior_sessions_raw_closes(self):
-        pins = FOUR_DAYS
+        pins = SEVEN_DAYS
         args = ("index-baseline", *reversed(pins), "--window-bars", "15", "--horizon-minutes", "60", "--as-of")
-        report = self.command(*args, "2026-03-10T15:30:00+05:30")
+        report = self.command(*args, "2026-03-13T15:30:00+05:30")
         self.assertEqual((report["scored_rows"], report["decision"], report["entries_enabled"]),
-                         (1800, "NO TRADE", False))
+                         (3600, "NO TRADE", False))
         self.assertEqual([f["replay_id"] for f in report["folds"]], list(pins))
         prior = {}
         for i, (pin, fold) in enumerate(zip(pins, report["folds"], strict=True)):
@@ -287,3 +291,6 @@ class ObservedFeaturesTests(unittest.TestCase):
         monday = self.command(*args, "2026-03-09T15:30:00+05:30")
         self.assertEqual(monday["folds_sha256"], "cdfd0d9cd03bb49e2740dc547733a5c744cf3a8a51d505848a4d1259e02e2ec7")
         self.assertEqual(monday["folds"], report["folds"][:3])
+        tuesday = self.command(*args, "2026-03-10T15:30:00+05:30")
+        self.assertEqual(tuesday["folds_sha256"], "cada69682826c579e46314d03054a9a26e05e2b56637fc4648189d7a9a09ec82")
+        self.assertEqual(tuesday["folds"], report["folds"][:4])

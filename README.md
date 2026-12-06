@@ -32,7 +32,7 @@ Complete authorization in the browser, then copy the full redirected address int
 
 ## Read the result
 
-The verified index sessions are 5, 6, 9 and 10 March 2026. Each contains all 375 scheduled one-minute candles for both NIFTY and BANKNIFTY. To check a session offline as the archive owner, run `.\.venv\Scripts\python.exe -m trading verify-session 2026-03-10` with the desired date. All four returned `both_indices_complete: true` and an empty `archive_issues` list.
+The verified index sessions are 5, 6 and 9–13 March 2026. Each contains all 375 scheduled one-minute candles for both NIFTY and BANKNIFTY. To check a session offline as the archive owner, run `.\.venv\Scripts\python.exe -m trading verify-session 2026-03-13` with the desired date. All seven returned `both_indices_complete: true` and an empty `archive_issues` list.
 
 `fetch-history` uses the official FYERS v3 Python SDK’s synchronous `FyersModel.history(data=...)` method. The SDK sends one GET to `https://api-t1.fyers.in/data/history`. The collector preserves the original response body for validation and hashing. The install setting above builds the SDK’s pinned aiohttp dependency in pure Python on Windows CPython 3.15. [FYERS historical data](https://fyers.in/api-docs/v3/api/market-data/historical-data)
 
@@ -188,7 +188,7 @@ The scoped backup contains the catalog parameters and receipt, plus the manifest
 
 ## Reconcile the full index archive
 
-All ten FYERS index receipts matched PostgreSQL. March 5, 6 and 10 each have one receipt per index. March 9 has three equivalent NIFTY receipts and one BANKNIFTY receipt. The first three dates have pinned replays for all five supported bar widths. March 10 has a one-minute pin. Each one-minute replay contains 750 OHLC events.
+All 16 FYERS index receipts matched PostgreSQL. March 9 has three equivalent NIFTY receipts and one BANKNIFTY receipt. Each other date has one receipt per index. The first three dates have pinned replays for all five supported bar widths. March 10–13 have one-minute pins. Each one-minute replay contains 750 OHLC events.
 
 With the local catalog running, the following read-only commands reproduce the March 6 and March 9 receipts respectively.
 
@@ -313,6 +313,16 @@ $tuesday = 'a0cf6dfc3b8542461ebe703dd1aa44e84965ebfabe033747567c46a6853bb74d'
 The March 10 fold uses 900 earlier observations and scores 300 outcomes per index. The earlier three folds reproduce the March 9 checksum.
 
 ## Capture the March 11–13 development sessions
+
+The March 11–13 captures are complete. To repeat the forecast check offline in the catalog shell, use the earlier four pins and append the three session-close pins.
+
+```powershell
+$week = @($thursday, $friday, $monday, $tuesday,
+    'd4b0e9759a0faaa9f7f5cb813d58d7b895b4347f9b8a53a14bf7ce9f64310a20',
+    'e1bd006a92b77ec81bb82d21f695757c684c9361a166df18ff0b2eb8d1e59c79',
+    '669992bac68bddf3d91d5de31836ec503f9c62ffe794b015b860aa3fcaf4d171')
+.\.venv\Scripts\python.exe -m trading index-baseline @week --window-bars 15 --horizon-minutes 60 --as-of 2026-03-13T15:30:00+05:30
+```
 
 From the repository root in the same private PowerShell window used for March 10, run:
 

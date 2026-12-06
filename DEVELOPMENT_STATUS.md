@@ -2,7 +2,7 @@
 
 **6 December 2026 · Stage 1 development in progress · Entries disabled**
 
-The archive contains **ten FYERS index receipts covering eight distinct index series** across 5, 6, 9 and 10 March 2026, two aligned option captures for 9 March 2026, and one option capture for 26 March 2025. Each series contains 375 scheduled minutes. Three March 9 NIFTY receipts contain identical observations. All three option captures include open interest, implied volatility and four Greeks. March 9 open, high, low and last traded prices agree with NSE for both options. Traded quantity and final open interest disagree. One public FYERS contract-master snapshot contains 6,938 in-scope option listings. Verified historical bid/ask quotes and MegaBull paper executions: **0**. There is no performance or profitability estimate.
+The archive contains **16 FYERS index receipts covering 14 distinct index series** across 5, 6 and 9–13 March 2026, two aligned option captures for 9 March 2026, and one option capture for 26 March 2025. Each series contains 375 scheduled minutes. Three March 9 NIFTY receipts contain identical observations. All three option captures include open interest, implied volatility and four Greeks. March 9 open, high, low and last traded prices agree with NSE for both options. Traded quantity and final open interest disagree. One public FYERS contract-master snapshot contains 6,938 in-scope option listings. Verified historical bid/ask quotes and MegaBull paper executions: **0**. There is no performance or profitability estimate.
 
 ## Initial assessment
 
@@ -48,7 +48,7 @@ Research consumes versioned index replays and can now assemble timestamped featu
 
 ## Known limitations and remaining work
 
-- Authenticated index history covers four trading days. Option candles cover three contract-days, including two calls aligned with those indices. Executable spreads, point-in-time specifications across the universe and the order lifecycle still require independent evidence.
+- Authenticated index history covers seven trading days. Option candles cover three contract-days, including two calls aligned with those indices. Executable spreads, point-in-time specifications across the universe and the order lifecycle still require independent evidence.
 - Calendar coverage is limited to nine reviewed cash-market dates. Intraday halts, other special sessions, later amendments, derivatives session schedules and contract changes need independent sources. Calendar agreement verifies scheduled minute coverage only.
 - Capture directories allow concurrent local writes and retain interrupted batches. Recovery of pending directories is manual. Archive-wide reconciliation detects loss of any registered index receipt. Loss of a receipt that was never registered requires a separate trusted inventory or backup to detect. Externally anchored history, deployment ACL review and automated backups remain pending.
 - Full catalog reconciliation and single-receipt verification have a local baseline. Chronological replay has been timed for one, two and three sessions. Larger archives, peak resource use, scheduled monitoring, long-running collection, token renewal and cross-process rate limiting remain unverified.
@@ -71,7 +71,7 @@ On 3 December 2026 the application downloaded the genuine public FYERS NSE deriv
 
 ## Exact next task
 
-Collect the six missing index receipts for March 11–13 using the README batch command in the operator's private PowerShell. The reviewed v3 calendar is ready. Verify both indices for each date, register the receipts, reconcile the full catalog and pin each one-minute replay at its session close. For each date, keep the 15-return window and 60-minute horizon and train on all earlier selected sessions. Report both forecasts' mean absolute errors for each index and date, including unfavorable results. These are consecutive development sessions. Reserve separate, unseen dates for final holdout evaluation.
+Check sensitivity to overlapping evaluation outcomes across the seven development sessions. Freeze the existing training sets and forecasts. Within each index and session, start at the first eligible anchor and take the next anchor at or after the preceding outcome close. Reproduce the selected intervals and both errors from raw closes and check cutoff behavior. Keep the original every-minute evaluation as the primary result. Reserve separate, unseen dates for final holdout evaluation.
 
 **Pending external evidence:** the operator emailed FYERS about minute option volume and OI and is awaiting a reply. Keep both fields unqualified. When an answer arrives, compare its units, timestamp convention and revision policy against the archived records before changing their status. Index-price replay can proceed independently.
 
@@ -427,3 +427,17 @@ NSE Clearing lists normal rolling trade dates 2026048 through 2026050 for these 
 The archive owner's preflight found all six captures missing and zero archive issues. The collector process lacked a FYERS credential pair. The batch helper skipped two already verified dates and stopped before collection on an unreviewed date. The authenticated acquisition path for this block awaits the operator's run. All 85 distinct regressions passed, including the seven protected-data tests. Dependency checks passed.
 
 A subsequent isolated PowerShell regression exercised the actual batch script against simulated CLI statuses. A denial on the second index stopped the batch before the next date. A retry requested only the missing index and the following date, and a third invocation issued zero requests. This check uses no market records or network access. The standard and PostgreSQL run passed 79 tests, alongside the seven protected-archive checks for this milestone.
+
+### March 11–13 development results, 6 December 2026
+
+All six new index receipts passed the 375-minute grid and raw-to-Parquet checks. PostgreSQL matched all 16 archived receipts. Each new session has a pinned 750-event replay. The earlier March 9 and 10 fold digests reproduced with the later pins included.
+
+Mean absolute error in basis points of index return, with the predetermined 15-bar warm-up and 60-minute horizon:
+
+| March session | Prior training outcomes per index | NIFTY prior mean | NIFTY zero | BANKNIFTY prior mean | BANKNIFTY zero |
+|---|---:|---:|---:|---:|---:|
+| 11 | 1,200 | 28.47 | 22.18 | 30.35 | 28.14 |
+| 12 | 1,500 | 24.17 | 24.31 | 30.90 | 30.52 |
+| 13 | 1,800 | 29.04 | 28.69 | 29.60 | 30.25 |
+
+Each comparison used 300 matured outcomes per index and day. Zero had lower error in four of the six comparisons. Seven dates produced 3,600 scored outcomes across six evaluation sessions. An independent rational-arithmetic check of the original closes reproduced all forecasts and errors. The ordered fold digest was `656885775e761282d17dccf9d8dfb4833eb7b7577a4d57f3a810025720a81b53`. All 86 distinct tests passed across the PostgreSQL and protected-archive runs. All dates remain development data.
