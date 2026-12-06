@@ -10,10 +10,12 @@ from pathlib import Path
 from .history import IST
 
 
-CALENDAR_PATH = Path(__file__).with_name("data") / "nse_cash_sessions_v2.csv"
-REVIEWED_SHA256 = "4e6ff959ce590e9018506870e30a3ef3d84d6200e1720efd5dbef4788e33a344"
+CALENDAR_PATH = Path(__file__).with_name("data") / "nse_cash_sessions_v3.csv"
+REVIEWED_SHA256 = "8e10dee371d595c3bdf2fdc4a72c6cfcf33936f02f9af6734294a46b8a1ba36d"
 V1_PATH = CALENDAR_PATH.with_name("nse_cash_sessions_v1.csv")
 V1_SHA256 = "de33d81f5080370744a43ba946f68c6cd7a1be64ae3f315b27b295b1bef8714b"
+V2_SHA256 = "4e6ff959ce590e9018506870e30a3ef3d84d6200e1720efd5dbef4788e33a344"
+PREVIOUS_CALENDARS = {V1_SHA256: V1_PATH, V2_SHA256: CALENDAR_PATH.with_name("nse_cash_sessions_v2.csv")}
 NORMAL_HOURS = "https://betanseapi.nseindia.com/static/market-data/market-timings"
 REFERENCES = {
     code: f"https://nsearchives.nseindia.com/content/circulars/{code}.pdf"
@@ -62,16 +64,18 @@ def _read_calendar(path, expected_version):
 
 
 def load_calendar(*, requested_day=None, version=None):
-    if version == V1_SHA256:
-        return _read_calendar(V1_PATH, V1_SHA256)
     if version not in (None, REVIEWED_SHA256):
+        for previous_version, path in PREVIOUS_CALENDARS.items():
+            if version == previous_version:
+                return _read_calendar(path, version)
         raise ValueError("Unknown reviewed NSE calendar version")
     current = _read_calendar(CALENDAR_PATH, REVIEWED_SHA256)
-    if version is None and requested_day is not None:
-        # Preserve the receipt ID for a current schedule already reviewed in v1.
-        previous = _read_calendar(V1_PATH, V1_SHA256)
-        if requested_day in previous[1] and previous[1][requested_day] == current[1].get(requested_day):
-            return previous
+    if version is None and requested_day in current[1]:
+        # Use the earliest matching reviewed schedule to preserve existing replay IDs.
+        for previous_version, path in PREVIOUS_CALENDARS.items():
+            previous = _read_calendar(path, previous_version)
+            if previous[1].get(requested_day) == current[1][requested_day]:
+                return previous
     return current
 
 

@@ -43,7 +43,7 @@ For a repeated 403 without a provider code, contact FYERS with the UTC time, end
 - The default archive is `var/history`, excluded from Git. To use another location, put `--archive PATH` before the command. Use the same archive for both fetch and status.
 - Each completed capture has a SHA-256 ID. Its directory contains the request metadata, original HTTP 200 response body, quality manifest and, when rows pass structural validation, Parquet data. Receipts identify UTC ingestion time, source symbol, date, resolution and raw hash. Parquet times mark the start of each candle. A research replay must wait for candle completion before exposing its final values.
 - `observed` means the returned rows passed structural checks. `verify-session` audits both indices for the requested date. It re-decodes each raw response, compares its values with Parquet, then checks every expected minute start. `minute_check` lists missing and unexpected half-open ranges in UTC epoch seconds, including opening and closing gaps. A clean two-index result requires exact minute coverage for both and zero archive integrity issues. It does not authorize trading.
-- The bundled calendar covers six **cash normal-market** dates in 2026. February 1 was the Sunday budget session, March 3 was the Holi closure, and March 5, 6, 9 and 10 have regular hours. Other dates return an unknown calendar. Each audit identifies its calendar version and sources. Preserve reviewed CSVs when extending the calendar so stored replay IDs remain reproducible. [Budget circular](https://nsearchives.nseindia.com/content/circulars/CMTR72349.pdf) · [Holiday circular](https://nsearchives.nseindia.com/content/circulars/CMTR71775.pdf) · [March 5–9 schedule](https://nsearchives.nseindia.com/content/circulars/MSD73126.pdf) · [March trade dates](https://nsearchives.nseindia.com/content/circulars/CMPT72632.pdf) · [Equity market hours](https://www.nseindia.com/static/market-data/market-timings)
+- The bundled calendar covers nine **cash normal-market** dates in 2026. February 1 was the Sunday budget session, March 3 was the Holi closure, and March 5, 6 and 9–13 have regular hours. Other dates return an unknown calendar. Each audit identifies its calendar version and sources. Preserve reviewed CSVs when extending the calendar so stored replay IDs remain reproducible. [Budget circular](https://nsearchives.nseindia.com/content/circulars/CMTR72349.pdf) · [Holiday circular](https://nsearchives.nseindia.com/content/circulars/CMTR71775.pdf) · [March 5–9 schedule](https://nsearchives.nseindia.com/content/circulars/MSD73126.pdf) · [March trade dates](https://nsearchives.nseindia.com/content/circulars/CMPT72632.pdf) · [Equity market hours](https://www.nseindia.com/static/market-data/market-timings)
 - `rejected` captures retain the raw body for inspection. `empty` records zero rows. `conflict` identifies incompatible captures for a symbol and date. `review required` identifies a rejected capture in that group. Coverage withholds row totals for unresolved groups.
 - `verify-session` returns 0 only for complete two-index coverage on a scheduled trading day. It returns 1 for missing captures, holidays, unreviewed dates, mismatches and integrity issues. `status` can return 0 for an empty archive or a consistent holiday capture. Code 2 indicates a command, configuration, access or I/O error. On an interrupted write, keep the `.pending-*` directory. Status flags it for inspection. After an HTTP 429, stop requests until the applicable provider limit resets.
 
@@ -311,3 +311,13 @@ $tuesday = 'a0cf6dfc3b8542461ebe703dd1aa44e84965ebfabe033747567c46a6853bb74d'
 ```
 
 The March 10 fold uses 900 earlier observations and scores 300 outcomes per index. The earlier three folds reproduce the March 9 checksum.
+
+## Capture the March 11–13 development sessions
+
+From the repository root in the same private PowerShell window used for March 10, run:
+
+```powershell
+.\scripts\Capture-IndexSessions.ps1 -Days '2026-03-11','2026-03-12','2026-03-13'
+```
+
+The helper checks existing receipts before each session, signs in through the existing FYERS helper if the process lacks credentials, and requests each missing index once. It stops on a provider error or an archive inconsistency. An expired token requires a fresh `Connect-Fyers.ps1` sign-in. Repeating the batch skips completed captures and verifies the two-index minute grid. On success the final line reads `2026-03-13 verified.` or `2026-03-13 already verified.`

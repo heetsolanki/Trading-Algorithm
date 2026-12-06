@@ -49,7 +49,7 @@ Research consumes versioned index replays and can now assemble timestamped featu
 ## Known limitations and remaining work
 
 - Authenticated index history covers four trading days. Option candles cover three contract-days, including two calls aligned with those indices. Executable spreads, point-in-time specifications across the universe and the order lifecycle still require independent evidence.
-- Calendar coverage is limited to six reviewed cash-market dates. Intraday halts, other special sessions, later amendments, derivatives session schedules and contract changes need independent sources. Calendar agreement verifies scheduled minute coverage only.
+- Calendar coverage is limited to nine reviewed cash-market dates. Intraday halts, other special sessions, later amendments, derivatives session schedules and contract changes need independent sources. Calendar agreement verifies scheduled minute coverage only.
 - Capture directories allow concurrent local writes and retain interrupted batches. Recovery of pending directories is manual. Archive-wide reconciliation detects loss of any registered index receipt. Loss of a receipt that was never registered requires a separate trusted inventory or backup to detect. Externally anchored history, deployment ACL review and automated backups remain pending.
 - Full catalog reconciliation and single-receipt verification have a local baseline. Chronological replay has been timed for one, two and three sessions. Larger archives, peak resource use, scheduled monitoring, long-running collection, token renewal and cross-process rate limiting remain unverified.
 - All later roadmap items remain open, including the actual risk engine, simulation, trading dashboard, installation automation, Windows launcher and market-session stability tests. No unresolved test failure in the delivered slice.
@@ -71,7 +71,7 @@ On 3 December 2026 the application downloaded the genuine public FYERS NSE deriv
 
 ## Exact next task
 
-Extend the calendar and capture both indices for the next consecutive development block, March 11–13. Use the same one-minute bars, 15-return window, 60-minute horizon and two forecasts. For each date, train on eligible outcomes in all earlier selected sessions, then score both indices after maturity. Retain every session's result and report missing data explicitly. Reserve separate, unseen dates for final holdout evaluation.
+Collect the six missing index receipts for March 11–13 using the README batch command in the operator's private PowerShell. The reviewed v3 calendar is ready. Verify both indices for each date, register the receipts, reconcile the full catalog and pin each one-minute replay at its session close. For each date, keep the 15-return window and 60-minute horizon and train on all earlier selected sessions. Report both forecasts' mean absolute errors for each index and date, including unfavorable results. These are consecutive development sessions. Reserve separate, unseen dates for final holdout evaluation.
 
 **Pending external evidence:** the operator emailed FYERS about minute option volume and OI and is awaiting a reply. Keep both fields unqualified. When an answer arrives, compare its units, timestamp convention and revision policy against the archived records before changing their status. Index-price replay can proceed independently.
 
@@ -419,3 +419,9 @@ Each index's forecast used 900 eligible outcomes through the March 9 close and s
 | BANKNIFTY | 22.6992 | 22.4849 |
 
 Each series of 300 hourly outcomes contains at most five non-overlapping intervals, counting an interval beginning at the preceding close as eligible. An independent raw-close test reproduced every fold's forecasts and errors and verified the earlier three-session digest. The four-session fold digest is `cada69682826c579e46314d03054a9a26e05e2b56637fc4648189d7a9a09ec82`. All 84 distinct tests passed, including seven protected-archive tests. Dependency checks passed. March 10 is development evidence. Entries remain disabled.
+
+### March 11–13 collection preflight, 6 December 2026
+
+NSE Clearing lists normal rolling trade dates 2026048 through 2026050 for these three sessions. Calendar v3 includes the standard 375-minute cash schedule for each date. V1 and v2 remain available to reproduce older replay and recovery receipts. [March trade dates, Annexure A](https://nsearchives.nseindia.com/content/circulars/CMPT72632.pdf) · [Equity market hours](https://www.nseindia.com/static/market-data/market-timings)
+
+The archive owner's preflight found all six captures missing and zero archive issues. The collector process lacked a FYERS credential pair. The batch helper skipped two already verified dates and stopped before collection on an unreviewed date. The authenticated acquisition path for this block awaits the operator's run. All 85 distinct regressions passed, including the seven protected-data tests. Dependency checks passed.

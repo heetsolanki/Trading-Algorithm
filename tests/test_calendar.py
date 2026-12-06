@@ -14,7 +14,7 @@ import pyarrow.parquet as pq
 
 from trading.__main__ import main
 from trading.archive import coverage, digest, save_capture
-from trading.calendar import CALENDAR_PATH, REVIEWED_SHA256, V1_SHA256, assess_minutes, load_calendar
+from trading.calendar import CALENDAR_PATH, REVIEWED_SHA256, V1_SHA256, V2_SHA256, assess_minutes, load_calendar
 from trading.history import IST, HistoryRequest
 
 
@@ -70,13 +70,26 @@ class CalendarTests(unittest.TestCase):
             info = session["calendar"]
             self.assertEqual((info["kind"], info["open_ist"], info["close_ist"], info["expected_minutes"]),
                              ("regular", "09:15", "15:30", 375))
-            self.assertEqual(info["version"], REVIEWED_SHA256)
+            self.assertEqual(info["version"], V2_SHA256)
             self.assertIn("https://nsearchives.nseindia.com/content/circulars/CMPT72632.pdf", info["sources"])
         self.assertEqual(self.verify(DAY)[1]["calendar_version"], V1_SHA256)
         legacy = coverage(self.root, requested_day=day, calendar_version=V1_SHA256)
         self.assertEqual(legacy["sessions"][0]["calendar"]["kind"], "unknown")
         with self.assertRaisesRegex(ValueError, "Unknown reviewed"):
             coverage(self.root, requested_day=DAY, calendar_version="0"*64)
+
+    def test_march_11_to_13_require_new_calendar_and_genuine_captures(self):
+        for day_number in (11, 12, 13):
+            day = date(2026, 3, day_number)
+            code, audit = self.verify(day)
+            self.assertEqual(code, 1)
+            self.assertFalse(audit["both_indices_complete"])
+            self.assertEqual(audit["calendar_version"], REVIEWED_SHA256)
+            for item in audit["sessions"]:
+                self.assertEqual(item["quality"], "no capture")
+                self.assertEqual(item["calendar"]["expected_minutes"], 375)
+                self.assertEqual(item["calendar"]["kind"], "regular")
+            self.assertNotIn(day, load_calendar(version=V2_SHA256)[1])
 
     def test_detect_missing_edges_internal_gap_and_out_of_session(self):
         starts = set(range(self.start, self.end, 60))
