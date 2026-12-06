@@ -71,7 +71,7 @@ On 3 December 2026 the application downloaded the genuine public FYERS NSE deriv
 
 ## Exact next task
 
-Before fitting a feature-based forecast, record a reproducible development experiment specification (master plan §§8.3 and 11). Pin the seven development sessions, the anchor-time feature, the forecast rule, the two existing references, the horizon, both evaluation sampling rules and the error measure. Test that the training set excludes the evaluation session and that final-holdout inputs cannot enter development runs. All seven dates are already inspected. New FYERS captures are unnecessary for this engineering step.
+Run the registered return-sign experiment on the seven pinned development sessions. Reconstruct its sign groups, predictions and mean absolute errors independently from the original closes. Report every index and date for both sampling rules alongside the frozen references. Keep final holdout data outside the development archive.
 
 **Pending external evidence:** the operator emailed FYERS about minute option volume and OI and is awaiting a reply. Keep both fields unqualified. When an answer arrives, compare its units, timestamp convention and revision policy against the archived records before changing their status. Index-price replay can proceed independently.
 
@@ -456,3 +456,9 @@ Each comparison used 300 matured outcomes per index and day. Zero had lower erro
 | 13 | 31.07 | 30.82 | 33.64 | 34.09 |
 
 Values are mean absolute errors in basis points. On March 11–13 the lower-error reference in each index/day comparison was the same under both sampling rules. Both indices observe the same market sessions, and the fixed anchor schedule samples a single starting offset. Independent raw-close calculations reproduced the intervals and errors. Cutoff checks verified the first and second hourly maturities. The sensitivity fold digest was `6ee5b2d33cfe1ea84e5c8b1b229636bdb569ad18299373198592d204e3744a8c`. All 87 distinct tests passed, including eight protected-archive checks. Forecast skill and execution profitability remain unverified. Entries stay disabled.
+
+### First feature experiment registered before fitting, 6 December 2026
+
+The specification in `trading/data/index_return_sign_v1.json` fixes the seven replay IDs, the anchor-time sign of each index's own one-minute simple return, a 60-minute outcome, the fallback for an unseen sign, both existing references, both sampling rules and per-fold mean absolute error. Its canonical SHA-256 is `f9c7e4b22ffbd8766eb9d06154f69fe881847b9f6e6d27b4fe7fbe3083ad598f`. March 5 supplies the initial training data. Each of the six later sessions has an explicit list of earlier training dates.
+
+The pre-fit read-only archive check reproduced all 4,200 research rows and their registered digest. The experiment checks the names of all 16 receipts before each archive scan, then runs the ordinary raw and Parquet checks. An extra receipt, a missing receipt or a changed input digest stops the experiment. All other dates are excluded. A final holdout period still needs to be designated before strategy validation.

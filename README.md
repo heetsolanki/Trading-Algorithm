@@ -335,3 +335,7 @@ From the repository root in the same private PowerShell window used for March 10
 ```
 
 The helper checks existing receipts before each session, signs in through the existing FYERS helper if the process lacks credentials, and requests each missing index once. It stops on a provider error or an archive inconsistency. An expired token requires a fresh `Connect-Fyers.ps1` sign-in. Repeating the batch skips completed captures and verifies the two-index minute grid. On success the final line reads `2026-03-13 verified.` or `2026-03-13 already verified.`
+
+## Registered index feature experiment
+
+Run `.\.venv\Scripts\python.exe -m trading index-experiment-plan` offline to see the fixed rule, seven replay IDs, six chronological training/evaluation splits and specification digest. The experiment uses the original 16-receipt development archive. If the collection archive grows, use the global `--archive` option with an intact copy of that development snapshot. Preserve the full collection archive. Keep future holdout receipts separately.

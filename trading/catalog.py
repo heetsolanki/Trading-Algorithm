@@ -145,7 +145,7 @@ def register_index_capture(root, capture_id):
                 observations_sha256=meta["observations_sha256"], decision="NO TRADE", entries_enabled=False)
 
 
-def pinned_replay(root, params, ids):
+def pinned_replay(root, params, ids, *, inventory_sha256=None):
     try:
         day = date.fromisoformat(params["session"])
         cutoff = datetime.fromisoformat(params["as_of_utc"])
@@ -153,10 +153,11 @@ def pinned_replay(root, params, ids):
         calendar_version = params["calendar_version"]
     except (KeyError, ValueError, TypeError):
         raise ValueError("Invalid replay parameters in audit catalog") from None
-    return replay_index_prices(root, day, cutoff, bar_minutes, capture_ids=ids, calendar_version=calendar_version)
+    return replay_index_prices(root, day, cutoff, bar_minutes, capture_ids=ids, calendar_version=calendar_version,
+                               inventory_sha256=inventory_sha256)
 
 
-def _verified_sessions(root, replay_ids):
+def _verified_sessions(root, replay_ids, *, inventory_sha256=None):
     if not replay_ids or any(not re.fullmatch(r"[0-9a-f]{64}", key) for key in replay_ids):
         raise ValueError("Expected a SHA-256 replay ID for each selected session")
     sessions = []
@@ -165,7 +166,7 @@ def _verified_sessions(root, replay_ids):
         _schema(conn, install=False)
         for key in replay_ids:
             params, nifty, bank, _, _ = _read(conn, key)
-            replay = pinned_replay(root, params, dict(zip(INDEX_ORDER, (nifty, bank))))
+            replay = pinned_replay(root, params, dict(zip(INDEX_ORDER, (nifty, bank))), inventory_sha256=inventory_sha256)
             if _record(replay)[0] != key:
                 raise ValueError("Catalog replay ID disagrees with verified inputs")
             receipt = _reconcile(conn, replay, insert=False)
@@ -182,12 +183,12 @@ def verify_catalog_replay(root, replay_id):
     return verified_catalog_record(root, replay_id)["receipt"]
 
 
-def replay_catalog_sessions(root, replay_ids, as_of):
+def replay_catalog_sessions(root, replay_ids, as_of, *, inventory_sha256=None):
     """Return the visible prefix of explicitly selected, verified catalog replays."""
     if as_of.utcoffset() is None:
         raise ValueError("Replay cutoff must include a UTC offset")
     cutoff = as_of.astimezone(timezone.utc)
-    sessions = sorted(_verified_sessions(root, replay_ids), key=lambda s: s[0]["session"])
+    sessions = sorted(_verified_sessions(root, replay_ids, inventory_sha256=inventory_sha256), key=lambda s: s[0]["session"])
     if len({params["session"] for params, _, _ in sessions}) != len(sessions):
         raise ValueError("Choose only one pinned replay per session date")
     if len({params["bar_minutes"] for params, _, _ in sessions}) != 1:

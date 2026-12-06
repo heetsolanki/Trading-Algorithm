@@ -174,10 +174,13 @@ def _read_capture(path):
     return meta, starts
 
 
-def scan_index_captures(root, calendar, requested_day=None):
+def scan_index_captures(root, calendar, requested_day=None, *, inventory_sha256=None):
     groups = defaultdict(list)
     issues = []
-    for path in sorted(root.iterdir()) if root.exists() else ():
+    paths = sorted(root.iterdir(), key=lambda p: p.name) if root.exists() else []
+    if inventory_sha256 is not None and json_digest([path.name for path in paths]) != inventory_sha256:
+        raise ValueError("Index archive inventory differs from the registered development snapshot")
+    for path in paths:
         if path.name.startswith(".pending-"):
             issues.append({"capture": path.name, "issue": "incomplete capture"})
             continue
@@ -192,9 +195,9 @@ def scan_index_captures(root, calendar, requested_day=None):
     return groups, issues
 
 
-def coverage(root: Path, *, requested_day: date | None = None, calendar_version=None) -> dict:
+def coverage(root: Path, *, requested_day: date | None = None, calendar_version=None, inventory_sha256=None) -> dict:
     version, calendar = load_calendar(requested_day=requested_day, version=calendar_version)
-    groups, issues = scan_index_captures(root, calendar, requested_day)
+    groups, issues = scan_index_captures(root, calendar, requested_day, inventory_sha256=inventory_sha256)
     if requested_day is not None:
         for symbol in SYMBOLS.values():
             groups.setdefault((symbol, requested_day), [])
