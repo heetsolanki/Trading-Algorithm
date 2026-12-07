@@ -71,7 +71,7 @@ On 3 December 2026 the application downloaded the genuine public FYERS NSE deriv
 
 ## Exact next task
 
-Run the registered return-sign experiment on the seven pinned development sessions. Reconstruct its sign groups, predictions and mean absolute errors independently from the original closes. Report every index and date for both sampling rules alongside the frozen references. Keep final holdout data outside the development archive.
+Continue the options analytics work in master plan §9. Audit the two archived March 9 calls for the inputs needed to independently check provider IV and Greeks: contract identity, strike and expiry, time convention, aligned index and option prices, and dated rate and dividend inputs. Trace each available input to its source and availability time. Identify missing inputs before selecting a pricing model. Keep disputed minute volume and OI excluded. The return-sign experiment is closed on these development dates.
 
 **Pending external evidence:** the operator emailed FYERS about minute option volume and OI and is awaiting a reply. Keep both fields unqualified. When an answer arrives, compare its units, timestamp convention and revision policy against the archived records before changing their status. Index-price replay can proceed independently.
 
@@ -462,3 +462,26 @@ Values are mean absolute errors in basis points. On March 11–13 the lower-erro
 The specification in `trading/data/index_return_sign_v1.json` fixes the seven replay IDs, the anchor-time sign of each index's own one-minute simple return, a 60-minute outcome, the fallback for an unseen sign, both existing references, both sampling rules and per-fold mean absolute error. Its canonical SHA-256 is `f9c7e4b22ffbd8766eb9d06154f69fe881847b9f6e6d27b4fe7fbe3083ad598f`. March 5 supplies the initial training data. Each of the six later sessions has an explicit list of earlier training dates.
 
 The pre-fit read-only archive check reproduced all 4,200 research rows and their registered digest. The experiment checks the names of all 16 receipts before each archive scan, then runs the ordinary raw and Parquet checks. An extra receipt, a missing receipt or a changed input digest stops the experiment. All other dates are excluded. A final holdout period still needs to be designated before strategy validation.
+
+### Return-sign development result, 6 December 2026
+
+Registration commit `abb08b5` preceded the first fit. Each forecast conditions the same index's earlier 60-minute returns on the sign of its own one-minute return at the anchor close. The training set expands by complete sessions. Both score sets use the same fitted forecasts. The following mean absolute errors are in basis points of index return.
+
+| March date | Index | Sign | Prior mean | Zero | Sign, disjoint | Prior mean, disjoint | Zero, disjoint |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 6 | NIFTY | 24.60 | 24.27 | 15.14 | 17.50 | 16.52 | 7.46 |
+| 6 | BANKNIFTY | 21.01 | 20.60 | 20.12 | 16.26 | 12.41 | 12.05 |
+| 9 | NIFTY | 22.87 | 22.71 | 22.23 | 13.64 | 12.90 | 12.45 |
+| 9 | BANKNIFTY | 32.51 | 32.53 | 29.04 | 27.63 | 29.47 | 31.34 |
+| 10 | NIFTY | 16.24 | 15.96 | 18.04 | 17.42 | 17.99 | 20.21 |
+| 10 | BANKNIFTY | 22.96 | 22.70 | 22.48 | 29.32 | 28.63 | 28.28 |
+| 11 | NIFTY | 28.72 | 28.47 | 22.18 | 29.73 | 30.13 | 23.50 |
+| 11 | BANKNIFTY | 30.46 | 30.35 | 28.14 | 26.59 | 26.19 | 23.66 |
+| 12 | NIFTY | 24.21 | 24.17 | 24.31 | 17.04 | 18.44 | 19.00 |
+| 12 | BANKNIFTY | 30.96 | 30.90 | 30.52 | 22.45 | 23.94 | 21.87 |
+| 13 | NIFTY | 29.14 | 29.04 | 28.69 | 31.33 | 31.07 | 30.82 |
+| 13 | BANKNIFTY | 29.68 | 29.60 | 30.25 | 34.82 | 33.64 | 34.09 |
+
+The feature beat both references in zero of 12 primary comparisons and three of 12 disjoint comparisons. Each primary comparison uses 300 overlapping outcomes. Each disjoint comparison uses five hourly outcomes. These seven previously inspected sessions provide insufficient evidence to advance this forecast. The experiment used no final holdout, option prices or execution data. Entries remain disabled.
+
+The seven-session input digest and the two reference fold digests reproduced. The experiment fold digest was `ae6d696ae193f7266c8f2cd172292daf9ad0489e8bf004941d1124c73fb47526`. Independent calculations from raw closes reproduced every forecast digest and feature error for both sampling rules. All 93 distinct tests passed across the standard/PostgreSQL and protected-archive runs, including the protected rerun on 7 December.

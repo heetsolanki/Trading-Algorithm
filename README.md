@@ -339,3 +339,5 @@ The helper checks existing receipts before each session, signs in through the ex
 ## Registered index feature experiment
 
 Run `.\.venv\Scripts\python.exe -m trading index-experiment-plan` offline to see the fixed rule, seven replay IDs, six chronological training/evaluation splits and specification digest. The experiment uses the original 16-receipt development archive. If the collection archive grows, use the global `--archive` option with an intact copy of that development snapshot. Preserve the full collection archive. Keep future holdout receipts separately.
+
+With the archive owner's read-only catalog settings, run `.\.venv\Scripts\python.exe -m trading index-experiment`. For each index and evaluation date, the report gives the earlier dates used for training, the number of rows and fitted forecast per sign, the count of fallback predictions, and the mean absolute errors of all three forecasts. Each sampling rule has a digest of the ordered anchor times, maturity times and predictions. Errors and forecasts are fractional index returns. Multiply by 10,000 for basis points.

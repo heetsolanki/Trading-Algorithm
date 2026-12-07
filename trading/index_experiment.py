@@ -1,11 +1,16 @@
 """Pinned development experiment for the sign of the anchor bar's index return."""
 
 import json
+from collections import defaultdict
 from datetime import datetime
+from decimal import Decimal, localcontext
 from pathlib import Path
 
 from .archive import json_digest
 from .catalog import replay_catalog_sessions
+from .history import SYMBOLS
+from .index_baseline import index_baseline, non_overlapping_rows
+from .index_features import CALCULATION, fraction_text
 from .index_outcomes import index_research_rows
 
 
@@ -35,3 +40,70 @@ def _development_rows(root, spec):
     if research["rows_sha256"] != spec["research_rows_sha256"]:
         raise ValueError("Research rows differ from the registered development data")
     return research
+
+
+def _sign(row):
+    value = Decimal(row["features"]["simple_return"])
+    if value == 0:
+        return "zero"
+    return "negative" if value < 0 else "positive"
+
+
+def _fit(training, groups, prior_mean):
+    outcomes = defaultdict(list)
+    for row in training:
+        outcomes[_sign(row)].append(Decimal(row["realized_return"]))
+    forecasts = {}
+    for group in groups:
+        values = outcomes[group]
+        mean = fraction_text(sum(values) / len(values)) if values else prior_mean
+        forecasts[group] = dict(training_rows=len(values), forecast=mean)
+    return forecasts
+
+
+def _score(rows, forecasts, reference):
+    total_error = Decimal(0)
+    predictions = []
+    fallback_rows = 0
+    for row in rows:
+        group = forecasts[_sign(row)]
+        prediction = group["forecast"]
+        total_error += abs(Decimal(prediction) - Decimal(row["realized_return"]))
+        predictions.append((row["anchor_available_at_utc"], row["outcome_available_at_utc"], prediction))
+        fallback_rows += int(group["training_rows"] == 0)
+    return dict(scored_rows=len(rows), fallback_rows=fallback_rows, predictions_sha256=json_digest(predictions),
+                feature_mae=fraction_text(total_error / len(rows)) if rows else None,
+                prior_mean_mae=reference["mean_forecast_mae"], zero_mae=reference["zero_forecast_mae"])
+
+
+def run_experiment(root):
+    plan = experiment_plan()
+    spec = plan["specification"]
+    research = _development_rows(root, spec)
+    by_day_symbol = defaultdict(list)
+    for row in research["rows"]:
+        by_day_symbol[row["session"], row["symbol"]].append(row)
+    primary = index_baseline(research)
+    sensitivity = index_baseline(research, non_overlapping=True)
+    folds = []
+    with localcontext(CALCULATION):
+        for split, full, sampled in zip(plan["folds"], primary["folds"][1:], sensitivity["folds"][1:], strict=True):
+            day = split["evaluation"]
+            if day != full["session"] or day != sampled["session"]:
+                raise ValueError("Reference folds disagree with the registered evaluation dates")
+            symbols = {}
+            for symbol in SYMBOLS.values():
+                train = [r for earlier in split["training"] for r in by_day_symbol[earlier, symbol]]
+                evaluation = by_day_symbol[day, symbol]
+                reference = full["symbols"][symbol]
+                forecasts = _fit(train, spec["groups"], reference["mean_forecast"])
+                symbols[symbol] = dict(training_rows=len(train), training_through_utc=reference["training_through_utc"],
+                                       groups=forecasts, all_rows=_score(evaluation, forecasts, reference),
+                                       non_overlapping=_score(list(non_overlapping_rows(evaluation)), forecasts,
+                                                              sampled["symbols"][symbol]))
+            folds.append(dict(**split, replay_id=spec["sessions"][day], symbols=symbols))
+    return dict(experiment=spec["experiment"], specification_sha256=plan["specification_sha256"],
+                research_rows_sha256=research["rows_sha256"], reference_folds_sha256=primary["folds_sha256"],
+                non_overlapping_reference_folds_sha256=sensitivity["folds_sha256"],
+                folds=folds, folds_sha256=json_digest(folds), evidence="DEVELOPMENT ONLY",
+                decision="NO TRADE", entries_enabled=False)

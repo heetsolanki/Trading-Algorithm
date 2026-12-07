@@ -9,7 +9,7 @@ from .history import SYMBOLS
 from .index_features import CALCULATION, fraction_text
 
 
-def _non_overlapping_rows(rows):
+def non_overlapping_rows(rows):
     previous_end = None
     for row in rows:
         anchor = datetime.fromisoformat(row["anchor_available_at_utc"])
@@ -37,7 +37,7 @@ def index_baseline(research, *, non_overlapping=False):
             by_symbol = {}
             for symbol in SYMBOLS.values():
                 rows = [r for r in daily_rows if r["symbol"] == symbol]
-                selected = list(_non_overlapping_rows(rows)) if non_overlapping else rows
+                selected = list(non_overlapping_rows(rows)) if non_overlapping else rows
                 outcomes = [Decimal(r["realized_return"]) for r in selected]
                 forecast = fraction_text(totals[symbol] / counts[symbol]) if counts[symbol] else None
                 mean_mae = zero_mae = None

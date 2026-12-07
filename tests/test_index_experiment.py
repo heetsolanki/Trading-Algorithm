@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from trading.archive import json_digest, scan_index_captures
-from trading.index_experiment import experiment_plan
+from trading.index_experiment import _fit, experiment_plan, run_experiment
 
 
 class ExperimentTests(unittest.TestCase):
@@ -34,3 +34,21 @@ class ExperimentTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "development snapshot"):
                 scan_index_captures(root, {}, inventory_sha256=json_digest(["development"]))
             read.assert_not_called()
+
+    def test_substituted_replay_does_not_reach_features_or_fitting(self):
+        plan = experiment_plan()
+        with patch("trading.index_experiment.replay_catalog_sessions") as replay, \
+                patch("trading.index_experiment.index_research_rows") as features:
+            replay.return_value = dict(sessions=[dict(session="2099-01-01", replay_id="0" * 64)])
+            with self.assertRaisesRegex(ValueError, "registered development sessions"):
+                run_experiment(Path("unused"))
+            self.assertEqual(replay.call_args.args[1], list(plan["specification"]["sessions"].values()))
+            self.assertEqual(replay.call_args.kwargs["inventory_sha256"], plan["specification"]["archive_inventory_sha256"])
+            features.assert_not_called()
+
+    def test_unseen_sign_uses_previous_unconditional_mean(self):
+        training = [dict(features=dict(simple_return="0.01"), realized_return="0.02"),
+                    dict(features=dict(simple_return="0"), realized_return="0.04")]
+        groups = _fit(training, ("negative", "zero", "positive"), "0.030000000000")
+        self.assertEqual(groups["negative"], dict(training_rows=0, forecast="0.030000000000"))
+        self.assertEqual(groups["zero"], dict(training_rows=1, forecast="0.040000000000"))

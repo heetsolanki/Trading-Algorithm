@@ -322,3 +322,47 @@ class ObservedFeaturesTests(unittest.TestCase):
             for metrics in result["folds"][-1]["symbols"].values():
                 self.assertEqual((metrics["training_rows"], metrics["selected_outcomes"]), (1800, selected))
                 self.assertEqual(metrics["mean_forecast_mae"] is None, selected == 0)
+
+    def test_registered_sign_forecasts_match_original_closes(self):
+        report = self.command("index-experiment")
+        self.assertFalse(report["entries_enabled"])
+        self.assertEqual(report["reference_folds_sha256"], "656885775e761282d17dccf9d8dfb4833eb7b7577a4d57f3a810025720a81b53")
+        self.assertEqual(report["non_overlapping_reference_folds_sha256"], "6ee5b2d33cfe1ea84e5c8b1b229636bdb569ad18299373198592d204e3744a8c")
+        self.assertEqual([f["replay_id"] for f in report["folds"]], list(SEVEN_DAYS[1:]))
+        history = {}
+        for i, pin in enumerate(SEVEN_DAYS):
+            for symbol, cap in self.command("verify-catalog-replay", pin)["captures"].items():
+                raw = (Path("var/history") / cap["capture_id"] / "response.bin").read_bytes()
+                self.assertEqual(hashlib.sha256(raw).hexdigest(), cap["raw_sha256"])
+                candles = json.loads(raw, parse_float=Fraction)["candles"]
+                closes = [Fraction(c[4]) for c in candles]
+                daily = []
+                for j in range(15, len(closes) - 60):
+                    feature = round(closes[j] / closes[j-1] - 1, 12)
+                    sign = "zero" if not feature else ("positive" if feature > 0 else "negative")
+                    y = round(closes[j+60] / closes[j] - 1, 12)
+                    times = [datetime.fromtimestamp(candles[k][0] + 60, timezone.utc).isoformat() for k in (j, j+60)]
+                    daily.append((sign, y, times))
+                prior = history.setdefault(symbol, [])
+                if prior:
+                    result = report["folds"][i-1]["symbols"][symbol]
+                    mean = round(statistics.mean(y for _, y, _ in prior), 12)
+                    predictions = {}
+                    for sign in ("negative", "zero", "positive"):
+                        labels = [y for s, y, _ in prior if s == sign]
+                        predictions[sign] = round(statistics.mean(labels), 12) if labels else mean
+                        group = result["groups"][sign]
+                        self.assertEqual((group["training_rows"], Fraction(group["forecast"])),
+                                         (len(labels), predictions[sign]))
+                    for key, step in (("all_rows", 1), ("non_overlapping", 60)):
+                        sample = daily[::step]
+                        self.assertEqual(result[key]["scored_rows"], len(sample))
+                        errors = [abs(y - predictions[s]) for s, y, _ in sample]
+                        self.assertEqual(Fraction(result[key]["feature_mae"]), round(statistics.mean(errors), 12))
+                        issued = []
+                        for s, _, times in sample:
+                            p = predictions[s]
+                            issued.append([*times, format(Decimal(p.numerator) / Decimal(p.denominator), ".12f")])
+                        encoded = json.dumps(issued, separators=(",", ":")).encode()
+                        self.assertEqual(result[key]["predictions_sha256"], hashlib.sha256(encoded).hexdigest())
+                prior.extend(daily)

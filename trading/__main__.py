@@ -26,6 +26,7 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("status", help="Show policy and audit local capture integrity")
     commands.add_parser("index-experiment-plan", help="Show the registered development experiment and session splits")
+    commands.add_parser("index-experiment", help="Run the registered index return-sign development experiment")
     commands.add_parser("storage-report", help="Measure market archive file sizes and available volume space")
     commands.add_parser("fetch-contracts", help="Archive the public FYERS NSE F&O symbol master")
     commands.add_parser("verify-nse-listings", help="Verify the March 9 exchange contract evidence offline")
@@ -94,6 +95,9 @@ def main(argv=None):
         if args.command == "index-experiment-plan":
             from .index_experiment import experiment_plan
             result = experiment_plan()
+        elif args.command == "index-experiment":
+            from .index_experiment import run_experiment
+            result = run_experiment(args.archive)
         elif args.command == "storage-report":
             from .storage import storage_capacity
             result = storage_capacity(dict(index_history=args.archive, contracts=args.master_archive,
