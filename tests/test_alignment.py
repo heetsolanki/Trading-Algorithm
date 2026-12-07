@@ -14,7 +14,8 @@ from trading.archive import digest, save_capture
 from trading.expired_option import CORE, inspect_response
 from trading.history import HistoryRequest
 from trading.listings import SAMPLES
-from trading.option_daily import _listed_future, banknifty_future_prices, option_price_moves, option_pricing_inputs
+from trading.option_daily import (_listed_future, banknifty_future_prices, nifty_weekly_reference_prices,
+                                  option_price_moves, option_pricing_inputs)
 
 
 class AlignmentTests(unittest.TestCase):
@@ -169,6 +170,43 @@ class AlignmentTests(unittest.TestCase):
         (folder / name).write_bytes(raw + b" ")
         with self.assertRaisesRegex(ValueError, "checksum"):
             _listed_future(self.root, folder.name, call)
+
+    def test_weekly_references_exclude_target_and_resume_after_denial(self):
+        args = self.root / "index", self.root / "options", self.root
+        with patch("trading.expired_option.fetch_sdk_history", side_effect=self.response):
+            self.run_session(True)
+        expiry = "2026-03-10"
+        prices = dict(OpnPric="1", HghPric="5", LwPric="1", LastPric="2", FininstrmActlXpryDt=expiry)
+        rows = {"NSE:" + SAMPLES["NIFTY"]: prices}
+        for leg, key in zip(("23950CE", "23950PE", "24050CE", "24050PE"), ("45468", "45472", "45475", "45476")):
+            rows["NSE:NIFTY26310" + leg] = dict(prices, FinInstrmId=key, TckrSymb="NIFTY",
+                                                StrkPric=leg[:-2], OptnTp=leg[-2:])
+        listing = dict(expiry_date=expiry, contracts=dict(options=list(rows)))
+
+        def core_response(params, **kwargs):
+            return json.dumps(dict(s="ok", symbol=params["symbol"], schema_version=1, resolution="1",
+                                   columns=CORE, candles=self.rows)).encode()
+
+        with patch("trading.option_daily._exchange_rows", return_value=rows), \
+                patch("trading.option_daily._expiry_listing", return_value=listing):
+            with patch("trading.expired_option.fetch_sdk_history", return_value=b'{"s":"error","code":-16}') as fetch:
+                result = nifty_weekly_reference_prices(*args, capture=True)
+                fetch.assert_called_once()
+                self.assertFalse(result["prices_verified"])
+                self.assertNotIn("aligned_parquet", result)
+            with patch("trading.expired_option.fetch_sdk_history", side_effect=core_response) as fetch:
+                result = nifty_weekly_reference_prices(*args, capture=True)
+                self.assertTrue(result["prices_verified"])
+                self.assertEqual(fetch.call_count, 4)
+                self.assertNotIn("NSE:" + SAMPLES["NIFTY"], result["contracts"])
+                self.assertEqual(result, nifty_weekly_reference_prices(*args, capture=False))
+                table = pq.ParquetFile(result["aligned_parquet"]["path"]).read()
+                self.assertEqual(table.column_names, ["start_utc", "available_at_utc", "23950CE", "23950PE", "24050CE", "24050PE"])
+                rows["NSE:NIFTY2631023950PE"]["LastPric"] = "3"
+                failed = nifty_weekly_reference_prices(*args, capture=True)
+                self.assertFalse(failed["prices_verified"])
+                self.assertNotIn("aligned_parquet", failed)
+                self.assertEqual(fetch.call_count, 4)
 
     def test_denial_stops_network_and_a_later_run_can_recover(self):
         with patch("trading.expired_option.fetch_sdk_history", return_value=b'{"s":"error","code":-16}') as fetch:

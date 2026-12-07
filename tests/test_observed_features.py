@@ -1,12 +1,14 @@
 """Opt-in read-only cross-checks against the owner's pinned March 2026 evidence."""
 
 import contextlib
+import csv
 import hashlib
 import io
 import json
 import os
 import statistics
 import unittest
+import zipfile
 from datetime import datetime, timezone
 from decimal import Decimal
 from fractions import Fraction
@@ -212,6 +214,33 @@ class ObservedFeaturesTests(unittest.TestCase):
         self.assertEqual(aligned["available_at_utc"].cast("int64").to_pylist(), [(r[0] + 60) * 1000 for r in candles])
         self.assertEqual(aligned["future_close"].to_pylist(), [r[4] for r in candles])
         self.assertEqual(result["matched_minutes"], 375)
+
+    def test_weekly_reference_last_prices_against_nse_and_raw_receipts(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(main(["verify-nifty-weekly-references"]), 1)
+        result = json.loads(out.getvalue())
+        self.assertFalse(result["prices_verified"])
+        self.assertNotIn("aligned_parquet", result)
+        root = Path("var/expired-options/weekly-references") / result["listing_capture_id"]
+        name = "BhavCopy_NSE_FO_0_0_0_20260309_F_0000.csv"
+        with zipfile.ZipFile(Path("var/listings/2026-03-09") / (name + ".zip")) as archive, archive.open(name) as f:
+            rows = {"NSE:" + row["FinInstrmNm"]: row for row in csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig"))
+                    if "NSE:" + row["FinInstrmNm"] in result["contracts"]}
+        expected = {"23950CE": "-0.25", "23950PE": "-1.10", "24050CE": "2.20", "24050PE": "-0.05"}
+        self.assertEqual(len(result["contracts"]), 4)
+        for leg, difference in expected.items():
+            symbol = "NSE:NIFTY26310" + leg
+            report = result["contracts"][symbol]
+            raw = (root / leg / report["capture_id"] / "response.bin").read_bytes()
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), report["raw_sha256"])
+            bars = json.loads(raw, parse_float=Decimal)["candles"]
+            row = rows[symbol]
+            self.assertEqual(len(bars), report["matched_minutes"])
+            self.assertEqual((bars[0][1], max(b[2] for b in bars), min(b[3] for b in bars)),
+                             tuple(Decimal(row[k]) for k in ("OpnPric", "HghPric", "LwPric")))
+            self.assertEqual(bars[-1][4] - Decimal(row["LastPric"]), Decimal(difference))
+            self.assertNotEqual(bars[-1][4], Decimal(row["ClsPric"]))
+            self.assertEqual(report["nse_daily_price_matches"], dict(open=True, high=True, low=True, last=False))
 
     def test_option_pricing_metadata_against_raw_responses(self):
         audit = self.command("audit-option-pricing-inputs")

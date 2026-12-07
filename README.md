@@ -124,6 +124,8 @@ To locate the affected minutes, run `.\.venv\Scripts\python.exe -m trading inspe
 
 The additional input on a fresh checkout is `BhavCopy_NSE_FO_0_0_0_20260306_F_0000.csv.zip` in `var/listings/2026-03-09`. The command checks its SHA-256, contract identity, lot size and the March 9 change in OI before using the prior-session values. [NSE 6 March F&O report](https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_20260306_F_0000.csv.zip)
 
+The report's `volume_basis` compares the FYERS minute sum separately with NSE executed trades, traded contracts and contracts multiplied by lot size. For the two original March 9 calls all three comparisons are false. FYERS support described event-driven OI updates. Historical candle cutoff times and corrections remain unverified.
+
 ## Replay verified index prices offline
 
 From the Windows account that owns the index archive, supply the session date and an inclusive cutoff with an explicit UTC offset. DuckDB returns chronological index OHLC events with exact decimal prices. This example returns the first completed five-minute candle for each index.
@@ -272,6 +274,14 @@ From the existing FYERS-authenticated PowerShell session, run the first command 
 ```
 
 The request uses the six core price/volume columns with OI and Greeks disabled. A saved observation is reused. After a provider denial, rerunning the capture command can request a new receipt. Exit 0 requires the complete 375-minute grid and agreement with the NSE daily open, high, low and last trade. On success, `aligned_parquet` identifies the verified minute closes for the future, index and call. Exit 1 reports missing or insufficient evidence, including individual daily price mismatches. Exit 2 reports an access or integrity error. A verified futures last price is a research reference. Its relationship to the provider's IV inputs remains unverified. [FYERS expired F&O endpoint](https://fyers.in/api-docs/v3/api/market-data/expired-fo-data/get-expired-fo-data/)
+
+### Capture the NIFTY weekly reference pairs
+
+From the signed-in shell, run `.\.venv\Scripts\python.exe -m trading capture-nifty-weekly-references`. The command requests March 9 candles for the 23,950 and 24,050 calls and puts expiring on March 10. It checks all four identities before the first request, reuses saved observations, and stops new requests after a provider denial. Each contract uses the existing expired-option receipt format. Only the four closing-price series enter the resulting projection.
+
+Run `.\.venv\Scripts\python.exe -m trading verify-nifty-weekly-references` offline. Exit 0 requires all four complete minute grids to match the target call's grid and all 16 daily price comparisons to pass. Exit 1 reports the individual missing or unqualified series. Exit 2 indicates an access or integrity error. The sample excludes both legs at the target strike of 24,000. A shared minute timestamp leaves the within-minute trade times unknown.
+
+The four saved March 9 receipts produce exit 1. Each contains 375 minutes and each disagrees with NSE on the last trade. Open, high and low pass. A retry reuses these receipts and produces the same findings.
 
 ## Reproduce realized index outcomes
 

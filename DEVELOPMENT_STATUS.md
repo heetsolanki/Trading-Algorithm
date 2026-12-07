@@ -2,7 +2,7 @@
 
 **7 December 2026 · Stage 1 development in progress · Entries disabled**
 
-The archive contains **16 FYERS index receipts covering 14 distinct index series** across 5, 6 and 9–13 March 2026, two aligned option captures for 9 March 2026, and one option capture for 26 March 2025. Each series contains 375 scheduled minutes. Three March 9 NIFTY receipts contain identical observations. All three option captures include open interest, implied volatility and four Greeks. March 9 open, high, low and last traded prices agree with NSE for both options. Traded quantity and final open interest disagree. One public FYERS contract-master snapshot contains 6,938 in-scope option listings. Verified historical bid/ask quotes and MegaBull paper executions: **0**. There is no performance or profitability estimate.
+The archive contains **16 FYERS index receipts covering 14 distinct index series** across 5, 6 and 9–13 March 2026. March 9 has two original option calls, four additional NIFTY weekly reference options and one BANKNIFTY future. Each covers 375 minutes. The original calls and future pass the NSE daily price checks. All four additional options disagree with the NSE last trade. For the original calls, minute volume units and final minute OI remain unresolved after the FYERS reply. A separate option capture covers 26 March 2025. Three March 9 NIFTY index receipts contain identical observations. One public FYERS contract-master snapshot contains 6,938 in-scope option listings. Verified historical bid/ask quotes and MegaBull paper executions: **0**. There is no performance or profitability estimate.
 
 ## Initial assessment
 
@@ -48,7 +48,7 @@ Research consumes versioned index replays and can now assemble timestamped featu
 
 ## Known limitations and remaining work
 
-- Authenticated index history covers seven trading days. Option candles cover three contract-days, including two calls aligned with those indices. Executable spreads, point-in-time specifications across the universe and the order lifecycle still require independent evidence.
+- Authenticated index history covers seven trading days. Minute option candles cover seven contract-days. Two March 9 calls have price-verified index alignment. Executable spreads, point-in-time specifications across the universe and the order lifecycle still require independent evidence.
 - Calendar coverage is limited to nine reviewed cash-market dates. Intraday halts, other special sessions, later amendments, derivatives session schedules and contract changes need independent sources. Calendar agreement verifies scheduled minute coverage only.
 - Capture directories allow concurrent local writes and retain interrupted batches. Recovery of pending directories is manual. Archive-wide reconciliation detects loss of any registered index receipt. Loss of a receipt that was never registered requires a separate trusted inventory or backup to detect. Externally anchored history, deployment ACL review and automated backups remain pending.
 - Full catalog reconciliation and single-receipt verification have a local baseline. Chronological replay has been timed for one, two and three sessions. Larger archives, peak resource use, scheduled monitoring, long-running collection, token renewal and cross-process rate limiting remain unverified.
@@ -71,9 +71,9 @@ On 3 December 2026 the application downloaded the genuine public FYERS NSE deriv
 
 ## Exact next task
 
-For the March 10 NIFTY expiry, verify March 9 minute prices for the independent 23,950 and 24,050 call/put pairs. Reconcile each contract against NSE, align by completed minutes and establish what the recorded price timing permits before using these pairs to estimate carry. The March 30 BANKNIFTY future price series has passed its checks. Master plan §9 still requires verified discount and carry inputs, the expiry clock and day count, and the provider's premium and underlying conventions before an IV/Greeks comparison.
+Resolve the March 9 NIFTY reference options' four final-minute price discrepancies with endpoint-specific close/cutoff and correction evidence or independent timestamped final trades. Preserve the four captures and rerun the existing verification when corroborating evidence is available. Hold the parity diagnostic and IV/Greeks comparison. BANKNIFTY has an independently checked futures series. Discounting, carry, expiry clock, day count and historical FYERS premium/underlying conventions remain open.
 
-**Pending external evidence:** the operator emailed FYERS about minute option volume and OI and is awaiting a reply. Keep both fields unqualified. When an answer arrives, compare its units, timestamp convention and revision policy against the archived records before changing their status. Index-price replay can proceed independently.
+**FYERS support replied.** Support describes volume as based on trade count and OI as updated when exchange updates arrive. Testing the literal trade-count interpretation against the two original calls failed. Historical candle cutoffs and revisions remain unresolved. See the 7 December trade-count comparison below.
 
 ## FYERS authentication milestone · 3 December 2026
 
@@ -189,7 +189,7 @@ FYERS describes a three-minute update cadence for its live option-chain and mark
 
 `inspect-option-minutes` reproduced the discrepancies offline and returned exit 1. All 45 automated tests passed, including timestamped volume residues, exclusion of missing OI observations from cadence comparisons, and rejection of prior-session identity or OI-change mismatches. Minute volume and OI remain unqualified for replay; Stage 1 remains in `NO TRADE`.
 
-#### FYERS support request (awaiting reply)
+#### Original FYERS support request (reply reviewed on 7 December)
 
 We are reconciling expired NSE option candles from `GET /data/history/fno/expired/historical-data` for 9 March 2026, using resolutions `1` and `1D` with `include_oi=1`. All 375 minute timestamps are present for each option. Daily volume and OI agree with the NSE final bhavcopy.
 
@@ -516,3 +516,26 @@ FYERS support describes a futures reference and an out-of-the-money premium for 
 All 98 distinct tests passed, including 87 standard/PostgreSQL tests and 11 protected-archive checks. The protected futures check verified the missing-receipt result. Isolated tests exercised successful alignment, price disagreement, incomplete coverage, request flags, reuse and listing integrity. The project environment passed `pip check`.
 
 The authenticated March 9 BANKNIFTY futures receipt subsequently arrived at 09:34:59 UTC on 7 December, capture ID `a274da0d29c4916f6636c9377f03d2875859f65f69dc7df505bc15dbca32b074`. The offline verifier returned exit 0. All 375 scheduled minutes aligned with the index/call pair and all four daily prices agreed with NSE. The aligned Parquet SHA-256 is `a76edec6c2ac82c21fbd191d0ceead7a37661cbb5e9ac8c6a5c33570e6a7a5f9`. The protected test reproduced every futures close and both timestamps from the raw response. These data establish historical futures last prices. Simultaneous quotes, a discount curve and the provider's valuation method remain unverified.
+
+### NIFTY weekly reference capture, 7 December 2026
+
+The 23,950 and 24,050 call/put identities above were fixed before requesting prices. `capture-nifty-weekly-references` retrieves up to four March 9 histories through the existing FYERS expired-option adapter. `verify-nifty-weekly-references` checks every minute against the original target call's grid, compares each leg's open, high, low and last trade with the NSE final file, and publishes the four closing-price series together only when all checks pass. The target call supplies a timestamp grid. Its prices are excluded from that projection. The initial check identified all four contracts and reported four missing captures.
+
+The next diagnostic uses all verified minutes. For each strike compute the call close less the put close. Subtract the upper-strike difference from the lower-strike difference and divide by the 100-point strike interval. Under European put-call parity at simultaneous prices, that ratio represents a discount factor. With four separately traded candle closes it is a descriptive consistency check. Report the distribution and any nonpositive observations without clipping, tuning strike selection, assuming a discount rate or substituting the result into an IV model. Verifying quotes or otherwise establishing the historical valuation inputs remains a separate task. [European-style option parity and forward methodology](https://cdn.cboe.com/resources/indices/governance/Cboe_European-Style_Option_Implied_Volatility_Calculation_Methodology.pdf)
+
+The authenticated receipts subsequently arrived. All four matched the complete 375-minute grid. Open, high and low agreed with NSE in all four cases. The final minute close minus the NSE last trade was −0.25 points for 23,950 CE, −1.10 for 23,950 PE, +2.20 for 24,050 CE and −0.05 for 24,050 PE. Each NSE last trade fell inside its contract's final FYERS minute range. None of the four FYERS final closes equalled the NSE official close either. Trade ordering and revisions remain unknown. The verifier returned exit 1 and withheld the projection. No parity or IV estimate was calculated.
+
+### FYERS support reply and trade-count comparison, 7 December 2026
+
+The operator relayed FYERS support's explanation that volume is based on the number of trades, and that OI updates as exchange updates arrive with no fixed interval. The reply did not specify the units or formula for the expired-history endpoint at resolutions 1 and 1D, the OI snapshot assigned to each minute, or how subsequent corrections are reflected.
+
+| March 9 original call | Sum of FYERS minute volume | NSE executed trades | NSE contracts | NSE contracts × lot | FYERS daily volume |
+|---|---:|---:|---:|---:|---:|
+| NIFTY 24,000 CE | 340,900,583 | 2,836,151 | 5,244,624 | 340,900,560 | 340,900,560 |
+| BANKNIFTY 56,000 CE | 2,281,375 | 52,811 | 76,045 | 2,281,350 | 2,281,350 |
+
+`inspect-option-minutes` compares the raw summed field with all three NSE measures, including `TtlNbOfTxsExctd`. Neither minute sum matches a tested measure. The daily FYERS values match contract units exactly. Minute sums exceed those daily totals by 23 and 25 respectively. A conversion or a relabeling as executed trades would be unsupported. The endpoint documentation also describes the field as traded quantity. [FYERS expired-history API](https://fyers.in/api-docs/v3/api/market-data/expired-fo-data/get-expired-fo-data/)
+
+The historical snapshots contain 125 NIFTY and 124 BANKNIFTY changes between adjacent minute values. Those observations cannot establish when the exchange or FYERS delivered each update. The final FYERS minute OI exceeds the NSE final value by 550,875 and 1,290 respectively. FYERS daily OI agrees with NSE for both. Minute volume and OI remain excluded from signals and execution. An endpoint-specific example reconciling one minute to one day and the final OI snapshot/correction policy would directly address the outstanding questions.
+
+All 100 distinct tests passed across 88 standard/PostgreSQL tests and 12 protected-archive checks. The protected weekly check independently reproduced the four last-price differences from the original candles and NSE rows. Both the trade-count inspection and weekly reference verification returned their expected unresolved-data status. The project environment passed `pip check`.

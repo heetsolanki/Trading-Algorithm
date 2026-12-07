@@ -81,6 +81,9 @@ def minute_evidence(table, row, prior):
     starts = [datetime.fromtimestamp(ms // 1000, IST) for ms in table["start_utc"].cast(pa.int64()).to_pylist()]
     quantities = table["option_volume"].to_pylist()
     oi = table["option_open_interest"].to_pylist()
+    volume_sum = sum(quantities)
+    exchange_trades = int(row["TtlNbOfTxsExctd"])
+    contracts = int(row["TtlTradgVol"])
     anomalies = [dict(start_ist=t.isoformat(), quantity=q, remainder_units=q % lot)
                  for t, q in zip(starts, quantities) if q % lot]
     # A changed adjacent observation is evidence of a value change, not of feed delivery time.
@@ -88,6 +91,11 @@ def minute_evidence(table, row, prior):
     intervals = Counter(int((starts[b] - starts[a]).total_seconds() // 60)
                         for a, b in zip(changes, changes[1:]) if None not in oi[a:b+1])
     return dict(volume_non_lot_minutes=anomalies, lot_size=lot,
+                volume_basis=dict(fyers_minute_sum=volume_sum, nse_executed_trades=exchange_trades,
+                                  nse_contracts=contracts, nse_contract_units=contracts * lot,
+                                  matches_trade_count=volume_sum == exchange_trades,
+                                  matches_contract_count=volume_sum == contracts,
+                                  matches_contract_units=volume_sum == contracts * lot),
                 prior_session=PRIOR_DAY, nse_prior_oi=previous, nse_final_oi=final,
                 nse_change_oi=int(row["ChngInOpnIntrst"]), fyers_first_oi=oi[0], fyers_last_oi=oi[-1],
                 first_oi_matches_prior=oi[0] == previous if oi[0] is not None else None,
@@ -118,17 +126,21 @@ def _verify_daily_prices(table, row, symbol):
         raise ValueError(f"Daily price reconciliation failed for {symbol}")
 
 
-def _listed_future(listing_root, listing_id, call):
-    symbol = "NSE:BANKNIFTY26MARFUT"
+def _expiry_listing(listing_root, listing_id, underlying):
     folder = listing_root / listing_id
     manifest = (folder / "manifest.json").read_bytes()
     if digest(manifest) != listing_id:
         raise ValueError("Discovery manifest checksum mismatch")
-    filename = "BANKNIFTY-history_underlying_symbols.json"
+    filename = underlying + "-history_underlying_symbols.json"
     raw = (folder / filename).read_bytes()
     if digest(raw) != json.loads(manifest)["fyers_responses"][filename]["sha256"]:
         raise ValueError("FYERS expiry listing checksum mismatch")
-    data = json.loads(raw)["data"]
+    return json.loads(raw)["data"]
+
+
+def _listed_future(listing_root, listing_id, call):
+    symbol = "NSE:BANKNIFTY26MARFUT"
+    data = _expiry_listing(listing_root, listing_id, "BANKNIFTY")
     futures = data["contracts"].get("futures")
     if not isinstance(futures, list) or futures.count(symbol) != 1 or data["expiry_date"] != call["FininstrmActlXpryDt"]:
         raise ValueError("Missing or ambiguous expiry-matched BANKNIFTY future in FYERS listing")
@@ -137,6 +149,16 @@ def _listed_future(listing_root, listing_id, call):
             or row["FininstrmActlXpryDt"] != data["expiry_date"]):
         raise ValueError("NSE futures identity or expiry mismatch")
     return symbol, row
+
+
+def _reference_closes(raw, paired, daily):
+    # Receipt verification checked the raw layout. Optional fields do not enter price comparisons.
+    candles = json.loads(raw, parse_float=Decimal)["candles"]
+    table, _ = decode_minute_rows([r[:6] for r in candles], date.fromisoformat(DAY))
+    if not table["start_utc"].cast(paired["start_utc"].type).equals(paired["start_utc"]):
+        raise ValueError("Reference and target minute grids disagree")
+    matches = {field: a == b for field, (a, b) in _daily_prices(table, daily, prefix="").items()}
+    return table["close"], matches
 
 
 def banknifty_future_prices(index_root, option_root, listing_root, *, capture):
@@ -160,21 +182,73 @@ def banknifty_future_prices(index_root, option_root, listing_root, *, capture):
                   received_utc=receipt["received_utc"], report=report)
     if report["quality"] != "observed":
         return result
-    candles = json.loads(raw, parse_float=Decimal)["candles"]
-    table, _ = decode_minute_rows(candles, date.fromisoformat(DAY))
-    if not table["start_utc"].cast(paired["start_utc"].type).equals(paired["start_utc"]):
-        raise ValueError("BANKNIFTY future and call minute grids disagree")
-    matches = {k: a == b for k, (a, b) in _daily_prices(table, future, prefix="").items()}
-    result.update(matched_minutes=table.num_rows, nse_daily_price_matches=matches)
+    closes, matches = _reference_closes(raw, paired, future)
+    result.update(matched_minutes=len(closes), nse_daily_price_matches=matches)
     if all(matches.values()):
         metadata = dict(source="FYERS", session=DAY, symbol=symbol, option_symbol=pair["option_symbol"],
                         listing_capture_id=session["listing_capture_id"], future_capture_id=receipt["capture_id"],
                         paired_parquet_sha256=result["paired_parquet_sha256"], availability="modeled candle close")
         aligned = paired.select(["start_utc", "available_at_utc", "index_close", "option_close"])
-        aligned = aligned.append_column("future_close", table["close"]).replace_schema_metadata(metadata)
+        aligned = aligned.append_column("future_close", closes).replace_schema_metadata(metadata)
         projection = publish_projection(root / "aligned-v1" / json_digest(metadata), "minutes.parquet", aligned)
         result.update(reference_verified=True, aligned_parquet=projection)
     return result
+
+
+def nifty_weekly_reference_prices(index_root, option_root, listing_root, *, capture):
+    session, _, exchange = _daily_inputs(index_root, option_root, listing_root)
+    listing_id = session["listing_capture_id"]
+    pair = session["pairs"]["NIFTY"]
+    call = exchange[pair["option_symbol"]]
+    listing = _expiry_listing(listing_root, listing_id, "NIFTY")
+    expiry = call["FininstrmActlXpryDt"]
+    if listing["expiry_date"] != expiry:
+        raise ValueError("NIFTY expiry listing disagrees with the sample call")
+    # Fixed from the two dated inventories before requesting any historical reference prices.
+    legs = {"23950CE": "45468", "23950PE": "45472", "24050CE": "45475", "24050PE": "45476"}
+    symbols = {"NSE:NIFTY26310" + leg: leg for leg in legs}
+    daily = _exchange_rows(listing_root, BHAV, NSE_HASHES[BHAV], DAY, symbols)
+    for symbol, leg in symbols.items():
+        row = daily[symbol]
+        if (listing["contracts"]["options"].count(symbol) != 1 or row["FinInstrmId"] != legs[leg]
+                or row["TckrSymb"] != "NIFTY" or row["FininstrmActlXpryDt"] != expiry
+                or row["OptnTp"] != leg[-2:] or Decimal(row["StrkPric"]) != Decimal(leg[:-2])):
+            raise ValueError("NIFTY reference contract disagrees with dated listings")
+    paired = _paired_table(pair)
+    _verify_daily_prices(paired, call, pair["option_symbol"])
+    aligned = paired.select(["start_utc", "available_at_utc"])
+    root = option_root / "weekly-references" / listing_id
+    results = {}
+    for symbol, leg in symbols.items():
+        result = dict(instrument_id=legs[leg], price_verified=False)
+        results[symbol] = result
+        saved = session_option_capture(root / leg, symbol, capture)
+        if saved is None:
+            result["status"] = "missing capture"
+            continue
+        receipt, raw = saved
+        report = receipt["report"]
+        result.update(status=report["quality"], capture_id=receipt["capture_id"], raw_sha256=receipt["raw_sha256"],
+                      received_utc=receipt["received_utc"])
+        if report["quality"] == "provider_error":
+            result["provider_code"] = report["provider_code"]
+            capture = False
+        if report.get("minute_check", {}).get("status") != "complete":
+            continue
+        closes, matches = _reference_closes(raw, paired, daily[symbol])
+        result.update(matched_minutes=len(closes), nse_daily_price_matches=matches, price_verified=all(matches.values()))
+        aligned = aligned.append_column(leg, closes)
+    verified = all(r["price_verified"] for r in results.values())
+    audit = dict(session=DAY, expiry=expiry, listing_capture_id=listing_id, nse_daily_sha256=NSE_HASHES[BHAV],
+                 paired_parquet_sha256=pair["paired_parquet"]["parquet_sha256"], contracts=results,
+                 prices_verified=verified, decision="NO TRADE", entries_enabled=False)
+    if verified:
+        metadata = dict(source="FYERS", session=DAY, expiry=expiry, listing_capture_id=listing_id,
+                        paired_parquet_sha256=audit["paired_parquet_sha256"], availability="modeled candle close")
+        metadata.update({symbol: r["capture_id"] for symbol, r in results.items()})
+        audit["aligned_parquet"] = publish_projection(root / "aligned-v1" / json_digest(metadata), "minutes.parquet",
+                                                       aligned.replace_schema_metadata(metadata))
+    return audit
 
 
 def option_pricing_inputs(index_root, option_root, listing_root):

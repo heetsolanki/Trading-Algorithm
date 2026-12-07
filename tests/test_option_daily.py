@@ -22,8 +22,11 @@ class DailyComparisonTests(unittest.TestCase):
                               option_open_interest=[65, 130, 130, 130, 195, None, 260, 325, 325]))
         prior = dict(FinInstrmId="42", TckrSymb="NIFTY", FininstrmActlXpryDt="2026-03-10",
                      StrkPric="24000.00", OptnTp="CE", NewBrdLotQty="65", OpnIntrst="65")
-        current = prior | dict(OpnIntrst="390", ChngInOpnIntrst="325")
+        current = prior | dict(OpnIntrst="390", ChngInOpnIntrst="325", TtlNbOfTxsExctd="6", TtlTradgVol="10")
         observed = minute_evidence(table, current, prior)
+        self.assertEqual(observed["volume_basis"], dict(fyers_minute_sum=652, nse_executed_trades=6,
+                         nse_contracts=10, nse_contract_units=650, matches_trade_count=False,
+                         matches_contract_count=False, matches_contract_units=False))
         self.assertEqual(observed["volume_non_lot_minutes"], [
             dict(start_ist="2026-03-09T09:17:00+05:30", quantity=132, remainder_units=2)])
         self.assertEqual(observed["oi_change_interval_minutes"], {3: 1})
