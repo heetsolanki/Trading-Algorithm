@@ -262,6 +262,17 @@ The contract sample and daily price checks are retrospective. Prices come from F
 
 Run `.\.venv\Scripts\python.exe -m trading audit-option-pricing-inputs` to check the evidence for an independent IV and Greeks comparison. The offline report includes contract terms, receipt IDs and retrieval times, modeled close times, and the number of minutes with all five FYERS estimates. Exit 0 means the evidence audit succeeded. For the March 9 samples, both calls have 375 complete estimate rows and the model status is `INSUFFICIENT DATA`. Dated discount and carry inputs and the provider valuation conventions remain open.
 
+### Capture the BANKNIFTY futures price reference
+
+From the existing FYERS-authenticated PowerShell session, run the first command to request March 9 minute candles for the BANKNIFTY March 30 future. Use the second command to recheck the receipt offline. Both commands first verify the dated contract and its matching call.
+
+```powershell
+.\.venv\Scripts\python.exe -m trading capture-banknifty-future
+.\.venv\Scripts\python.exe -m trading verify-banknifty-future
+```
+
+The request uses the six core price/volume columns with OI and Greeks disabled. A saved observation is reused. After a provider denial, rerunning the capture command can request a new receipt. Exit 0 requires the complete 375-minute grid and agreement with the NSE daily open, high, low and last trade. On success, `aligned_parquet` identifies the verified minute closes for the future, index and call. Exit 1 reports missing or insufficient evidence, including individual daily price mismatches. Exit 2 reports an access or integrity error. A verified futures last price is a research reference. Its relationship to the provider's IV inputs remains unverified. [FYERS expired F&O endpoint](https://fyers.in/api-docs/v3/api/market-data/expired-fo-data/get-expired-fo-data/)
+
 ## Reproduce realized index outcomes
 
 With the local catalog and pins above, run `index-outcomes $friday $monday --horizon-minutes 60 --as-of 2026-03-09T15:30:00+05:30` through `python -m trading`. The one-minute replay produces 1,260 historical outcomes. Each row compares the anchor close with the same index's close one hour later in that session. The row becomes available at the later close. Choose a horizon from 1 to 180 minutes that is a multiple of the replay bar width. Overlapping outcomes share observations. Their count does not measure independent forecast performance.

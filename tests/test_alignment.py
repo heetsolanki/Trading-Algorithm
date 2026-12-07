@@ -10,10 +10,11 @@ from unittest.mock import patch
 import pyarrow.parquet as pq
 
 from trading.alignment import LISTING_CAPTURE, SESSION, option_session
-from trading.archive import save_capture
+from trading.archive import digest, save_capture
+from trading.expired_option import CORE, inspect_response
 from trading.history import HistoryRequest
 from trading.listings import SAMPLES
-from trading.option_daily import option_price_moves, option_pricing_inputs
+from trading.option_daily import _listed_future, banknifty_future_prices, option_price_moves, option_pricing_inputs
 
 
 class AlignmentTests(unittest.TestCase):
@@ -117,6 +118,57 @@ class AlignmentTests(unittest.TestCase):
             rows["NSE:" + SAMPLES["NIFTY"]]["OpnPric"] = "2"
             with self.assertRaisesRegex(ValueError, "price reconciliation"):
                 option_pricing_inputs(*args)
+
+    def test_future_reference_checks_prices_and_replays_without_refetch(self):
+        args = self.root / "index", self.root / "options", self.root
+        with patch("trading.expired_option.fetch_sdk_history", side_effect=self.response):
+            self.run_session(True)
+        prices = dict(OpnPric="1", HghPric="5", LwPric="1", LastPric="2")
+        call = "NSE:" + SAMPLES["BANKNIFTY"]
+        symbol = "NSE:BANKNIFTY26MARFUT"
+        rows = [[ts, 10, 15, 9, 10 + i % 4, i] for i, ts in enumerate(self.minutes)]
+        future = dict(OpnPric="10", HghPric="15", LwPric="9", LastPric="12",
+                      FinInstrmId="51701", FininstrmActlXpryDt="2026-03-30")
+        payload = dict(s="ok", schema_version=1, symbol=symbol, resolution="1", candles=rows, columns=CORE)
+        with patch("trading.option_daily._listed_future", return_value=(symbol, future)), \
+                patch("trading.option_daily._exchange_rows", return_value={call: prices}), \
+                patch("trading.expired_option.fetch_sdk_history", return_value=json.dumps(payload).encode()) as fetch:
+            self.assertEqual(banknifty_future_prices(*args, capture=False)["status"], "missing capture")
+            future["LastPric"] = "3"
+            mismatch = banknifty_future_prices(*args, capture=True)
+            self.assertFalse(mismatch["reference_verified"])
+            self.assertFalse(mismatch["nse_daily_price_matches"]["last"])
+            self.assertNotIn("aligned_parquet", mismatch)
+            future["LastPric"] = "12"
+            full = banknifty_future_prices(*args, capture=True)
+            self.assertEqual(full, banknifty_future_prices(*args, capture=False))
+            fetch.assert_called_once_with(dict(symbol=symbol, resolution="1", range_from="2026-03-09",
+                range_to="2026-03-09", date_format="1", include_greeks="0", include_oi="0"), method="fno_historical_data")
+            table = pq.ParquetFile(full["aligned_parquet"]["path"]).read()
+            self.assertTrue(full["reference_verified"])
+            self.assertEqual(table["future_close"].to_pylist(), [r[4] for r in rows])
+            self.assertEqual(table["available_at_utc"][0].value, (self.minutes[0] + 60) * 1000)
+            self.assertEqual(table.schema.metadata[b"future_capture_id"].decode(), full["capture_id"])
+        self.assertEqual(inspect_response(json.dumps(payload | {"candles": self.rows[1:]}).encode(),
+                                         symbol, SESSION)["quality"], "partial")
+        with self.assertRaisesRegex(ValueError, "optional fields"):
+            inspect_response(json.dumps(payload | {"columns": CORE + ["delta"],
+                             "candles": [self.rows[0] + [0]]}).encode(), symbol, SESSION)
+
+    def test_future_listing_binds_symbol_and_expiry_before_capture(self):
+        call = dict(FininstrmActlXpryDt="2026-03-30")
+        name = "BANKNIFTY-history_underlying_symbols.json"
+        raw = json.dumps(dict(data=dict(expiry_date="2026-03-30", contracts=dict(futures=[])))).encode()
+        manifest = json.dumps(dict(fyers_responses={name: dict(sha256=digest(raw))})).encode()
+        folder = self.root / digest(manifest)
+        folder.mkdir()
+        (folder / "manifest.json").write_bytes(manifest)
+        (folder / name).write_bytes(raw)
+        with self.assertRaisesRegex(ValueError, "expiry-matched"):
+            _listed_future(self.root, folder.name, call)
+        (folder / name).write_bytes(raw + b" ")
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            _listed_future(self.root, folder.name, call)
 
     def test_denial_stops_network_and_a_later_run_can_recover(self):
         with patch("trading.expired_option.fetch_sdk_history", return_value=b'{"s":"error","code":-16}') as fetch:

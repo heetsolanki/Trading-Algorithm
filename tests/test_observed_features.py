@@ -12,6 +12,8 @@ from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
 
+import pyarrow.parquet as pq
+
 from trading.__main__ import main
 
 
@@ -192,6 +194,29 @@ class ObservedFeaturesTests(unittest.TestCase):
         for cutoff, size in (("09:15:59.999999", 0), ("09:16:00", 2), ("12:00:00", 330)):
             result = self.command("option-price-moves", "--as-of", f"2026-03-09T{cutoff}+05:30")
             self.assertEqual(result["rows"], full["rows"][:size])
+
+    def test_banknifty_future_reference_against_owner_archive(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = main(["verify-banknifty-future"])
+        result = json.loads(out.getvalue())
+        self.assertEqual((result["instrument_id"], result["symbol"], result["expiry"]),
+                         ("51701", "NSE:BANKNIFTY26MARFUT", "2026-03-30"))
+        root = Path("var/expired-options/futures") / result["listing_capture_id"] / "BANKNIFTY"
+        if result["status"] == "missing capture":
+            self.assertFalse(root.exists() and any(root.iterdir()))
+        if not result["reference_verified"]:
+            self.assertEqual(code, 1)
+            self.assertNotIn("aligned_parquet", result)
+            return
+        self.assertEqual(code, 0)
+        raw = (root / result["capture_id"] / "response.bin").read_bytes()
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), result["raw_sha256"])
+        candles = json.loads(raw, parse_float=Decimal)["candles"]
+        aligned = pq.ParquetFile(result["aligned_parquet"]["path"]).read()
+        self.assertEqual(aligned["start_utc"].cast("int64").to_pylist(), [r[0] * 1000 for r in candles])
+        self.assertEqual(aligned["available_at_utc"].cast("int64").to_pylist(), [(r[0] + 60) * 1000 for r in candles])
+        self.assertEqual(aligned["future_close"].to_pylist(), [r[4] for r in candles])
+        self.assertEqual(result["matched_minutes"], 375)
 
     def test_option_pricing_metadata_against_raw_responses(self):
         audit = self.command("audit-option-pricing-inputs")

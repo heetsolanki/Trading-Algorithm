@@ -23,8 +23,12 @@ OPTIONAL = {"open_interest", "implied_volatility", "delta", "gamma", "theta", "v
 def parameters(symbol=SYMBOL, day=DAY, resolution="1"):
     if resolution not in ("1", "1D"):
         raise ValueError("Unsupported option candle resolution")
-    return dict(symbol=symbol, range_from=day.isoformat(), range_to=day.isoformat(),
-                resolution=resolution, date_format="1", include_oi="1", include_greeks="1" if resolution == "1" else "0")
+    future = symbol.endswith("FUT")
+    if future and resolution != "1":
+        raise ValueError("Only minute futures evidence is supported")
+    return dict(symbol=symbol, range_from=day.isoformat(), range_to=day.isoformat(), resolution=resolution,
+                date_format="1", include_oi="0" if future else "1",
+                include_greeks="1" if resolution == "1" and not future else "0")
 
 
 def inspect_response(raw, symbol=SYMBOL, session=SESSION, resolution="1"):
@@ -77,7 +81,9 @@ def inspect_response(raw, symbol=SYMBOL, session=SESSION, resolution="1"):
     table, _ = decode_minute_rows(core_rows, session.day)
     starts = table["start_utc"].cast("int64").to_pylist()
     minute_check = assess_minutes(session, starts)
-    missing = sorted(OPTIONAL - set(canonical))
+    if symbol.endswith("FUT") and extra:
+        raise HistoryError("Unexpected optional fields in a futures price response")
+    missing = [] if symbol.endswith("FUT") else sorted(OPTIONAL - set(canonical))
     quality = "observed"
     if not starts:
         quality = "empty"
@@ -128,7 +134,8 @@ def probe(root: Path, symbol=SYMBOL, session=SESSION, resolution="1"):
     root.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=".pending-", dir=root))
     _write(stage / "response.bin", raw)
-    receipt = dict(format_version=1, kind="expired_option_probe", source="FYERS", endpoint=ENDPOINT,
+    kind = "expired_future_prices" if symbol.endswith("FUT") else "expired_option_probe"
+    receipt = dict(format_version=1, kind=kind, source="FYERS", endpoint=ENDPOINT,
                    request=request, received_utc=datetime.now(timezone.utc).isoformat(),
                    raw_sha256=digest(raw), report=_report(raw, symbol, session, resolution))
     manifest = json.dumps(receipt, sort_keys=True, indent=2).encode()
@@ -147,8 +154,9 @@ def read_verified_probe(root: Path, capture_id, symbol=SYMBOL, session=SESSION, 
         raise ValueError("Option manifest checksum mismatch")
     receipt = json.loads(manifest)
     raw = (folder / "response.bin").read_bytes()
+    kind = "expired_future_prices" if symbol.endswith("FUT") else "expired_option_probe"
     if (receipt.get("source") != "FYERS" or receipt.get("endpoint") != ENDPOINT
-            or receipt.get("format_version") != 1 or receipt.get("kind") != "expired_option_probe"
+            or receipt.get("format_version") != 1 or receipt.get("kind") != kind
             or receipt.get("request") != parameters(symbol, session.day, resolution) or receipt.get("raw_sha256") != digest(raw)
             or receipt.get("report") != _report(raw, symbol, session, resolution)):
         raise ValueError("Option capture failed verification")
