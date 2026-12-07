@@ -12,8 +12,9 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from .alignment import option_session, session_option_capture
+from .alignment import SESSION, option_session, session_option_capture
 from .archive import digest, json_digest, publish_projection
+from .expired_option import read_verified_probe
 from .history import IST, SYMBOLS, decode_minute_rows
 from .index_features import simple_return
 from .listings import BHAV, DAY, NSE_HASHES, SAMPLES
@@ -249,6 +250,45 @@ def nifty_weekly_reference_prices(index_root, option_root, listing_root, *, capt
         audit["aligned_parquet"] = publish_projection(root / "aligned-v1" / json_digest(metadata), "minutes.parquet",
                                                        aligned.replace_schema_metadata(metadata))
     return audit
+
+
+def nifty_closing_minute(index_root, option_root, listing_root, *, capture):
+    baseline = nifty_weekly_reference_prices(index_root, option_root, listing_root, capture=False)
+    contracts = baseline["contracts"]
+    if any("nse_daily_price_matches" not in leg for leg in contracts.values()):
+        raise ValueError("Closing-minute inspection requires all four original daily price comparisons")
+    daily = _exchange_rows(listing_root, BHAV, NSE_HASHES[BHAV], DAY, contracts)
+    root = option_root / "weekly-references" / baseline["listing_capture_id"]
+    results = {}
+    for symbol, leg in contracts.items():
+        suffix = symbol.removeprefix("NSE:NIFTY26310")
+        result = dict(minute_capture_id=leg["capture_id"], comparable=False)
+        results[symbol] = result
+        saved = session_option_capture(root / "closing-5s" / suffix, symbol, capture, resolution="5S")
+        if saved is None:
+            result["status"] = "missing capture"
+            continue
+        receipt, _ = saved
+        report = receipt["report"]
+        result.update(status=report["quality"], five_second_capture_id=receipt["capture_id"],
+                      raw_sha256=receipt["raw_sha256"], received_utc=receipt["received_utc"], report=report)
+        if report["quality"] in ("provider_error", "rejected"):
+            capture = False
+        if report["quality"] != "observed":
+            continue
+        _, minute_raw = read_verified_probe(root / suffix, leg["capture_id"], symbol, SESSION)
+        minute = json.loads(minute_raw, parse_float=Decimal)["candles"][-1]
+        if minute[0] != SESSION.minutes()[-1]:
+            raise ValueError("Original closing minute timestamp mismatch")
+        rebuilt = {field: Decimal(price) for field, price in report["ohlc"].items()}
+        result.update(comparable=True, minute_ohlc_matches={
+            k: rebuilt[k] == price for k, price in zip(("open", "high", "low", "close"), minute[1:5], strict=True)},
+            close_minus_nse_last=str(rebuilt["close"] - Decimal(daily[symbol]["LastPric"])),
+            close_matches_nse_official_close=rebuilt["close"] == Decimal(daily[symbol]["ClsPric"]))
+    return dict(session=DAY, listing_capture_id=baseline["listing_capture_id"], nse_daily_sha256=NSE_HASHES[BHAV],
+                window_start_epoch=SESSION.minutes()[-1], window_end_exclusive_epoch=SESSION.minutes().stop,
+                comparison_complete=all(r["comparable"] for r in results.values()), contracts=results,
+                prices_verified=baseline["prices_verified"], decision="NO TRADE", entries_enabled=False)
 
 
 def option_pricing_inputs(index_root, option_root, listing_root):

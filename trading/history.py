@@ -201,10 +201,16 @@ def decode_history(body: bytes, query: HistoryRequest):
 
 
 def decode_minute_rows(rows, day):
+    return decode_intraday_rows(rows, day, 60)
+
+
+def decode_intraday_rows(rows, day, seconds):
+    if seconds not in (5, 60):
+        raise HistoryError("unsupported candle interval")
     if not isinstance(rows, list):
         raise HistoryError("missing candle array")
-    if len(rows) > 1440:
-        raise HistoryError("too many minute candles for one civil date")
+    if len(rows) > 86400 // seconds:
+        raise HistoryError("too many minute candles for one civil date" if seconds == 60 else "too many five-second candles")
     records, gaps = [], []
     start = int(datetime.combine(day, datetime.min.time(), IST).timestamp())
     previous = None
@@ -212,13 +218,13 @@ def decode_minute_rows(rows, day):
         if not isinstance(row, list) or len(row) != 6:
             raise HistoryError("invalid candle layout")
         epoch, opening, high, low, close, volume = row
-        if type(epoch) is not int or not start <= epoch < start + 86400 or epoch % 60:
-            raise HistoryError("timestamp outside requested minute grid")
+        if type(epoch) is not int or not start <= epoch < start + 86400 or epoch % seconds:
+            raise HistoryError("timestamp outside requested minute grid" if seconds == 60 else "timestamp outside five-second grid")
         if previous is not None:
             if epoch <= previous:
                 raise HistoryError("duplicate or unordered timestamp")
-            if epoch - previous > 60:
-                gaps.append([previous + 60, epoch])  # Half-open, epoch seconds.
+            if epoch - previous > seconds:
+                gaps.append([previous + seconds, epoch])  # Half-open, epoch seconds.
         previous = epoch
         opening, high, low, close = map(_price, (opening, high, low, close))
         if not low <= min(opening, close) <= max(opening, close) <= high:

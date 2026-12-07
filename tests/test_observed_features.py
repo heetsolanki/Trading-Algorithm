@@ -5,6 +5,7 @@ import csv
 import hashlib
 import io
 import json
+import math
 import os
 import statistics
 import unittest
@@ -88,6 +89,29 @@ class ObservedFeaturesTests(unittest.TestCase):
         friday_monday = self.command("replay-catalog-sessions", *PINS, "--as-of", "2026-03-09T15:30:00+05:30")
         self.assertEqual(friday_monday["events"], expected[750:])
         self.assertEqual(friday_monday["events_sha256"], "8faff51e1b496f9a31c9bdc1e3f099e59db867ee9373046648d8bf10fc68f174")
+
+    def test_intraday_volatility_from_original_index_bars(self):
+        for width, pins in {**THREE_DAYS, 1: SEVEN_DAYS}.items():
+            report = self.command("index-realized-volatility", *pins, "--as-of", "2026-03-13T15:30:00+05:30")
+            by_key = {(r["session"], r["symbol"]): r for r in report["rows"]}
+            self.assertEqual(len(by_key), 2 * len(pins))
+            for pin in pins:
+                receipt = self.command("verify-catalog-replay", pin)
+                for symbol, cap in receipt["captures"].items():
+                    raw = (Path("var/history") / cap["capture_id"] / "response.bin").read_bytes()
+                    bars = json.loads(raw, parse_float=Decimal)["candles"]
+                    day = datetime.fromtimestamp(bars[0][0], timezone.utc).date().isoformat()
+                    closes = [Decimal(bars[0][1]), *(Decimal(r[4]) for r in bars[width-1::width])]
+                    rv = math.fsum(math.log1p(float((b - a) / a)) ** 2 for a, b in zip(closes, closes[1:]))
+                    row = by_key[day, symbol]
+                    self.assertEqual(row["observations"], len(closes) - 1)
+                    self.assertAlmostEqual(float(row["realized_variance"]), rv, delta=5.01e-13)
+                    self.assertAlmostEqual(float(row["realized_volatility"]), math.sqrt(rv), delta=5.01e-13)
+            if width == 1:
+                self.assertEqual(report["rows_sha256"], "a742c9c4af4774e70ce1159c62a6ab600e5dbcce06d8ed9aebe7910c9ce33730")
+        for cutoff, n in (("09:15:59", 0), ("09:16:00", 1), ("09:17:00", 2)):
+            report = self.command("index-realized-volatility", PINS[1], "--as-of", f"2026-03-09T{cutoff}+05:30")
+            self.assertEqual([r["observations"] for r in report["rows"]], [n, n] if n else [])
 
     def test_every_return_from_original_closes(self):
         for width, pins in THREE_DAYS.items():

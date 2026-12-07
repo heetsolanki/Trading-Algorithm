@@ -28,6 +28,25 @@ def example(starts):
 
 
 class ExpiredOptionTests(unittest.TestCase):
+    def test_five_second_capture_is_limited_to_the_final_minute(self):
+        start = SESSION.minutes()[-1]
+        rows = [[t, 11, 14, 9, 13, 1] for t in range(start, start + 60, 5)]
+        payload = dict(s="ok", resolution="5S", schema_version=1, symbol=SYMBOL, columns=CORE, candles=rows)
+
+        def inspect(values):
+            return inspect_response(json.dumps(payload | {"candles": values}).encode(), SYMBOL, SESSION, "5S")
+
+        self.assertEqual(parameters(SYMBOL, SESSION.day, "5S", session=SESSION),
+                         dict(symbol=SYMBOL, resolution="5S", range_from=str(start), range_to=str(start + 59),
+                              date_format="0", include_greeks="0", include_oi="0"))
+        self.assertEqual(inspect(rows)["quality"], "observed")
+        self.assertEqual(inspect(rows[:-1]), dict(rows=11, missing_epoch=[start + 55], quality="partial"))
+        self.assertEqual(inspect([])["quality"], "empty")
+        for bad in ([rows[0], rows[0]], [[start - 5, *rows[0][1:]]], [[start + 1, *rows[0][1:]]],
+                    [*rows, rows[-1]], [[start, 15, 14, 9, 13, 1]]):
+            with self.subTest(bad=bad), self.assertRaises(HistoryError):
+                inspect(bad)
+
     def test_sdk_capture_and_offline_replay(self):
         payload = example(SESSION.minutes())
         payload["greeks_at"] = "candle_close"

@@ -1,6 +1,6 @@
 """Descriptive price features computed from a verified, as-of index replay."""
 
-from collections import deque
+from collections import defaultdict, deque
 from datetime import datetime
 from decimal import Context, Decimal, ROUND_HALF_EVEN, localcontext
 from itertools import groupby
@@ -46,6 +46,34 @@ def index_returns(timeline):
                 bar_minutes=timeline["bar_minutes"], as_of_utc=timeline["as_of_utc"],
                 availability=timeline["availability"], input_events_sha256=timeline["events_sha256"],
                 row_count=len(rows), available_returns=sum(r["simple_return"] is not None for r in rows),
+                rows_sha256=json_digest(rows), rows=rows, decision="NO TRADE", entries_enabled=False)
+
+
+def index_realized_volatility(timeline):
+    """Unannualized realized volatility over the visible portion of each index session."""
+    by_series = defaultdict(list)
+    for bar in timeline["events"]:
+        day = datetime.fromisoformat(bar["start_utc"]).astimezone(IST).date().isoformat()
+        by_series[day, bar["symbol"]].append(bar)
+    rows = []
+    with localcontext(CALCULATION):
+        for (day, symbol), bars in sorted(by_series.items()):
+            previous = Decimal(bars[0]["open"])
+            end = bars[0]["start_utc"]
+            variance = Decimal(0)
+            for bar in bars:
+                if bar["start_utc"] != end:
+                    raise ValueError("Realized volatility requires adjacent session bars")
+                close = Decimal(bar["close"])
+                variance += (close / previous).ln() ** 2
+                previous, end = close, bar["available_at_utc"]
+            rows.append(dict(session=day, symbol=symbol, start_utc=bars[0]["start_utc"],
+                             available_at_utc=end, observations=len(bars), realized_variance=fraction_text(variance),
+                             realized_volatility=fraction_text(variance.sqrt())))
+    return dict(format_version=1, source=timeline["source"], sessions=timeline["sessions"],
+                bar_minutes=timeline["bar_minutes"], as_of_utc=timeline["as_of_utc"], availability=timeline["availability"],
+                method="session open and successive completed closes, sum of squared log returns",
+                annualized=False, input_events_sha256=timeline["events_sha256"], row_count=len(rows),
                 rows_sha256=json_digest(rows), rows=rows, decision="NO TRADE", entries_enabled=False)
 
 

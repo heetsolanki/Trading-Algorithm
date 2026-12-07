@@ -254,6 +254,8 @@ With the same catalog settings and pinned IDs, run `index-returns $friday $monda
 
 Use `index-relationships` with the same arguments and `--window-bars 15` to measure the BANKNIFTY minus NIFTY one-bar return, each index's trailing sample standard deviation, and their Pearson correlation. Each pair shares the same candle start and availability. The window counts consecutive pairs of observed returns within one session. The standard deviations are in fractional return units per bar. Correlation is null during warm-up and when either variance is zero. The window is a descriptive input and carries no fitted trading weight.
 
+Run `index-realized-volatility $friday $monday --as-of 2026-03-09T15:30:00+05:30` through the same CLI for intraday realized volatility. Each row covers one index and session through its latest completed bar and reports both endpoints and the number of observations. Starting at the first bar's open, sum squared log returns to successive closes and take the square root. Output is in fractional units without annualization. A cutoff before the first bar closes yields no row for that session. The result depends on the bar width and excludes overnight movements and any unfinished bar.
+
 The verified March 6 and 9 receipt IDs for 1-, 3-, 5-, 15- and 30-minute bars are in `TIMEFRAME_PINS` in `tests/test_observed_features.py`. Use the two IDs for the desired bar width. At 30 minutes, the last complete interval ends at 15:15 IST. To repeat the raw-close and window checks from the archive owner's shell, connect to the local `trading_catalog` as above, set `$env:TRADING_TEST_OBSERVED='1'`, then run `.\.venv\Scripts\python.exe -m unittest discover -s tests -p test_observed_features.py -v`.
 
 ## Replay the March 9 option prices
@@ -282,6 +284,8 @@ From the signed-in shell, run `.\.venv\Scripts\python.exe -m trading capture-nif
 Run `.\.venv\Scripts\python.exe -m trading verify-nifty-weekly-references` offline. Exit 0 requires all four complete minute grids to match the target call's grid and all 16 daily price comparisons to pass. Exit 1 reports the individual missing or unqualified series. Exit 2 indicates an access or integrity error. The sample excludes both legs at the target strike of 24,000. A shared minute timestamp leaves the within-minute trade times unknown.
 
 The four saved March 9 receipts produce exit 1. Each contains 375 minutes and each disagrees with NSE on the last trade. Open, high and low pass. A retry reuses these receipts and produces the same findings.
+
+To investigate those four differences, run `.\.venv\Scripts\python.exe -m trading capture-nifty-closing-minute` in the authenticated shell. This requests five-second OHLCV from FYERS for 15:29:00 through 15:29:59 IST for each contract. The command reuses saved observations and stops further requests on a provider denial or rejected response. Run `inspect-nifty-closing-minute` through the same CLI to repeat the comparison offline. Each contract needs all twelve five-second bars to reconstruct its closing minute. Exit 0 means all four comparisons could be made, even if prices differ. Exit 1 means evidence is missing or incomplete. The original option-price gate is reported separately as `prices_verified`. [FYERS five-second historical candles](https://fyers.in/api-docs/v3/api/market-data/expired-fo-data/get-expired-fo-data/)
 
 ## Reproduce realized index outcomes
 

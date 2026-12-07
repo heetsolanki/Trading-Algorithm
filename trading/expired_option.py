@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .archive import _write, digest
 from .calendar import Session, assess_minutes
-from .history import IST, HistoryError, _price, _unique_keys, decode_minute_rows, fetch_sdk_history
+from .history import IST, HistoryError, _price, _unique_keys, decode_intraday_rows, decode_minute_rows, fetch_sdk_history
 
 
 SYMBOL = "NSE:NIFTY25MAR23000CE"
@@ -20,7 +20,13 @@ CORE = ["timestamp", "open", "high", "low", "close", "volume"]
 OPTIONAL = {"open_interest", "implied_volatility", "delta", "gamma", "theta", "vega"}
 
 
-def parameters(symbol=SYMBOL, day=DAY, resolution="1"):
+def parameters(symbol=SYMBOL, day=DAY, resolution="1", *, session=None):
+    if resolution == "5S":
+        if session is None or session.day != day or not session.minutes() or not symbol.endswith(("CE", "PE")):
+            raise ValueError("Closing-minute inspection requires a dated option session")
+        start = session.minutes()[-1]
+        return dict(symbol=symbol, resolution="5S", date_format="0", range_from=str(start),
+                    range_to=str(start + 59), include_oi="0", include_greeks="0")
     if resolution not in ("1", "1D"):
         raise ValueError("Unsupported option candle resolution")
     future = symbol.endswith("FUT")
@@ -48,6 +54,8 @@ def inspect_response(raw, symbol=SYMBOL, session=SESSION, resolution="1"):
         raise HistoryError("Option response status, contract, resolution or schema mismatch")
     if resolution == "1D":
         return _daily_report(payload, session.day)
+    if resolution == "5S":
+        return _closing_minute_report(payload, session)
     greeks_at = payload.get("greeks_at")
     if greeks_at not in (None, "candle_close"):
         raise HistoryError("Unrecognized option Greek timing")
@@ -95,6 +103,27 @@ def inspect_response(raw, symbol=SYMBOL, session=SESSION, resolution="1"):
                 minute_check=minute_check)
 
 
+def _closing_minute_report(payload, session):
+    rows = payload.get("candles")
+    if (payload.get("columns") != CORE or not isinstance(rows, list) or len(rows) > 12
+            or (payload["s"] == "no_data" and rows)):
+        raise HistoryError("Unexpected five-second closing-minute response")
+    table, _ = decode_intraday_rows(rows, session.day, 5)
+    start = session.minutes()[-1]
+    expected = set(range(start, start + 60, 5))
+    times = {r[0] for r in rows}
+    if times - expected:
+        raise HistoryError("Five-second candle outside the requested closing minute")
+    missing = sorted(expected - times)
+    result = dict(rows=len(rows), missing_epoch=missing,
+                  quality="empty" if not rows else "partial" if missing else "observed")
+    if not missing:
+        result["ohlc"] = {k: str(value) for k, value in (
+            ("open", table["open"][0].as_py()), ("high", max(table["high"].to_pylist())),
+            ("low", min(table["low"].to_pylist())), ("close", table["close"][-1].as_py()))}
+    return result
+
+
 def _daily_report(payload, day):
     columns = payload.get("columns")
     rows = payload.get("candles")
@@ -129,7 +158,7 @@ def _report(raw, symbol, session, resolution):
 
 
 def probe(root: Path, symbol=SYMBOL, session=SESSION, resolution="1"):
-    request = parameters(symbol, session.day, resolution)
+    request = parameters(symbol, session.day, resolution, session=session)
     raw = fetch_sdk_history(request, method="fno_historical_data")
     root.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=".pending-", dir=root))
@@ -157,7 +186,8 @@ def read_verified_probe(root: Path, capture_id, symbol=SYMBOL, session=SESSION, 
     kind = "expired_future_prices" if symbol.endswith("FUT") else "expired_option_probe"
     if (receipt.get("source") != "FYERS" or receipt.get("endpoint") != ENDPOINT
             or receipt.get("format_version") != 1 or receipt.get("kind") != kind
-            or receipt.get("request") != parameters(symbol, session.day, resolution) or receipt.get("raw_sha256") != digest(raw)
+            or receipt.get("request") != parameters(symbol, session.day, resolution, session=session)
+            or receipt.get("raw_sha256") != digest(raw)
             or receipt.get("report") != _report(raw, symbol, session, resolution)):
         raise ValueError("Option capture failed verification")
     return dict(capture_id=capture_id, **receipt), raw

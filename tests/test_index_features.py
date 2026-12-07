@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 from decimal import localcontext
 
 from trading.archive import json_digest
-from trading.index_features import index_relationships, index_returns
+from trading.index_features import index_realized_volatility, index_relationships, index_returns
 from trading.index_outcomes import index_research_rows, realized_index_returns
 
 
@@ -20,6 +20,18 @@ def event(day, minute, price, symbol="NSE:NIFTY50-INDEX"):
 
 
 class IndexReturnTests(unittest.TestCase):
+    def test_intraday_volatility_uses_session_open_and_resets(self):
+        bars = [event("06", 0, "2") | {"open": "1"}, event("06", 1, "1") | {"open": "1.5"},
+                event("09", 0, "500") | {"open": "500"}]
+        result = index_realized_volatility(timeline(bars))
+        first, second = result["rows"]
+        self.assertEqual((first["observations"], first["realized_variance"], first["realized_volatility"]),
+                         (2, "0.960906027836", "0.980258143469"))
+        self.assertEqual((second["observations"], second["realized_volatility"]), (1, "0.000000000000"))
+        self.assertEqual(index_realized_volatility(timeline([]))["rows"], [])
+        with self.assertRaisesRegex(ValueError, "adjacent"):
+            index_realized_volatility(timeline([bars[0], event("06", 2, "10")]))
+
     def test_research_inputs_are_frozen_at_anchor_even_if_future_close_changes(self):
         bars = []
         for i, close in enumerate(("10", "15", "12", "18")):

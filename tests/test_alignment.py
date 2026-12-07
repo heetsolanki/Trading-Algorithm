@@ -14,7 +14,7 @@ from trading.archive import digest, save_capture
 from trading.expired_option import CORE, inspect_response
 from trading.history import HistoryRequest
 from trading.listings import SAMPLES
-from trading.option_daily import (_listed_future, banknifty_future_prices, nifty_weekly_reference_prices,
+from trading.option_daily import (_listed_future, banknifty_future_prices, nifty_closing_minute, nifty_weekly_reference_prices,
                                   option_price_moves, option_pricing_inputs)
 
 
@@ -207,6 +207,23 @@ class AlignmentTests(unittest.TestCase):
                 self.assertFalse(failed["prices_verified"])
                 self.assertNotIn("aligned_parquet", failed)
                 self.assertEqual(fetch.call_count, 4)
+            for row in rows.values():
+                row["ClsPric"] = "4"
+            start = self.minutes[-1]
+            bars = [[t, 2, 5, 1, 3, 1] for t in range(start, start + 60, 5)]
+            def five_seconds(params, **kwargs):
+                return json.dumps(dict(s="ok", symbol=params["symbol"], schema_version=1, resolution="5S",
+                                       columns=CORE, candles=bars)).encode()
+            with patch("trading.expired_option.fetch_sdk_history", side_effect=five_seconds) as fetch:
+                result = nifty_closing_minute(*args, capture=True)
+                self.assertTrue(result["comparison_complete"])
+                self.assertFalse(result["prices_verified"])
+                self.assertEqual(result, nifty_closing_minute(*args, capture=True))
+                self.assertEqual(fetch.call_count, 4)
+                leg = result["contracts"]["NSE:NIFTY2631023950PE"]
+                self.assertEqual(leg["minute_ohlc_matches"], dict(open=False, high=True, low=True, close=False))
+                self.assertEqual(float(leg["close_minus_nse_last"]), 0)
+                self.assertFalse(leg["close_matches_nse_official_close"])
 
     def test_denial_stops_network_and_a_later_run_can_recover(self):
         with patch("trading.expired_option.fetch_sdk_history", return_value=b'{"s":"error","code":-16}') as fetch:

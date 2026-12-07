@@ -12,7 +12,7 @@ from .expired_option import probe, verify_probe
 from .history import SYMBOLS, HistoryRequest, fetch_history
 from .listings import capture_discovery, project_exchange, verify_discovery, verify_exchange
 from .option_parquet import project_option
-from .option_daily import (banknifty_future_prices, check_daily_source, nifty_weekly_reference_prices,
+from .option_daily import (banknifty_future_prices, check_daily_source, nifty_closing_minute, nifty_weekly_reference_prices,
                            option_price_moves, option_pricing_inputs, reconcile_day)
 from .policy import APPROVED_POLICY
 from .replay import BAR_MINUTES, replay_index_prices
@@ -41,6 +41,8 @@ def main(argv=None):
     commands.add_parser("verify-banknifty-future", help="Verify the March 9 BANKNIFTY futures price reference offline")
     commands.add_parser("capture-nifty-weekly-references", help="Capture the four independent NIFTY weekly reference options")
     commands.add_parser("verify-nifty-weekly-references", help="Verify the four March 9 NIFTY reference price series offline")
+    commands.add_parser("capture-nifty-closing-minute", help="Capture five-second prices for the four disputed closing minutes")
+    commands.add_parser("inspect-nifty-closing-minute", help="Compare the saved five-second, minute and NSE final prices offline")
     moves = commands.add_parser("option-price-moves", help="Replay March 9 call and underlying minute returns offline")
     moves.add_argument("--as-of", required=True, type=datetime.fromisoformat, help="Inclusive timestamp with UTC offset")
     commands.add_parser("inspect-option-minutes", help="Locate volume anomalies and measure observed OI changes offline")
@@ -70,6 +72,7 @@ def main(argv=None):
     timeline.add_argument("--as-of", type=datetime.fromisoformat, required=True, help="ISO timestamp with UTC offset")
     commands.add_parser("replay-catalog-sessions", parents=[timeline], help="Replay pinned index sessions through an inclusive cutoff")
     commands.add_parser("index-returns", parents=[timeline], help="Calculate within-session close-to-close returns")
+    commands.add_parser("index-realized-volatility", parents=[timeline], help="Measure intraday realized volatility from verified index prices")
     pairs = commands.add_parser("index-relationships", parents=[timeline], help="Describe synchronized index returns")
     pairs.add_argument("--window-bars", type=int, required=True)
     outcomes = commands.add_parser("index-outcomes", parents=[timeline], help="Report matured same-session index returns")
@@ -128,11 +131,14 @@ def main(argv=None):
         elif args.command == "verify-catalog-replay":
             from .catalog import verify_catalog_replay
             result = verify_catalog_replay(args.archive, args.replay_id)
-        elif args.command in ("replay-catalog-sessions", "index-returns", "index-relationships",
+        elif args.command in ("replay-catalog-sessions", "index-returns", "index-relationships", "index-realized-volatility",
                               "index-outcomes", "index-research-rows", "index-baseline"):
             from .catalog import replay_catalog_sessions
             result = replay_catalog_sessions(args.archive, args.replay_ids, args.as_of)
-            if args.command in ("index-research-rows", "index-baseline"):
+            if args.command == "index-realized-volatility":
+                from .index_features import index_realized_volatility
+                result = index_realized_volatility(result)
+            elif args.command in ("index-research-rows", "index-baseline"):
                 from .index_outcomes import index_research_rows
                 result = index_research_rows(result, args.window_bars, args.horizon_minutes)
                 if args.command == "index-baseline":
@@ -164,6 +170,10 @@ def main(argv=None):
             result = nifty_weekly_reference_prices(args.archive, args.option_archive, args.listing_archive,
                                                    capture=args.command == "capture-nifty-weekly-references")
             code = int(not result["prices_verified"])
+        elif args.command in ("capture-nifty-closing-minute", "inspect-nifty-closing-minute"):
+            result = nifty_closing_minute(args.archive, args.option_archive, args.listing_archive,
+                                          capture=args.command == "capture-nifty-closing-minute")
+            code = int(not result["comparison_complete"])
         elif args.command in ("verify-option-day", "inspect-option-minutes"):
             result = reconcile_day(args.archive, args.option_archive, args.listing_archive,
                                    inspect_minutes=args.command == "inspect-option-minutes")
