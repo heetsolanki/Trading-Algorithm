@@ -196,19 +196,14 @@ class ObservedFeaturesTests(unittest.TestCase):
             self.assertEqual(result["rows"], full["rows"][:size])
 
     def test_banknifty_future_reference_against_owner_archive(self):
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            code = main(["verify-banknifty-future"])
-        result = json.loads(out.getvalue())
+        result = self.command("verify-banknifty-future")
         self.assertEqual((result["instrument_id"], result["symbol"], result["expiry"]),
                          ("51701", "NSE:BANKNIFTY26MARFUT", "2026-03-30"))
         root = Path("var/expired-options/futures") / result["listing_capture_id"] / "BANKNIFTY"
-        if result["status"] == "missing capture":
-            self.assertFalse(root.exists() and any(root.iterdir()))
-        if not result["reference_verified"]:
-            self.assertEqual(code, 1)
-            self.assertNotIn("aligned_parquet", result)
-            return
-        self.assertEqual(code, 0)
+        self.assertTrue(result["reference_verified"])
+        self.assertEqual(result["capture_id"], "a274da0d29c4916f6636c9377f03d2875859f65f69dc7df505bc15dbca32b074")
+        self.assertEqual(result["aligned_parquet"]["parquet_sha256"],
+                         "a76edec6c2ac82c21fbd191d0ceead7a37661cbb5e9ac8c6a5c33570e6a7a5f9")
         raw = (root / result["capture_id"] / "response.bin").read_bytes()
         self.assertEqual(hashlib.sha256(raw).hexdigest(), result["raw_sha256"])
         candles = json.loads(raw, parse_float=Decimal)["candles"]
