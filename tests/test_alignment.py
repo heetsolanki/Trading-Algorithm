@@ -13,7 +13,7 @@ from trading.alignment import LISTING_CAPTURE, SESSION, option_session
 from trading.archive import save_capture
 from trading.history import HistoryRequest
 from trading.listings import SAMPLES
-from trading.option_daily import option_price_moves
+from trading.option_daily import option_price_moves, option_pricing_inputs
 
 
 class AlignmentTests(unittest.TestCase):
@@ -97,6 +97,26 @@ class AlignmentTests(unittest.TestCase):
             prices["NSE:" + SAMPLES["NIFTY"]]["LastPric"] = "3"
             with self.assertRaisesRegex(ValueError, "price reconciliation"):
                 option_price_moves(*args, cutoff)
+
+    def test_pricing_audit_preserves_wire_iv_and_partial_estimates(self):
+        args = self.root / "index", self.root / "options", self.root
+        with self.assertRaisesRegex(ValueError, "two verified"):
+            option_pricing_inputs(*args)
+        with patch("trading.expired_option.fetch_sdk_history", side_effect=self.response):
+            self.run_session(True)
+        rows = {"NSE:" + symbol: dict(TckrSymb=name, FinInstrmId="1", StrkPric="2", OptnTp="CE",
+                 FininstrmActlXpryDt="2026-03-10", NewBrdLotQty="10", OpnPric="1", HghPric="5",
+                 LwPric="1", LastPric="2") for name, symbol in SAMPLES.items()}
+        with patch("trading.option_daily._exchange_rows", return_value=rows):
+            audit = option_pricing_inputs(*args)
+            self.assertEqual(audit["model_status"], "INSUFFICIENT DATA")
+            self.assertFalse(audit["entries_enabled"])
+            for sample in audit["options"].values():
+                self.assertEqual((sample["matched_minutes"], sample["complete_estimate_minutes"]), (375, 374))
+                self.assertEqual(sample["estimate_null_counts"], dict(iv=0, delta=0, gamma=0, theta=0, vega=1))
+            rows["NSE:" + SAMPLES["NIFTY"]]["OpnPric"] = "2"
+            with self.assertRaisesRegex(ValueError, "price reconciliation"):
+                option_pricing_inputs(*args)
 
     def test_denial_stops_network_and_a_later_run_can_recover(self):
         with patch("trading.expired_option.fetch_sdk_history", return_value=b'{"s":"error","code":-16}') as fetch:

@@ -1,6 +1,6 @@
 # Development status
 
-**6 December 2026 · Stage 1 development in progress · Entries disabled**
+**7 December 2026 · Stage 1 development in progress · Entries disabled**
 
 The archive contains **16 FYERS index receipts covering 14 distinct index series** across 5, 6 and 9–13 March 2026, two aligned option captures for 9 March 2026, and one option capture for 26 March 2025. Each series contains 375 scheduled minutes. Three March 9 NIFTY receipts contain identical observations. All three option captures include open interest, implied volatility and four Greeks. March 9 open, high, low and last traded prices agree with NSE for both options. Traded quantity and final open interest disagree. One public FYERS contract-master snapshot contains 6,938 in-scope option listings. Verified historical bid/ask quotes and MegaBull paper executions: **0**. There is no performance or profitability estimate.
 
@@ -71,7 +71,7 @@ On 3 December 2026 the application downloaded the genuine public FYERS NSE deriv
 
 ## Exact next task
 
-Continue the options analytics work in master plan §9. Audit the two archived March 9 calls for the inputs needed to independently check provider IV and Greeks: contract identity, strike and expiry, time convention, aligned index and option prices, and dated rate and dividend inputs. Trace each available input to its source and availability time. Identify missing inputs before selecting a pricing model. Keep disputed minute volume and OI excluded. The return-sign experiment is closed on these development dates.
+Continue master plan §9 by sourcing the inputs missing from the March 9 pricing audit. Obtain the FYERS expired-history valuation convention for the premium and underlying, expiry clock, day count, discounting and carry. Verify the provenance and publication time of any proposed independent discount and forward or dividend inputs for each expiry. The matching BANKNIFTY future is a candidate for a separate price check. NIFTY requires independent weekly-expiry evidence. Document the method and input choices before comparing IV or Greeks. The return-sign experiment is closed on these development dates.
 
 **Pending external evidence:** the operator emailed FYERS about minute option volume and OI and is awaiting a reply. Keep both fields unqualified. When an answer arrives, compare its units, timestamp convention and revision policy against the archived records before changing their status. Index-price replay can proceed independently.
 
@@ -485,3 +485,22 @@ Registration commit `abb08b5` preceded the first fit. Each forecast conditions t
 The feature beat both references in zero of 12 primary comparisons and three of 12 disjoint comparisons. Each primary comparison uses 300 overlapping outcomes. Each disjoint comparison uses five hourly outcomes. These seven previously inspected sessions provide insufficient evidence to advance this forecast. The experiment used no final holdout, option prices or execution data. Entries remain disabled.
 
 The seven-session input digest and the two reference fold digests reproduced. The experiment fold digest was `ae6d696ae193f7266c8f2cd172292daf9ad0489e8bf004941d1124c73fb47526`. Independent calculations from raw closes reproduced every forecast digest and feature error for both sampling rules. All 93 distinct tests passed across the standard/PostgreSQL and protected-archive runs, including the protected rerun on 7 December.
+
+### March 9 option pricing input audit, 7 December 2026
+
+`audit-option-pricing-inputs` verified both original FYERS option/index pairs, their aligned Parquet checksums, the dated exchange master, the final bhavcopy and the pinned FYERS contract discovery. The two calls were selected retrospectively. NSE daily open, high, low and last trade matched the FYERS minute aggregates for each call. The exchange comparison became available after the session.
+
+| March 9 call | NSE instrument ID | Actual expiry | Market lot | Matched minute closes | Minutes with all five provider estimates |
+|---|---:|---|---:|---:|---:|
+| NIFTY 24,000 CE | 45473 | 10 March 2026 | 65 | 375 | 375 |
+| BANKNIFTY 56,000 CE | 52474 | 30 March 2026 | 30 | 375 | 375 |
+
+Both raw responses label their estimates `candle_close`. Modeled minute closes span 09:16–15:30 IST. The index receipts date from 3 December and the option receipts from 4 December. Historical dissemination time and synchronous executable prices remain unknown. FYERS reports IV in percent, delta per index point, gamma as the delta change per index point, theta for a day and vega per percentage point of IV. These fields are provider estimates. Minute quantity and OI remain unqualified. [FYERS expired-history field definitions](https://fyers.in/api-docs/v3/api/market-data/expired-fo-data/get-expired-fo-data/)
+
+The dated contract records establish the expiry dates. NSE Clearing describes final index settlement using the relevant closing index level on the last trading day, subject to an exchange determination. The FYERS pricing expiry instant, year fraction, premium and underlying price basis, dated discount factor and dividend or forward inputs remain unverified. The captures contain last prices and provide no historical bid/ask pairs. An independent model comparison remains **INSUFFICIENT DATA**. [NSE Clearing settlement prices](https://www.nseclearing.in/clearing-settlement/equity-derivatives/settlement-price)
+
+The 9 March final bhavcopy and pinned FYERS expiry listing both identify the 30 March BANKNIFTY future (NSE instrument 51701) and a matching-strike put for each call (45474 and 52477 respectively). The NSE file lists the first NIFTY monthly future on 30 March, after the weekly call expires. These listings establish contract identity. Intraday reference prices and synchronized quotes for them still need verification. Deriving a forward from the call under test and feeding it back into that call's validation would reuse the target price.
+
+An external INR rate would require an approved source, appropriate tenor and point-in-time observations. For example, FBIL's July 2025 notice schedules overnight MIBOR publication by 12:45 IST with possible extensions. A March 9 fixing under that schedule would be unavailable to the opening candles, and a single overnight fixing cannot establish a discount curve through March 30. No benchmark values were imported. [FBIL publication notice](https://www.fbil.org.in/uploads/FBIL_Press_Release_7_of_2025_26_July_18_2025_50dddf7284.pdf)
+
+The audit succeeded offline. Independent tests checked contract terms, retrieval times, field coverage and close times against the protected evidence. All 95 distinct tests passed across the standard/PostgreSQL and protected-archive runs (85 and 10). The project environment passed `pip check`.

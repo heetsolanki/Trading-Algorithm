@@ -112,6 +112,49 @@ def _paired_table(pair, columns=None):
     return pq.ParquetFile(pa.BufferReader(raw)).read(columns=columns)
 
 
+def _verify_daily_prices(table, row, symbol):
+    if any(source != nse for source, nse in _daily_prices(table, row).values()):
+        raise ValueError(f"Daily price reconciliation failed for {symbol}")
+
+
+def option_pricing_inputs(index_root, option_root, listing_root):
+    """Audit the two historical pricing samples and provider estimates before model selection."""
+    session, pairs, exchange = _daily_inputs(index_root, option_root, listing_root)
+    options = {}
+    for symbol, pair in pairs.items():
+        row = exchange[symbol]
+        report = pair["option_report"]
+        iv = "iv" if "iv" in report["columns"] else "implied_volatility"
+        estimates = (iv, "delta", "gamma", "theta", "vega")
+        fields = ["available_at_utc", "index_close", "option_open", "option_high", "option_low", "option_close"]
+        fields.extend("option_" + field for field in estimates)
+        table = _paired_table(pair, fields)
+        if table["index_close"].null_count or table["option_close"].null_count:
+            raise ValueError("Missing matched closing price in the pricing audit")
+        _verify_daily_prices(table, row, symbol)
+        columns = {f: table["option_" + f] for f in estimates}
+        nulls = {f: col.null_count for f, col in columns.items()}
+        if any(n != report["null_counts"][f] for f, n in nulls.items()):
+            raise ValueError("Projected estimate coverage disagrees with the raw option receipt")
+        complete = sum(all(value.is_valid for value in minute) for minute in zip(*columns.values(), strict=True))
+        ends = table["available_at_utc"]
+        options[symbol] = dict(
+            index_symbol=SYMBOLS[row["TckrSymb"]], nse_instrument_id=row["FinInstrmId"],
+            strike=row["StrkPric"], expiry_date=row["FininstrmActlXpryDt"], side=row["OptnTp"],
+            lot_size=int(row["NewBrdLotQty"]), index_capture_id=pair["index_capture_id"],
+            option_capture_id=pair["option_capture_id"], index_received_utc=pair["index_received_utc"],
+            option_received_utc=pair["option_received_utc"], paired_parquet_sha256=pair["paired_parquet"]["parquet_sha256"],
+            matched_minutes=table.num_rows, complete_estimate_minutes=complete, estimate_null_counts=nulls,
+            greeks_at=report["greeks_at"], daily_prices_match=True,
+            first_modeled_close_utc=datetime.fromtimestamp(ends[0].value // 1000, timezone.utc).isoformat(),
+            last_modeled_close_utc=datetime.fromtimestamp(ends[-1].value // 1000, timezone.utc).isoformat())
+    return dict(session=DAY, listing_capture_id=session["listing_capture_id"], nse_files=NSE_HASHES,
+                selection="retrospective", options=options, model_status="INSUFFICIENT DATA",
+                unverified_inputs=["dated discount factor", "dividend carry or expiry-matched forward",
+                                   "pricing expiry instant and day count", "provider valuation price basis"],
+                historical_publication_time_verified=False, entries_enabled=False, decision="NO TRADE")
+
+
 def option_price_moves(index_root, option_root, listing_root, as_of):
     """Replay two retrospectively selected calls using matched, completed minute closes."""
     if as_of.utcoffset() is None:
@@ -123,8 +166,7 @@ def option_price_moves(index_root, option_root, listing_root, as_of):
         symbol = pair["option_symbol"]
         table = _paired_table(pair, ["start_utc", "available_at_utc", "index_close",
                                      "option_open", "option_high", "option_low", "option_close"])
-        if any(source != nse for source, nse in _daily_prices(table, exchange[symbol]).values()):
-            raise ValueError(f"Daily price reconciliation failed for {symbol}")
+        _verify_daily_prices(table, exchange[symbol], symbol)
         inputs[symbol] = dict(index_symbol=SYMBOLS[name], index_capture_id=pair["index_capture_id"],
                               option_capture_id=pair["option_capture_id"],
                               paired_parquet_sha256=pair["paired_parquet"]["parquet_sha256"])

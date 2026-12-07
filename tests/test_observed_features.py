@@ -193,6 +193,34 @@ class ObservedFeaturesTests(unittest.TestCase):
             result = self.command("option-price-moves", "--as-of", f"2026-03-09T{cutoff}+05:30")
             self.assertEqual(result["rows"], full["rows"][:size])
 
+    def test_option_pricing_metadata_against_raw_responses(self):
+        audit = self.command("audit-option-pricing-inputs")
+        self.assertEqual(audit["model_status"], "INSUFFICIENT DATA")
+        self.assertFalse(audit["historical_publication_time_verified"])
+        self.assertEqual(len(audit["options"]), 2)
+        for name, symbol, instrument, strike, expiry, lot in (
+                ("NIFTY", "NSE:NIFTY2631024000CE", "45473", 24000, "2026-03-10", 65),
+                ("BANKNIFTY", "NSE:BANKNIFTY26MAR56000CE", "52474", 56000, "2026-03-30", 30)):
+            sample = audit["options"][symbol]
+            self.assertEqual((sample["nse_instrument_id"], Decimal(sample["strike"]), sample["expiry_date"],
+                              sample["lot_size"], sample["side"]), (instrument, strike, expiry, lot, "CE"))
+            option = Path("var/expired-options/listed") / audit["listing_capture_id"] / name
+            for source, root in (("index", Path("var/history")), ("option", option)):
+                folder = root / sample[source + "_capture_id"]
+                receipt = json.loads((folder / "manifest.json").read_bytes())
+                self.assertEqual(sample[source + "_received_utc"], receipt["received_utc"])
+            raw = json.loads((option / sample["option_capture_id"] / "response.bin").read_bytes())
+            self.assertEqual(sample["greeks_at"], raw["greeks_at"])
+            candles = raw["candles"]
+            estimates = ["implied_volatility", "delta", "gamma", "theta", "vega"]
+            positions = [raw["columns"].index(f) for f in estimates]
+            self.assertEqual(sample["estimate_null_counts"], {
+                f: sum(r[i] is None for r in candles) for f, i in zip(estimates, positions, strict=True)})
+            self.assertEqual(sample["complete_estimate_minutes"], sum(all(r[i] is not None for i in positions) for r in candles))
+            self.assertEqual(sample["matched_minutes"], len(candles))
+            for key, candle in (("first_modeled_close_utc", candles[0]), ("last_modeled_close_utc", candles[-1])):
+                self.assertEqual(sample[key], datetime.fromtimestamp(candle[0] + 60, timezone.utc).isoformat())
+
     def test_matured_outcomes_from_raw_prices(self):
         raw_by_day = {}
         for pin in THREE_DAYS[1]:

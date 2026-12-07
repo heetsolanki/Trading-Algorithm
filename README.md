@@ -260,6 +260,8 @@ Run `.\.venv\Scripts\python.exe -m trading option-price-moves --as-of 2026-03-09
 
 The contract sample and daily price checks are retrospective. Prices come from FYERS. The dated NSE file independently checks each option's daily open, high, low and last trade. The report records the raw capture IDs, aligned file checksums and exchange file checksum. It makes no use of traded quantity or open interest in calculating returns. Executable quotes and actual publication latency remain unverified.
 
+Run `.\.venv\Scripts\python.exe -m trading audit-option-pricing-inputs` to check the evidence for an independent IV and Greeks comparison. The offline report includes contract terms, receipt IDs and retrieval times, modeled close times, and the number of minutes with all five FYERS estimates. Exit 0 means the evidence audit succeeded. For the March 9 samples, both calls have 375 complete estimate rows and the model status is `INSUFFICIENT DATA`. Dated discount and carry inputs and the provider valuation conventions remain open.
+
 ## Reproduce realized index outcomes
 
 With the local catalog and pins above, run `index-outcomes $friday $monday --horizon-minutes 60 --as-of 2026-03-09T15:30:00+05:30` through `python -m trading`. The one-minute replay produces 1,260 historical outcomes. Each row compares the anchor close with the same index's close one hour later in that session. The row becomes available at the later close. Choose a horizon from 1 to 180 minutes that is a multiple of the replay bar width. Overlapping outcomes share observations. Their count does not measure independent forecast performance.

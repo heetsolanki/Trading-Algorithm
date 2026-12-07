@@ -12,7 +12,7 @@ from .expired_option import probe, verify_probe
 from .history import SYMBOLS, HistoryRequest, fetch_history
 from .listings import capture_discovery, project_exchange, verify_discovery, verify_exchange
 from .option_parquet import project_option
-from .option_daily import check_daily_source, option_price_moves, reconcile_day
+from .option_daily import check_daily_source, option_price_moves, option_pricing_inputs, reconcile_day
 from .policy import APPROVED_POLICY
 from .replay import BAR_MINUTES, replay_index_prices
 
@@ -35,6 +35,7 @@ def main(argv=None):
     commands.add_parser("capture-option-session", help="Fetch missing March 9 calls and check index alignment")
     commands.add_parser("verify-option-session", help="Reproduce the March 9 option/index alignment offline")
     commands.add_parser("verify-option-day", help="Compare option minute aggregates with the dated NSE report")
+    commands.add_parser("audit-option-pricing-inputs", help="Audit contract terms, prices and IV/Greek coverage offline")
     moves = commands.add_parser("option-price-moves", help="Replay March 9 call and underlying minute returns offline")
     moves.add_argument("--as-of", required=True, type=datetime.fromisoformat, help="Inclusive timestamp with UTC offset")
     commands.add_parser("inspect-option-minutes", help="Locate volume anomalies and measure observed OI changes offline")
@@ -148,6 +149,8 @@ def main(argv=None):
             code = int(not result["comparable_fields_agree"])
         elif args.command == "option-price-moves":
             result = option_price_moves(args.archive, args.option_archive, args.listing_archive, args.as_of)
+        elif args.command == "audit-option-pricing-inputs":
+            result = option_pricing_inputs(args.archive, args.option_archive, args.listing_archive)
         elif args.command in ("verify-option-day", "inspect-option-minutes"):
             result = reconcile_day(args.archive, args.option_archive, args.listing_archive,
                                    inspect_minutes=args.command == "inspect-option-minutes")

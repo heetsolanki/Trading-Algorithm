@@ -70,6 +70,7 @@ def _align(root, name, listing_id, index_id, index_meta, index, option_meta, raw
     report = option_meta["report"]
     option_id = option_meta["capture_id"]
     result = dict(index_capture_id=index_id, option_capture_id=option_id,
+                  index_received_utc=index_meta["received_utc"], option_received_utc=option_meta["received_utc"],
                   option_symbol=option_meta["request"]["symbol"], option_report=report, aligned=False)
     if report["quality"] not in {"observed", "partial", "empty"}:
         return result
