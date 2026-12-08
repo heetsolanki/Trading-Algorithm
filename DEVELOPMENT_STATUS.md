@@ -1,6 +1,6 @@
 # Development status
 
-**7 December 2026 · Stage 1 development in progress · Entries disabled**
+**8 December 2026 · Stage 1 development · Offline research decisions integrated · Entries disabled**
 
 The archive contains **16 FYERS index receipts covering 14 distinct index series** across 5, 6 and 9–13 March 2026. March 9 has two original option calls, four additional NIFTY weekly reference options and one BANKNIFTY future. Each covers 375 minutes. The original calls and future pass the NSE daily price checks. All four additional options disagree with the NSE last trade. For the original calls, minute volume units and final minute OI remain unresolved after the FYERS reply. A separate option capture covers 26 March 2025. Three March 9 NIFTY index receipts contain identical observations. One public FYERS contract-master snapshot contains 6,938 in-scope option listings. Verified historical bid/ask quotes and MegaBull paper executions: **0**. There is no performance or profitability estimate.
 
@@ -69,11 +69,25 @@ On 3 December 2026 the application downloaded the genuine public FYERS NSE deriv
 - `fetch-contracts` and an independent offline `verify-contracts` invocation both returned exit 0. PowerShell's `Get-FileHash` reproduced the raw digest. All **23 tests passed** after adding the inventory regressions. Four unmodified rows from this public file support repeatable parser tests.
 - The master is a reference file. It cannot establish past liquidity, available option history, quotes, actual intraday tradability, or fill quality. The source archive is local and currently requires manual backup.
 
-## Exact next task
+## Current Stage 1 priorities and exact next task
 
-The latest offline inspection found **0 of 4** FYERS five-second receipts for the March 9 NIFTY weekly reference options. Run `capture-nifty-closing-minute` from the signed-in FYERS shell, then `inspect-nifty-closing-minute` offline. Compare each set of twelve five-second bars with its archived 15:29 IST minute and the NSE last trade. Attributing a remaining difference requires endpoint-specific cutoff or correction evidence, or independently timestamped final trades. The weekly parity diagnostic and IV/Greeks comparison remain on hold. For BANKNIFTY, the futures premium and scheduled dates are verified for this session. Dated discount and carry inputs, the valuation clock, day count and historical FYERS premium/underlying conventions remain open.
+The 8 December directive gives priority to an integrated offline decision workflow. The six deployment stages and their acceptance requirements still apply.
 
-**FYERS support replied.** Support describes volume as based on trade count and OI as updated when exchange updates arrive. Testing the literal trade-count interpretation against the two original calls failed. Historical candle cutoffs and revisions remain unresolved. See the 7 December trade-count comparison below.
+| Implementation priority | Current position |
+|---|---|
+| 1–2 · Data capabilities and offline decisions | The registered index research candidate now runs against completed bars and produces a timestamped decision with field restrictions, model and replay versions, risk outcome and an optional PostgreSQL receipt. |
+| 3 · Central risk and portfolio | One-lot cost and risk arithmetic is software-tested. **Next task:** integrate this check with a transactional portfolio ledger. Start with reconciled cash/equity, pending entry reservations and open positions. Test duplicate and concurrent reservations, unknown state after restart, daily losses including costs and unrealized losses, and the persistent ₹5,000 baseline drawdown intervention. Keep entry authorization disabled. |
+| 4 · MegaBull feasibility | Documented order/position reads are identified. Authenticated read-only verification, actual identifiers, reconciliation semantics and rate limits remain open. Zero verified paper executions. |
+| 5–6 · Discovery, qualification and analytics | Develop bounded candidate registration and validation, independent holdout protection, lifecycle management and additional supported analytics. The seven inspected sessions are development data. |
+| 7–9 · Integration, operations and acceptance | Scheduling, execution isolation, dashboard, Windows launch/recovery and full Stage 1 integration and acceptance remain open. |
+
+**Deferred evidence**
+
+| Evidence | Affected capability and condition for resuming |
+|---|---|
+| NIFTY weekly final trades | The operator reported HTTP 422. Offline inspection on 8 December found 0 of 4 five-second captures. The rejected field is unknown. Preserve the four conflicting minute receipts and the existing diagnostic. Revisit with field-specific FYERS evidence or independent dated trades before parity analysis. |
+| Minute volume and final OI | The reported FYERS explanation does not reconcile these archived fields with NSE totals. They remain excluded from signals pending endpoint-specific evidence. |
+| Historical quotes, costs and pricing conventions | Historical executable bid/ask prices and slippage are missing. Independent IV/Greeks require dated discount/carry inputs and verified valuation conventions. Index research can proceed. Net executable option opportunity remains unmeasured. |
 
 ## FYERS authentication milestone · 3 December 2026
 
@@ -566,3 +580,15 @@ For the master plan §9 expiry analysis, the March 9 pricing audit now joins eac
 The March 30 BANKNIFTY future closed above the index in all 375 matched minutes on March 9. The ordered replay digest is `70792c040ab57e6cefafacf410ae11c3d9d70a59e6f9e6a8eac4672b0aef4cc0`. The contract was selected retrospectively. The two closes have minute precision, and visibility is modeled at minute end. Executable spreads, carry, FYERS valuation time and strategy performance remain unverified. Entries remain disabled.
 
 All 104 distinct tests passed across 91 standard/PostgreSQL tests and 13 protected-archive checks. Independent subtraction from the two raw FYERS series reproduced every premium. The replay exposed zero rows just before the first minute ended, one at 09:16 and 165 at noon IST. Calendar checks covered expiry day, a holiday, reversed dates and separate trade dates sharing a settlement date. The environment passed `pip check`.
+
+### First integrated offline decision, 8 December 2026
+
+`offline-decision` uses the registered development replays and the existing 60-minute return-sign candidate. I used two disjoint 15-minute return windows to describe volatility expansion or contraction. The comparison uses the candidate's existing feature window and has no fitted threshold. It provides context independently of the forecast. Neither result qualifies a strategy.
+
+At noon IST on March 9 the fit used 600 matured outcomes per index through the March 6 close. Both indices had lower return volatility in the second window. The workflow evaluated both indices, recorded `INSUFFICIENT DATA` for net option reward and minimum-lot risk, and returned `NO TRADE`. Repeating the write produced one PostgreSQL decision with digest `d52f9a9df8416c876ee119814b089c4583841289d074921994ede34bd904a57b`. No historical bid/ask, execution costs or portfolio balance were inferred. The replay backup command covers individual replay receipts. A backup and restore exercise covering decision history remains open.
+
+The minimum-lot check accepts explicit prices and per-leg friction estimates for one proposed whole lot, including fees, taxes and slippage. Boundary tests covered the ₹500 planned loss and 1:2 net reward benchmark, excess cost, insufficient baseline capital and prohibited sides. These tests used isolated software fixtures. Multi-lot sizing, reconciled available cash, aggregate risk, open/pending state, daily limits and the intervention latch remain open.
+
+The FYERS capture diagnostic now displays a numeric provider code and recognized request field names when a future 422 supplies them. It omits echoed values, messages and credentials. The original 422 remains unattributed. No additional provider request was made.
+
+All 108 distinct tests passed across 94 standard/PostgreSQL tests and 14 protected-archive checks. The archive tests independently reproduced both volatility windows from raw closes, compared forecasts with the frozen walk-forward fit, and checked warm-up, horizon and timezone boundaries. PostgreSQL tests exercised upgrading a version-one catalog, duplicate recording, modified receipts and rejection of an enabled-entry record. The environment passed `pip check`.

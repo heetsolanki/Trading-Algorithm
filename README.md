@@ -372,3 +372,15 @@ The helper checks existing receipts before each session, signs in through the ex
 Run `.\.venv\Scripts\python.exe -m trading index-experiment-plan` offline to see the fixed rule, seven replay IDs, six chronological training/evaluation splits and specification digest. The experiment uses the original 16-receipt development archive. If the collection archive grows, use the global `--archive` option with an intact copy of that development snapshot. Preserve the full collection archive. Keep future holdout receipts separately.
 
 With the archive owner's read-only catalog settings, run `.\.venv\Scripts\python.exe -m trading index-experiment`. For each index and evaluation date, the report gives the earlier dates used for training, the number of rows and fitted forecast per sign, the count of fallback predictions, and the mean absolute errors of all three forecasts. Each sampling rule has a digest of the ordered anchor times, maturity times and predictions. Errors and forecasts are fractional index returns. Multiply by 10,000 for basis points.
+
+## Offline research decisions
+
+With the existing catalog running and the archive owner's PostgreSQL settings, run:
+
+```powershell
+.\.venv\Scripts\python.exe -m trading offline-decision --as-of 2026-03-09T12:00:00+05:30
+```
+
+The cutoff must include a UTC offset and fall on a registered development date. The report uses the most recent completed bar. For each index it compares sample return volatility in the last two disjoint 15-minute windows and reports the direction of the most recent window. This descriptive comparison needs 31 closes. The separate 60-minute return forecast uses the existing return-sign experiment fitted only on earlier dates. The report gives a reason when the forecast lacks training or warm-up data, or when its horizon would extend beyond the session.
+
+The report records both indices, replay IDs, training cutoff, candidate version, data restrictions, opportunity assessment and risk decision. Expected net option reward is absent when pricing and cost evidence is unavailable. Add `--record` using a writable local audit connection to store the report under its digest. Repeating the same run verifies the existing record. The regular command is read-only and works on the existing version-one catalog. The replay backup command still covers individual index replay receipts. Offline decision records can also be reproduced from their pinned inputs and code version.

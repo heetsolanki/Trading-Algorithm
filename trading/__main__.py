@@ -28,6 +28,9 @@ def main(argv=None):
     commands.add_parser("status", help="Show policy and audit local capture integrity")
     commands.add_parser("index-experiment-plan", help="Show the registered development experiment and session splits")
     commands.add_parser("index-experiment", help="Run the registered index return-sign development experiment")
+    decision = commands.add_parser("offline-decision", help="Assess the registered research candidate at a completed index bar")
+    decision.add_argument("--as-of", required=True, type=datetime.fromisoformat, help="Development-session cutoff with UTC offset")
+    decision.add_argument("--record", action="store_true", help="Save the reproducible decision in the local audit catalog")
     commands.add_parser("storage-report", help="Measure market archive file sizes and available volume space")
     commands.add_parser("fetch-contracts", help="Archive the public FYERS NSE F&O symbol master")
     commands.add_parser("verify-nse-listings", help="Verify the March 9 exchange contract evidence offline")
@@ -103,7 +106,13 @@ def main(argv=None):
         args.listing_archive = Path("var/listings" if args.command == "storage-report" else "var/listings/2026-03-09")
     code = 0
     try:
-        if args.command == "index-experiment-plan":
+        if args.command == "offline-decision":
+            from .offline_decision import offline_decision
+            result = offline_decision(args.archive, args.as_of)
+            if args.record:
+                from .catalog import record_offline_decision
+                record_offline_decision(result)
+        elif args.command == "index-experiment-plan":
             from .index_experiment import experiment_plan
             result = experiment_plan()
         elif args.command == "index-experiment":

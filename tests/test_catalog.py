@@ -306,6 +306,32 @@ class PostgresCatalogTests(unittest.TestCase):
             with catalog.database() as db:
                 self.assertEqual(db.execute("SELECT to_regnamespace('trading_audit')").fetchone(), (None,))
 
+    def test_v1_catalog_upgrade_and_idempotent_offline_decision(self):
+        with catalog.database() as db:
+            db.execute("CREATE SCHEMA trading_audit")
+            db.execute("CREATE TABLE trading_audit.migration (version integer PRIMARY KEY, sha256 text NOT NULL)")
+            sql = catalog.MIGRATION.read_text(encoding="utf-8")
+            db.execute(sql)
+            db.execute("INSERT INTO trading_audit.migration VALUES (1, %s)", (catalog.digest(sql.encode()),))
+            catalog._schema(db, install=False)
+            self.assertEqual(db.execute("SELECT count(*) FROM trading_audit.migration").fetchone(), (1,))
+        replay = catalog.catalog_replay(self.root, self.day, self.cutoff, 1)
+        with catalog.database() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM trading_audit.migration").fetchone(), (1,))
+        report = dict(decision="NO TRADE", evidence="DEVELOPMENT ONLY", entries_enabled=False,
+                      sessions=[dict(replay_id=replay["replay_id"])])
+        key = catalog.json_digest(report)
+        for _ in range(2):
+            catalog.record_offline_decision(dict(report, decision_sha256=key))
+        with catalog.database() as db:
+            self.assertEqual(db.execute("SELECT decision_sha256, report FROM trading_audit.offline_decision").fetchall(),
+                             [(key, report)])
+        with self.assertRaisesRegex(ValueError, "digest"):
+            catalog.record_offline_decision(dict(report, entries_enabled=True, decision_sha256=key))
+        report["entries_enabled"] = True
+        with self.assertRaisesRegex(ValueError, "23514"):
+            catalog.record_offline_decision(dict(report, decision_sha256=catalog.json_digest(report)))
+
     def test_rollback_and_migration_history_checks(self):
         broken = self.temp / "broken.sql"
         broken.write_text(catalog.MIGRATION.read_text() + "\nSELECT 1/0;", encoding="utf-8")

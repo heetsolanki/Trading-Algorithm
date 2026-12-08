@@ -222,6 +222,9 @@ class ArchiveTests(unittest.TestCase):
             (401, b'{"s":"error","code":-16,"message":"private detail"}', "Sign in again"),
             (403, b'<html>private detail</html>', "without a recognized FYERS error code"),
             (403, b'{"s":"error","code":"private detail"}', "without a recognized FYERS error code"),
+            (422, b'{"s":"error","code":-50,"data":{"range_from":"private detail","private detail":"x"}}',
+             "FYERS code -50). Reported request fields: range_from"),
+            (422, b'private detail', "FYERS returned HTTP 422"),
         ]:
             response = http_response(status, raw)
             with self.subTest(status=status, expected=expected), patch.dict(os.environ, {

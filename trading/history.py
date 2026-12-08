@@ -52,7 +52,7 @@ class _RejectRedirect(HTTPRedirectHandler):
 
 def _http_failure(status, headers, raw, endpoint="/data/history") -> str:
     message = f"FYERS returned HTTP {status}"
-    if status not in (401, 403):
+    if status not in (401, 403, 422):
         return message
     # Provider and intermediary bodies can echo request data. Emit only typed evidence.
     try:
@@ -60,6 +60,16 @@ def _http_failure(status, headers, raw, endpoint="/data/history") -> str:
     except (ValueError, RecursionError):
         payload = None
     code = payload.get("code") if isinstance(payload, dict) and payload.get("s") == "error" else None
+    if status == 422:
+        if type(code) is int and -9999 <= code < 0:
+            message += f" (FYERS code {code})"
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if isinstance(data, dict):
+            fields = sorted(data.keys() & {"symbol", "resolution", "range_from", "range_to", "date_format",
+                                           "include_oi", "include_greeks", "oi_flag", "cont_flag"})
+            if fields:
+                message += ". Reported request fields: " + ", ".join(fields)
+        return message
     if type(code) is not int or not -9999 <= code < 0:
         media = headers.get("Content-Type", "").partition(";")[0].strip().lower()
         if media not in {"application/json", "text/html", "text/plain"}:

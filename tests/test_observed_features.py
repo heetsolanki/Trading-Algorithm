@@ -55,6 +55,36 @@ class ObservedFeaturesTests(unittest.TestCase):
             self.assertEqual(main(list(args)), 0)
         return json.loads(out.getvalue())
 
+    def test_offline_decision_against_raw_windows_and_frozen_forecasts(self):
+        args = ("offline-decision", "--as-of")
+        before = self.command(*args, "2026-03-09T09:15:59+05:30")
+        self.assertTrue(all(v["anchor_available_at_utc"] is None for v in before["indices"].values()))
+        warm = self.command(*args, "2026-03-09T09:45:59+05:30")
+        self.assertTrue(all(v["regime"]["status"] == "INSUFFICIENT DATA" for v in warm["indices"].values()))
+        cut = self.command(*args, "2026-03-09T09:46:00+05:30")
+        self.assertEqual(cut, self.command(*args, "2026-03-09T04:16:00+00:00"))
+        earlier = self.command(*args, "2026-03-05T12:00:00+05:30")
+        late = self.command(*args, "2026-03-09T14:31:00+05:30")
+        self.assertTrue(all(v["forecast"] is None for r in (earlier, late) for v in r["indices"].values()))
+        fold = next(f for f in self.command("index-experiment")["folds"] if f["evaluation"] == "2026-03-09")
+        captures = self.command("verify-catalog-replay", PINS[1])["captures"]
+        for symbol, view in cut["indices"].items():
+            raw = (Path("var/history") / captures[symbol]["capture_id"] / "response.bin").read_bytes()
+            closes = [Decimal(b[4]) for b in json.loads(raw, parse_float=Decimal)["candles"][:31]]
+            returns = [round(b / a - 1, 12) for a, b in zip(closes, closes[1:])]
+            regime = view["regime"]
+            self.assertEqual(Decimal(regime["trailing_return"]), round(closes[-1] / closes[15] - 1, 12))
+            for block, field in ((returns[:15], "previous_return_sd"), (returns[15:], "current_return_sd")):
+                self.assertEqual(Decimal(regime[field]), round(statistics.stdev(block), 12))
+            group = "positive" if returns[-1] > 0 else "negative" if returns[-1] < 0 else "zero"
+            self.assertEqual(view["forecast"]["index_return"], fold["symbols"][symbol]["groups"][group]["forecast"])
+            self.assertEqual(view["training_through_utc"], fold["symbols"][symbol]["training_through_utc"])
+            self.assertEqual(view["training_rows"], 600)
+        self.assertEqual(cut["minimum_lot_risk"]["status"], "INSUFFICIENT DATA")
+        self.assertIsNone(cut["opportunity"]["expected_net_option_reward_inr"])
+        self.assertEqual(cut["decision"], "NO TRADE")
+        self.assertFalse(cut["entries_enabled"])
+
     def test_three_sessions_at_each_open_and_close(self):
         expected = []
         dates = ("2026-03-05", "2026-03-06", "2026-03-09")
