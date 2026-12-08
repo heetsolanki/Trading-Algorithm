@@ -28,6 +28,8 @@ def main(argv=None):
     commands.add_parser("status", help="Show policy and audit local capture integrity")
     portfolio = commands.add_parser("portfolio-risk-status", help="Inspect the local portfolio ledger and risk stops")
     portfolio.add_argument("--initialize", action="store_true", help="Install the ledger without seeding account data")
+    paper = commands.add_parser("megabull-readonly", help="Inspect the paper account's orders and positions")
+    paper.add_argument("--verify", metavar="RECEIPT", help="Verify an existing read receipt offline")
     commands.add_parser("index-experiment-plan", help="Show the registered development experiment and session splits")
     commands.add_parser("index-experiment", help="Run the registered index return-sign development experiment")
     decision = commands.add_parser("offline-decision", help="Assess the registered research candidate at a completed index bar")
@@ -108,7 +110,12 @@ def main(argv=None):
         args.listing_archive = Path("var/listings" if args.command == "storage-report" else "var/listings/2026-03-09")
     code = 0
     try:
-        if args.command == "portfolio-risk-status":
+        if args.command == "megabull-readonly":
+            from .megabull import capture_reads, verify_reads
+            root = Path("var/megabull")
+            result = verify_reads(root, args.verify) if args.verify is not None else capture_reads(root)
+            code = int(not result["both_reads_verified"])
+        elif args.command == "portfolio-risk-status":
             from .portfolio import portfolio_status
             result = portfolio_status(initialize=args.initialize)
         elif args.command == "offline-decision":

@@ -390,3 +390,15 @@ The report records both indices, replay IDs, training cutoff, candidate version,
 Run `.\.venv\Scripts\python.exe -m trading portfolio-risk-status` with the existing local catalog settings. Use `--initialize` once on a writable connection to install migration 003. A fresh ledger reports `latest_snapshot: null`, `uncertain: true` and `NO TRADE`. Account evidence must come from reconciliation. The CLI can inspect state and install the tables. It has no facility to enter balances or place orders.
 
 The internal ledger checks whole-lot quantities using the total costs and slippage for that size. It serializes reservations across strategies and symbols, records rejected proposals, and keeps the original decision for idempotent retries. The separate `currently_reserved` field indicates whether that intent still holds the slot. A restarted reconciler needs a newer account observation, and an outstanding reservation survives a restart. A failed reconciliation restricts new proposals. Drawdown intervention persists even after equity recovers. The portfolio report shows the latest stored evidence and any active reservation. Position management and the user intervention workflow are still in development.
+
+## Check MegaBull paper orders and positions
+
+From the repository root, use a private PowerShell window. If `MEGABULL_API_KEY` is already set there, run the final command. Otherwise enter the key issued in your MegaBull profile at the masked prompt. [MegaBull API reference](https://github.com/vikranth094/Megabull_Paper_Trading_API_INDIA)
+
+```powershell
+$paperKey = Read-Host 'MegaBull paper API key' -AsSecureString
+$env:MEGABULL_API_KEY = [System.Net.NetworkCredential]::new('', $paperKey).Password
+.\.venv\Scripts\python.exe -m trading megabull-readonly
+```
+
+The probe reads today's orders and the position list using two sequential requests. Original successful responses are private account records under the ignored `var/megabull` tree. Keep that directory in the archive owner's restricted workspace. The summary prints the receipt ID, timestamps and counts. Run `.\.venv\Scripts\python.exe -m trading megabull-readonly --verify RECEIPT` to recheck the saved evidence without a key. An HTTP 401 indicates an authentication problem. A 402 indicates an account access restriction and stops the probe. Even two valid replies leave costs, marks, trade attribution and the fixed ₹50,000 portfolio reconciliation outstanding. [MegaBull API documentation](https://megabull.in/paper-trading-api-india.html)
