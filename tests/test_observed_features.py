@@ -238,6 +238,17 @@ class ObservedFeaturesTests(unittest.TestCase):
         self.assertEqual(aligned["available_at_utc"].cast("int64").to_pylist(), [(r[0] + 60) * 1000 for r in candles])
         self.assertEqual(aligned["future_close"].to_pylist(), [r[4] for r in candles])
         self.assertEqual(result["matched_minutes"], 375)
+        premium = self.command("banknifty-futures-premium", "--as-of", "2026-03-09T15:30:00+05:30")
+        self.assertEqual(premium["rows_sha256"], "70792c040ab57e6cefafacf410ae11c3d9d70a59e6f9e6a8eac4672b0aef4cc0")
+        index_raw = (Path("var/history") / premium["index_capture_id"] / "response.bin").read_bytes()
+        index_bars = json.loads(index_raw, parse_float=Decimal)["candles"]
+        for tick, future, index in zip(premium["rows"], candles, index_bars, strict=True):
+            self.assertEqual(future[0], index[0])
+            self.assertEqual(tick["available_at_utc"], datetime.fromtimestamp(index[0] + 60, timezone.utc).isoformat())
+            self.assertEqual(Decimal(tick["future_minus_index_points"]), Decimal(future[4]) - Decimal(index[4]))
+        for cutoff, size in (("09:15:59.999999", 0), ("09:16:00", 1), ("12:00:00", 165)):
+            early = self.command("banknifty-futures-premium", "--as-of", f"2026-03-09T{cutoff}+05:30")
+            self.assertEqual(early["rows"], premium["rows"][:size])
 
     def test_weekly_reference_last_prices_against_nse_and_raw_receipts(self):
         with contextlib.redirect_stdout(io.StringIO()) as out:
@@ -275,6 +286,10 @@ class ObservedFeaturesTests(unittest.TestCase):
                 ("NIFTY", "NSE:NIFTY2631024000CE", "45473", 24000, "2026-03-10", 65),
                 ("BANKNIFTY", "NSE:BANKNIFTY26MAR56000CE", "52474", 56000, "2026-03-30", 30)):
             sample = audit["options"][symbol]
+            schedule = sample["expiry_schedule"]
+            expected = (1, 1, "2026-03-11") if name == "NIFTY" else (21, 14, "2026-04-02")
+            self.assertEqual((schedule["calendar_days_to_expiry"], schedule["scheduled_trade_dates_after_session_through_expiry"],
+                              schedule["scheduled_settlement_for_expiry_trade_date"]), expected)
             self.assertEqual((sample["nse_instrument_id"], Decimal(sample["strike"]), sample["expiry_date"],
                               sample["lot_size"], sample["side"]), (instrument, strike, expiry, lot, "CE"))
             option = Path("var/expired-options/listed") / audit["listing_capture_id"] / name

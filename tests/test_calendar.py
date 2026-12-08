@@ -14,7 +14,8 @@ import pyarrow.parquet as pq
 
 from trading.__main__ import main
 from trading.archive import coverage, digest, save_capture
-from trading.calendar import CALENDAR_PATH, REVIEWED_SHA256, V1_SHA256, V2_SHA256, assess_minutes, load_calendar
+from trading.calendar import (CALENDAR_PATH, REVIEWED_SHA256, V1_SHA256, V2_SHA256,
+                              assess_minutes, load_calendar, march_fo_expiry_schedule)
 from trading.history import IST, HistoryRequest
 
 
@@ -22,6 +23,19 @@ DAY = date(2026, 3, 9)
 
 
 class CalendarTests(unittest.TestCase):
+    def test_march_fo_expiry_counts_use_trade_dates(self):
+        # March 19 is a trade date even though both March 18 and 19 settle on March 20.
+        monthly = date(2026, 3, 30)
+        for start, expiry, count in ((DAY, monthly, 14), (DAY, date(2026, 3, 10), 1),
+                                     (date(2026, 3, 18), date(2026, 3, 20), 2), (monthly, monthly, 0)):
+            schedule = march_fo_expiry_schedule(start, expiry)
+            self.assertEqual(schedule["scheduled_trade_dates_after_session_through_expiry"], count)
+            self.assertEqual(schedule["is_expiry_session"], start == expiry)
+        self.assertEqual(march_fo_expiry_schedule(DAY, monthly)["scheduled_settlement_for_expiry_trade_date"], "2026-04-02")
+        for start, expiry in ((DAY, date(2026, 3, 31)), (monthly, DAY), (date(2026, 3, 8), monthly)):
+            with self.assertRaisesRegex(ValueError, "covered"):
+                march_fo_expiry_schedule(start, expiry)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

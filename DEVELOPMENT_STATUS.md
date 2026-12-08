@@ -71,7 +71,7 @@ On 3 December 2026 the application downloaded the genuine public FYERS NSE deriv
 
 ## Exact next task
 
-Check the four original March 9 NIFTY weekly reference candles against FYERS five-second observations from the final minute using `capture-nifty-closing-minute` and offline `inspect-nifty-closing-minute`. To attribute any remaining difference, obtain endpoint-specific cutoff/correction evidence or independent timestamped final trades. Hold the parity diagnostic and IV/Greeks comparison. BANKNIFTY has an independently checked futures series. Discounting, carry, expiry clock, day count and historical FYERS premium/underlying conventions remain open.
+The latest offline inspection found **0 of 4** FYERS five-second receipts for the March 9 NIFTY weekly reference options. Run `capture-nifty-closing-minute` from the signed-in FYERS shell, then `inspect-nifty-closing-minute` offline. Compare each set of twelve five-second bars with its archived 15:29 IST minute and the NSE last trade. Attributing a remaining difference requires endpoint-specific cutoff or correction evidence, or independently timestamped final trades. The weekly parity diagnostic and IV/Greeks comparison remain on hold. For BANKNIFTY, the futures premium and scheduled dates are verified for this session. Dated discount and carry inputs, the valuation clock, day count and historical FYERS premium/underlying conventions remain open.
 
 **FYERS support replied.** Support describes volume as based on trade count and OI as updated when exchange updates arrive. Testing the literal trade-count interpretation against the two original calls failed. Historical candle cutoffs and revisions remain unresolved. See the 7 December trade-count comparison below.
 
@@ -553,3 +553,16 @@ The historical-volatility item in master plan §9 can use the verified underlyin
 The seven registered one-minute replays produced 14 index/session results from 375 observations each. On March 9 intraday realized volatility was 1.0352% for NIFTY and 1.3686% for BANKNIFTY. The ordered row digest was `a742c9c4af4774e70ce1159c62a6ab600e5dbcce06d8ed9aebe7910c9ce33730`. The calculation carries no fitted parameters or trading permission.
 
 All 103 distinct tests passed across 90 standard/PostgreSQL tests and 13 protected-archive checks. Independent calculations from the raw index opens and closes reproduced the results at every available bar width tested. Cutoff checks covered the first two closes. Isolated closing-minute tests covered complete, missing, misaligned and duplicate bins, receipt reuse and continued rejection of the original price mismatch. The environment passed `pip check`.
+
+### March option expiry schedules and BANKNIFTY futures premium, 7 December 2026
+
+For the master plan §9 expiry analysis, the March 9 pricing audit now joins each dated NSE contract's actual expiry to the 19 trade dates in the February 3 NCL schedule. The December 18 NSE circular moved the March 31 expiry to March 30. Remaining trade dates exclude the observation date and include expiry. [March F&O settlement schedule](https://nsearchives.nseindia.com/content/circulars/CMPT72614.pdf) · [NSE expiry revision](https://nsearchives.nseindia.com/content/circulars/FAOP71876.pdf)
+
+| March 9 contract | Actual expiry | Calendar days remaining | Scheduled trade dates remaining | Scheduled settlement for expiry-date trades |
+|---|---|---:|---:|---|
+| NIFTY 24,000 CE | March 10 | 1 | 1 | March 11 |
+| BANKNIFTY 56,000 CE | March 30 | 21 | 14 | April 2 |
+
+The March 30 BANKNIFTY future closed above the index in all 375 matched minutes on March 9. The ordered replay digest is `70792c040ab57e6cefafacf410ae11c3d9d70a59e6f9e6a8eac4672b0aef4cc0`. The contract was selected retrospectively. The two closes have minute precision, and visibility is modeled at minute end. Executable spreads, carry, FYERS valuation time and strategy performance remain unverified. Entries remain disabled.
+
+All 104 distinct tests passed across 91 standard/PostgreSQL tests and 13 protected-archive checks. Independent subtraction from the two raw FYERS series reproduced every premium. The replay exposed zero rows just before the first minute ended, one at 09:16 and 165 at noon IST. Calendar checks covered expiry day, a holiday, reversed dates and separate trade dates sharing a settlement date. The environment passed `pip check`.

@@ -1,4 +1,4 @@
-"""Reviewed NSE cash normal-market schedules for historical index validation."""
+"""Reviewed NSE cash-session calendars and dated F&O schedule evidence."""
 
 import csv
 import hashlib
@@ -17,6 +17,8 @@ V1_SHA256 = "de33d81f5080370744a43ba946f68c6cd7a1be64ae3f315b27b295b1bef8714b"
 V2_SHA256 = "4e6ff959ce590e9018506870e30a3ef3d84d6200e1720efd5dbef4788e33a344"
 PREVIOUS_CALENDARS = {V1_SHA256: V1_PATH, V2_SHA256: CALENDAR_PATH.with_name("nse_cash_sessions_v2.csv")}
 NORMAL_HOURS = "https://betanseapi.nseindia.com/static/market-data/market-timings"
+MARCH_FO_SCHEDULE = Path(__file__).with_name("data") / "nse_fo_schedule_2026_03.csv"
+MARCH_FO_SHA256 = "3ae06c11fb3a49a7e18a9340e979a1b35ae83c071562bfb93e591796773007fe"
 REFERENCES = {
     code: f"https://nsearchives.nseindia.com/content/circulars/{code}.pdf"
     for code in ("MSD73126", "CMTR72349", "CMTR71775", "CMPT72632")
@@ -77,6 +79,22 @@ def load_calendar(*, requested_day=None, version=None):
             if previous[1].get(requested_day) == current[1][requested_day]:
                 return previous
     return current
+
+
+def march_fo_expiry_schedule(session_day, contract_expiry):
+    """Use the February 3 NCL schedule and the actual expiry from the dated contract."""
+    data = MARCH_FO_SCHEDULE.read_bytes().replace(b"\r\n", b"\n")
+    if hashlib.sha256(data).hexdigest() != MARCH_FO_SHA256:
+        raise ValueError("March F&O schedule differs from the reviewed version")
+    rows = csv.DictReader(io.StringIO(data.decode("ascii")))
+    settlements = {date.fromisoformat(r["trade_date"]): r["scheduled_settlement_date"] for r in rows}
+    if session_day not in settlements or contract_expiry not in settlements or contract_expiry < session_day:
+        raise ValueError("Session and unexpired contract must both be covered by the reviewed F&O schedule")
+    return dict(calendar_days_to_expiry=(contract_expiry - session_day).days,
+                scheduled_trade_dates_after_session_through_expiry=sum(session_day < d <= contract_expiry for d in settlements),
+                is_expiry_session=session_day == contract_expiry,
+                scheduled_settlement_for_expiry_trade_date=settlements[contract_expiry],
+                schedule_circular="NCL/CMPT/72614", schedule_issue_date="2026-02-03", schedule_sha256=MARCH_FO_SHA256)
 
 
 def describe(day, version, sessions):

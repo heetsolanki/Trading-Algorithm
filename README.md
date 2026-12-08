@@ -266,6 +266,8 @@ The contract sample and daily price checks are retrospective. Prices come from F
 
 Run `.\.venv\Scripts\python.exe -m trading audit-option-pricing-inputs` to check the evidence for an independent IV and Greeks comparison. The offline report includes contract terms, receipt IDs and retrieval times, modeled close times, and the number of minutes with all five FYERS estimates. Exit 0 means the evidence audit succeeded. For the March 9 samples, both calls have 375 complete estimate rows and the model status is `INSUFFICIENT DATA`. Dated discount and carry inputs and the provider valuation conventions remain open.
 
+The audit also reports the number of calendar days and scheduled F&O trade dates after March 9 through each contract's actual expiry. The settlement field is the scheduled settlement date for trades on the expiry date. The March schedule was public before the session. [March F&O settlement schedule](https://nsearchives.nseindia.com/content/circulars/CMPT72614.pdf) · [NSE expiry revision](https://nsearchives.nseindia.com/content/circulars/FAOP71876.pdf)
+
 ### Capture the BANKNIFTY futures price reference
 
 From the existing FYERS-authenticated PowerShell session, run the first command to request March 9 minute candles for the BANKNIFTY March 30 future. Use the second command to recheck the receipt offline. Both commands first verify the dated contract and its matching call.
@@ -276,6 +278,8 @@ From the existing FYERS-authenticated PowerShell session, run the first command 
 ```
 
 The request uses the six core price/volume columns with OI and Greeks disabled. A saved observation is reused. After a provider denial, rerunning the capture command can request a new receipt. Exit 0 requires the complete 375-minute grid and agreement with the NSE daily open, high, low and last trade. On success, `aligned_parquet` identifies the verified minute closes for the future, index and call. Exit 1 reports missing or insufficient evidence, including individual daily price mismatches. Exit 2 reports an access or integrity error. A verified futures last price is a research reference. Its relationship to the provider's IV inputs remains unverified. [FYERS expired F&O endpoint](https://fyers.in/api-docs/v3/api/market-data/expired-fo-data/get-expired-fo-data/)
+
+To replay the March 9 futures premium offline, run `.\.venv\Scripts\python.exe -m trading banknifty-futures-premium --as-of 2026-03-09T12:00:00+05:30`. Each row subtracts the BANKNIFTY index close from the March 30 futures close in index points. The cutoff includes the minute ending at the specified time, giving 165 completed minutes at noon IST. The two closes share a minute interval. Their within-minute timing and the spread available for execution are unknown.
 
 ### Capture the NIFTY weekly reference pairs
 

@@ -6,7 +6,7 @@ import json
 import zipfile
 from collections import Counter
 from datetime import date, datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from pathlib import Path
 
 import pyarrow as pa
@@ -14,9 +14,10 @@ import pyarrow.parquet as pq
 
 from .alignment import SESSION, option_session, session_option_capture
 from .archive import digest, json_digest, publish_projection
+from .calendar import march_fo_expiry_schedule
 from .expired_option import read_verified_probe
 from .history import IST, SYMBOLS, decode_minute_rows
-from .index_features import simple_return
+from .index_features import CALCULATION, simple_return
 from .listings import BHAV, DAY, NSE_HASHES, SAMPLES
 
 PRIOR_DAY = "2026-03-06"
@@ -114,8 +115,7 @@ def _daily_inputs(index_root, option_root, listing_root):
     return session, pairs, current
 
 
-def _paired_table(pair, columns=None):
-    file = pair["paired_parquet"]
+def _projection_table(file, columns=None):
     raw = Path(file["path"]).read_bytes()
     if digest(raw) != file["parquet_sha256"]:
         raise ValueError("Aligned projection changed before daily verification")
@@ -167,11 +167,12 @@ def banknifty_future_prices(index_root, option_root, listing_root, *, capture):
     pair = session["pairs"]["BANKNIFTY"]
     call = exchange[pair["option_symbol"]]
     symbol, future = _listed_future(listing_root, session["listing_capture_id"], call)
-    paired = _paired_table(pair)
+    paired = _projection_table(pair["paired_parquet"])
     _verify_daily_prices(paired, call, pair["option_symbol"])
     root = option_root / "futures" / session["listing_capture_id"]
     result = dict(session=DAY, symbol=symbol, expiry=future["FininstrmActlXpryDt"],
-                  instrument_id=future["FinInstrmId"], listing_capture_id=session["listing_capture_id"],
+                  instrument_id=future["FinInstrmId"], index_capture_id=pair["index_capture_id"],
+                  listing_capture_id=session["listing_capture_id"],
                   nse_daily_sha256=NSE_HASHES[BHAV], paired_parquet_sha256=pair["paired_parquet"]["parquet_sha256"],
                   reference_verified=False, decision="NO TRADE", entries_enabled=False)
     saved = session_option_capture(root / "BANKNIFTY", symbol, capture)
@@ -196,6 +197,35 @@ def banknifty_future_prices(index_root, option_root, listing_root, *, capture):
     return result
 
 
+def banknifty_futures_premium(index_root, option_root, listing_root, as_of):
+    """Describe the futures close less the index close on matching completed minutes."""
+    if as_of.utcoffset() is None:
+        raise ValueError("Futures price cutoff must include a UTC offset")
+    cutoff = as_of.astimezone(timezone.utc)
+    reference = banknifty_future_prices(index_root, option_root, listing_root, capture=False)
+    if not reference["reference_verified"]:
+        raise ValueError("Futures premium requires a verified March 9 price reference")
+    file = reference["aligned_parquet"]
+    fields = ["available_at_utc", "future_close", "index_close"]
+    table = _projection_table(file, fields)
+    rows = []
+    for stamp, future, index in zip(*(table[field] for field in fields), strict=True):
+        end = datetime.fromtimestamp(stamp.value // 1000, timezone.utc)
+        if end > cutoff:
+            break
+        future, index = future.as_py(), index.as_py()
+        with localcontext(CALCULATION):
+            premium = future - index
+        rows.append(dict(available_at_utc=end.isoformat(), future_close=str(future), index_close=str(index),
+                         future_minus_index_points=str(premium)))
+    return dict(format_version=1, source="FYERS", session=DAY, future_symbol=reference["symbol"],
+                index_symbol=SYMBOLS["BANKNIFTY"], expiry=reference["expiry"], as_of_utc=cutoff.isoformat(),
+                future_capture_id=reference["capture_id"], index_capture_id=reference["index_capture_id"],
+                aligned_parquet_sha256=file["parquet_sha256"],
+                availability="modeled candle close", selection="retrospective", row_count=len(rows),
+                rows_sha256=json_digest(rows), rows=rows, decision="NO TRADE", entries_enabled=False)
+
+
 def nifty_weekly_reference_prices(index_root, option_root, listing_root, *, capture):
     session, _, exchange = _daily_inputs(index_root, option_root, listing_root)
     listing_id = session["listing_capture_id"]
@@ -215,7 +245,7 @@ def nifty_weekly_reference_prices(index_root, option_root, listing_root, *, capt
                 or row["TckrSymb"] != "NIFTY" or row["FininstrmActlXpryDt"] != expiry
                 or row["OptnTp"] != leg[-2:] or Decimal(row["StrkPric"]) != Decimal(leg[:-2])):
             raise ValueError("NIFTY reference contract disagrees with dated listings")
-    paired = _paired_table(pair)
+    paired = _projection_table(pair["paired_parquet"])
     _verify_daily_prices(paired, call, pair["option_symbol"])
     aligned = paired.select(["start_utc", "available_at_utc"])
     root = option_root / "weekly-references" / listing_id
@@ -302,7 +332,7 @@ def option_pricing_inputs(index_root, option_root, listing_root):
         estimates = (iv, "delta", "gamma", "theta", "vega")
         fields = ["available_at_utc", "index_close", "option_open", "option_high", "option_low", "option_close"]
         fields.extend("option_" + field for field in estimates)
-        table = _paired_table(pair, fields)
+        table = _projection_table(pair["paired_parquet"], fields)
         if table["index_close"].null_count or table["option_close"].null_count:
             raise ValueError("Missing matched closing price in the pricing audit")
         _verify_daily_prices(table, row, symbol)
@@ -315,6 +345,7 @@ def option_pricing_inputs(index_root, option_root, listing_root):
         options[symbol] = dict(
             index_symbol=SYMBOLS[row["TckrSymb"]], nse_instrument_id=row["FinInstrmId"],
             strike=row["StrkPric"], expiry_date=row["FininstrmActlXpryDt"], side=row["OptnTp"],
+            expiry_schedule=march_fo_expiry_schedule(SESSION.day, date.fromisoformat(row["FininstrmActlXpryDt"])),
             lot_size=int(row["NewBrdLotQty"]), index_capture_id=pair["index_capture_id"],
             option_capture_id=pair["option_capture_id"], index_received_utc=pair["index_received_utc"],
             option_received_utc=pair["option_received_utc"], paired_parquet_sha256=pair["paired_parquet"]["parquet_sha256"],
@@ -338,7 +369,7 @@ def option_price_moves(index_root, option_root, listing_root, as_of):
     rows, inputs = [], {}
     for name, pair in session["pairs"].items():
         symbol = pair["option_symbol"]
-        table = _paired_table(pair, ["start_utc", "available_at_utc", "index_close",
+        table = _projection_table(pair["paired_parquet"], ["start_utc", "available_at_utc", "index_close",
                                      "option_open", "option_high", "option_low", "option_close"])
         _verify_daily_prices(table, exchange[symbol], symbol)
         inputs[symbol] = dict(index_symbol=SYMBOLS[name], index_capture_id=pair["index_capture_id"],
@@ -370,7 +401,7 @@ def reconcile_day(index_root, option_root, listing_root, *, inspect_minutes=Fals
     results = {}
     for symbol, pair in pairs.items():
         file = pair["paired_parquet"]
-        table = _paired_table(pair)
+        table = _projection_table(pair["paired_parquet"])
         row = current[symbol]
         results[symbol] = dict(option_capture_id=pair["option_capture_id"],
                                paired_parquet_sha256=file["parquet_sha256"], **compare_day(table, row))

@@ -12,8 +12,8 @@ from .expired_option import probe, verify_probe
 from .history import SYMBOLS, HistoryRequest, fetch_history
 from .listings import capture_discovery, project_exchange, verify_discovery, verify_exchange
 from .option_parquet import project_option
-from .option_daily import (banknifty_future_prices, check_daily_source, nifty_closing_minute, nifty_weekly_reference_prices,
-                           option_price_moves, option_pricing_inputs, reconcile_day)
+from .option_daily import (banknifty_future_prices, banknifty_futures_premium, check_daily_source, nifty_closing_minute,
+                           nifty_weekly_reference_prices, option_price_moves, option_pricing_inputs, reconcile_day)
 from .policy import APPROVED_POLICY
 from .replay import BAR_MINUTES, replay_index_prices
 
@@ -39,6 +39,8 @@ def main(argv=None):
     commands.add_parser("audit-option-pricing-inputs", help="Audit contract terms, prices and IV/Greek coverage offline")
     commands.add_parser("capture-banknifty-future", help="Capture the March 9 price reference for the March 30 BANKNIFTY call")
     commands.add_parser("verify-banknifty-future", help="Verify the March 9 BANKNIFTY futures price reference offline")
+    premium = commands.add_parser("banknifty-futures-premium", help="Replay the March 9 futures close less the underlying index close")
+    premium.add_argument("--as-of", required=True, type=datetime.fromisoformat, help="Inclusive timestamp with UTC offset")
     commands.add_parser("capture-nifty-weekly-references", help="Capture the four independent NIFTY weekly reference options")
     commands.add_parser("verify-nifty-weekly-references", help="Verify the four March 9 NIFTY reference price series offline")
     commands.add_parser("capture-nifty-closing-minute", help="Capture five-second prices for the four disputed closing minutes")
@@ -162,6 +164,8 @@ def main(argv=None):
             result = option_price_moves(args.archive, args.option_archive, args.listing_archive, args.as_of)
         elif args.command == "audit-option-pricing-inputs":
             result = option_pricing_inputs(args.archive, args.option_archive, args.listing_archive)
+        elif args.command == "banknifty-futures-premium":
+            result = banknifty_futures_premium(args.archive, args.option_archive, args.listing_archive, args.as_of)
         elif args.command in ("capture-banknifty-future", "verify-banknifty-future"):
             result = banknifty_future_prices(args.archive, args.option_archive, args.listing_archive,
                                              capture=args.command == "capture-banknifty-future")

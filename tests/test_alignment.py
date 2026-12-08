@@ -14,7 +14,8 @@ from trading.archive import digest, save_capture
 from trading.expired_option import CORE, inspect_response
 from trading.history import HistoryRequest
 from trading.listings import SAMPLES
-from trading.option_daily import (_listed_future, banknifty_future_prices, nifty_closing_minute, nifty_weekly_reference_prices,
+from trading.option_daily import (_listed_future, banknifty_future_prices, banknifty_futures_premium,
+                                  nifty_closing_minute, nifty_weekly_reference_prices,
                                   option_price_moves, option_pricing_inputs)
 
 
@@ -137,6 +138,10 @@ class AlignmentTests(unittest.TestCase):
             self.assertEqual(banknifty_future_prices(*args, capture=False)["status"], "missing capture")
             future["LastPric"] = "3"
             mismatch = banknifty_future_prices(*args, capture=True)
+            with self.assertRaisesRegex(ValueError, "UTC offset"):
+                banknifty_futures_premium(*args, datetime(2026, 3, 9, 12))
+            with self.assertRaisesRegex(ValueError, "verified"):
+                banknifty_futures_premium(*args, datetime.fromtimestamp(self.minutes[-1] + 60, timezone.utc))
             self.assertFalse(mismatch["reference_verified"])
             self.assertFalse(mismatch["nse_daily_price_matches"]["last"])
             self.assertNotIn("aligned_parquet", mismatch)
