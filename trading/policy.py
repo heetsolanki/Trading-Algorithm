@@ -23,7 +23,7 @@ APPROVED_POLICY = RiskPolicy()
 
 @dataclass(frozen=True, slots=True)
 class LongLot:
-    """One proposed contract lot. Friction is total INR for each indicated leg."""
+    """Contract prices and lot size. Friction is total INR for the proposed quantity on each leg."""
     side: str
     lot_size: int
     entry: Decimal
@@ -36,6 +36,13 @@ class LongLot:
 
 def assess_minimum_lot(lot: LongLot | None):
     """Screen planned capital, loss and net reward under the approved initial benchmark."""
+    return assess_long_position(lot, 1)
+
+
+def assess_long_position(lot: LongLot | None, lots: int):
+    """Check a whole-lot quantity using its own evidenced fees, taxes and slippage."""
+    if type(lots) is not int or lots < 1:
+        raise ValueError("Expected a positive whole number of lots")
     if lot is None:
         return dict(status="INSUFFICIENT DATA", reason="missing priced option lot and evidenced costs")
     prices = (lot.stop, lot.entry, lot.target)
@@ -46,9 +53,10 @@ def assess_minimum_lot(lot: LongLot | None):
         raise ValueError("Invalid long-option lot, prices or estimated costs")
     with localcontext() as ctx:
         ctx.prec = 80
-        capital = lot.entry * lot.lot_size + lot.entry_friction
-        loss = (lot.entry - lot.stop) * lot.lot_size + lot.entry_friction + lot.stop_exit_friction
-        reward = (lot.target - lot.entry) * lot.lot_size - lot.entry_friction - lot.target_exit_friction
+        units = lot.lot_size * lots
+        capital = lot.entry * units + lot.entry_friction
+        loss = (lot.entry - lot.stop) * units + lot.entry_friction + lot.stop_exit_friction
+        reward = (lot.target - lot.entry) * units - lot.entry_friction - lot.target_exit_friction
         checks = dict(long_only=lot.side in APPROVED_POLICY.permitted_entries,
                       baseline_capital=capital <= APPROVED_POLICY.starting_capital_inr,
                       trade_risk=loss <= APPROVED_POLICY.planned_trade_risk_inr,

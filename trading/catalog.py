@@ -18,6 +18,7 @@ from .replay import replay_index_prices
 
 MIGRATION = Path(__file__).with_name("migrations") / "001_index_catalog.sql"
 DECISION_MIGRATION = MIGRATION.with_name("002_offline_decision.sql")
+PORTFOLIO_MIGRATION = MIGRATION.with_name("003_portfolio_risk.sql")
 INDEX_ORDER = (SYMBOLS["NIFTY"], SYMBOLS["BANKNIFTY"])
 
 
@@ -35,8 +36,8 @@ def database():
         raise ValueError(f"Local PostgreSQL catalog operation failed (SQLSTATE {exc.sqlstate or 'unavailable'})") from None
 
 
-def _schema(conn, *, install, decisions=False):
-    scripts = [p.read_text(encoding="utf-8") for p in (MIGRATION, DECISION_MIGRATION)]
+def _schema(conn, *, install, decisions=False, portfolio=False):
+    scripts = [p.read_text(encoding="utf-8") for p in (MIGRATION, DECISION_MIGRATION, PORTFOLIO_MIGRATION)]
     expected = [(i, digest(sql.encode())) for i, sql in enumerate(scripts, start=1)]
     if install:
         # Serialize concurrent initial installs and multi-row catalog imports.
@@ -50,8 +51,9 @@ def _schema(conn, *, install, decisions=False):
     versions = conn.execute("SELECT version, sha256 FROM trading_audit.migration ORDER BY version").fetchall()
     if (exists and not versions) or versions != expected[:len(versions)]:
         raise ValueError("PostgreSQL audit catalog migration version or checksum mismatch")
-    if install and (not exists or decisions):
-        for version, checksum in expected[len(versions):]:
+    if install and (not exists or decisions or portfolio):
+        target = len(expected) if portfolio or not exists else 2
+        for version, checksum in expected[len(versions):target]:
             conn.execute(scripts[version - 1])
             conn.execute("INSERT INTO trading_audit.migration VALUES (%s, %s)", (version, checksum))
     return not exists

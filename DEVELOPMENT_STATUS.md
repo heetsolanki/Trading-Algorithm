@@ -1,6 +1,6 @@
 # Development status
 
-**8 December 2026 · Stage 1 development · Offline research decisions integrated · Entries disabled**
+**8 December 2026 · Stage 1 development · Portfolio risk ledger installed · Entries disabled**
 
 The archive contains **16 FYERS index receipts covering 14 distinct index series** across 5, 6 and 9–13 March 2026. March 9 has two original option calls, four additional NIFTY weekly reference options and one BANKNIFTY future. Each covers 375 minutes. The original calls and future pass the NSE daily price checks. All four additional options disagree with the NSE last trade. For the original calls, minute volume units and final minute OI remain unresolved after the FYERS reply. A separate option capture covers 26 March 2025. Three March 9 NIFTY index receipts contain identical observations. One public FYERS contract-master snapshot contains 6,938 in-scope option listings. Verified historical bid/ask quotes and MegaBull paper executions: **0**. There is no performance or profitability estimate.
 
@@ -76,8 +76,8 @@ The 8 December directive gives priority to an integrated offline decision workfl
 | Implementation priority | Current position |
 |---|---|
 | 1–2 · Data capabilities and offline decisions | The registered index research candidate now runs against completed bars and produces a timestamped decision with field restrictions, model and replay versions, risk outcome and an optional PostgreSQL receipt. |
-| 3 · Central risk and portfolio | One-lot cost and risk arithmetic is software-tested. **Next task:** integrate this check with a transactional portfolio ledger. Start with reconciled cash/equity, pending entry reservations and open positions. Test duplicate and concurrent reservations, unknown state after restart, daily losses including costs and unrealized losses, and the persistent ₹5,000 baseline drawdown intervention. Keep entry authorization disabled. |
-| 4 · MegaBull feasibility | Documented order/position reads are identified. Authenticated read-only verification, actual identifiers, reconciliation semantics and rate limits remain open. Zero verified paper executions. |
+| 3 · Central risk and portfolio | Transactional reconciliation, whole-lot risk checks, reservations and loss stops are software-tested. The installed ledger has no account evidence. Strategy suspension, operator recovery, mandatory exits and end-to-end enforcement remain open. |
+| 4 · MegaBull feasibility | **Next task:** implement the documented read-only order and position checks and compare them with genuine authenticated responses. Verify the evidence needed for the fixed allocation before populating its ledger. Zero verified paper executions. |
 | 5–6 · Discovery, qualification and analytics | Develop bounded candidate registration and validation, independent holdout protection, lifecycle management and additional supported analytics. The seven inspected sessions are development data. |
 | 7–9 · Integration, operations and acceptance | Scheduling, execution isolation, dashboard, Windows launch/recovery and full Stage 1 integration and acceptance remain open. |
 
@@ -592,3 +592,11 @@ The minimum-lot check accepts explicit prices and per-leg friction estimates for
 The FYERS capture diagnostic now displays a numeric provider code and recognized request field names when a future 422 supplies them. It omits echoed values, messages and credentials. The original 422 remains unattributed. No additional provider request was made.
 
 All 108 distinct tests passed across 94 standard/PostgreSQL tests and 14 protected-archive checks. The archive tests independently reproduced both volatility windows from raw closes, compared forecasts with the frozen walk-forward fit, and checked warm-up, horizon and timezone boundaries. PostgreSQL tests exercised upgrading a version-one catalog, duplicate recording, modified receipts and rejection of an enabled-entry record. The environment passed `pip check`.
+
+### Transactional portfolio risk, 8 December 2026
+
+Migration 003 installed the risk ledger in the existing catalog. A read-only check found zero account snapshots, no reservation and an uncertain portfolio. The ₹50,000 allocation remains a policy limit. No broker balance, mark or fill was supplied. Historical research decisions continue to use only their pinned evidence.
+
+Each accepted account observation must reconcile cash plus marked long holdings with baseline capital plus cumulative gross realized P&L and unrealized P&L less cumulative costs. Daily loss is the positive difference between verified session-opening equity and current equity. A loss of ₹1,000 latches the daily stop for the IST session. A ₹5,000 baseline drawdown persists across sessions and subsequent gains. There is no automatic reset. Whole-lot checks use friction for the proposed quantity and compare its capital requirement and planned loss with available cash and existing risk. Local reservations enforce a single slot across indices and reject new requests at three completed trades. A matching terminal outcome is required to release a reservation.
+
+All 112 distinct tests passed, including 98 standard/PostgreSQL tests and 14 protected-archive checks. Isolated fixtures exercised competing reservations, duplicate and conflicting requests, fill/cancellation reconciliation, uncertain restarts, cost and unrealized-loss boundaries, session rollover, multi-lot costs, and persistent drawdown intervention. `pip check` passed. Live marks, authenticated account reconciliation, venue permissions, cost schedules, end-of-day exits, strategy suspension and operator recovery still require integration.

@@ -5,7 +5,9 @@ import os
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
@@ -18,6 +20,8 @@ from trading import recovery
 from trading.__main__ import main
 from trading.archive import save_capture
 from trading.history import HistoryRequest, IST, SYMBOLS
+from trading.policy import LongLot
+from trading.portfolio import PortfolioLedger, PortfolioSnapshot, portfolio_status
 
 
 class CatalogConfigTests(unittest.TestCase):
@@ -54,6 +58,129 @@ class PostgresCatalogTests(unittest.TestCase):
 
     def capture(self, name):
         return save_capture(self.root, HistoryRequest(name, self.day), self.raw)
+
+    def portfolio_fixture(self):
+        status = self.command("portfolio-risk-status", "--initialize")
+        self.assertTrue(status["uncertain"])
+        self.assertIsNone(status["latest_snapshot"])
+        d = Decimal
+        account = PortfolioSnapshot("a" * 64, self.cutoff, d("50000"), d("50000"), d("0"), d("0"),
+                                    d("0"), d("0"), d("0"), 0, 0, 0)
+        lot = LongLot("BUY CE", 65, d("100"), d("95"), d("112"), d("10"), d("10"), d("10"))
+        return PortfolioLedger(), account, lot
+
+    def test_portfolio_serializes_reservations_and_recovers_uncertain_intents(self):
+        ledger, account, lot = self.portfolio_fixture()
+        symbol = "NSE:NIFTY2631024000CE"
+        def reserve(key, source=account, owner=ledger):
+            return owner.reserve(key, source.evidence_id, symbol, lot, source.observed_at)
+        self.assertEqual(reserve(uuid4())["reasons"], ["fresh reconciliation required"])
+        ledger.reconcile(account)
+        keys = [uuid4(), uuid4()]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            receipts = list(pool.map(reserve, keys))
+        self.assertCountEqual([r["status"] for r in receipts], ["RESERVED", "REJECTED"])
+        winner = next(k for k, r in zip(keys, receipts) if r["currently_reserved"])
+        self.assertTrue(reserve(winner)["currently_reserved"])
+        with self.assertRaisesRegex(ValueError, "different request"):
+            ledger.reserve(winner, account.evidence_id, symbol, replace(lot, target=Decimal("113")), account.observed_at)
+        new = PortfolioLedger()
+        self.assertIn("fresh reconciliation required", reserve(uuid4(), owner=new)["reasons"])
+        ledger.mark_uncertain()
+        new.reconcile(account)
+        self.assertTrue(portfolio_status()["uncertain"])
+        update = replace(account, evidence_id="b"*64, observed_at=self.cutoff + timedelta(seconds=1))
+        new.reconcile(update)
+        self.assertEqual(reserve(uuid4(), update, new)["reasons"], ["entry already reserved"])
+        closed = replace(update, evidence_id="c"*64, observed_at=self.cutoff + timedelta(seconds=2))
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            new.reconcile(closed, resolved_intent=uuid4(), disposition="cancelled")
+        with self.assertRaisesRegex(ValueError, "reconciled position"):
+            new.reconcile(closed, resolved_intent=winner, disposition="filled")
+        new.reconcile(closed, resolved_intent=winner, disposition="cancelled")
+        new.reconcile(closed, resolved_intent=winner, disposition="cancelled")
+        self.assertFalse(reserve(winner)["currently_reserved"])
+        self.assertIn("fresh reconciliation required", reserve(uuid4(), update, new)["reasons"])
+        self.assertTrue(reserve(uuid4(), closed, new)["currently_reserved"])
+        self.assertFalse(portfolio_status()["entries_enabled"])
+
+    def test_portfolio_marked_losses_daily_rollover_and_persistent_drawdown(self):
+        ledger, initial, lot = self.portfolio_fixture()
+        def submit(snapshot):
+            ledger.reconcile(snapshot)
+            return ledger.reserve(uuid4(), snapshot.evidence_id, "NSE:NIFTY2631024000CE", lot, snapshot.observed_at)
+        # Entry costs plus a marked loss reach the daily stop at exactly INR 1,000.
+        opened = replace(initial, cash=Decimal("40000"), position_value=Decimal("9000"),
+                         unrealized=Decimal("-980"), costs=Decimal("20"), open_positions=1, open_risk=Decimal("700"))
+        blocked = submit(opened)
+        self.assertCountEqual(blocked["reasons"], ["daily loss stop", "position or entry pending", "aggregate risk limit"])
+        rebound = replace(opened, evidence_id="b"*64, observed_at=self.cutoff + timedelta(seconds=1),
+                          position_value=Decimal("10000"), unrealized=Decimal("20"))
+        self.assertIn("daily loss stop", submit(rebound)["reasons"])
+        tomorrow = replace(initial, evidence_id="c"*64, observed_at=self.cutoff + timedelta(days=1),
+                           realized_gross=Decimal("20"), costs=Decimal("20"), completed_today=3)
+        self.assertEqual(submit(tomorrow)["reasons"], ["daily trade limit"])
+        loss = replace(tomorrow, evidence_id="d"*64, observed_at=tomorrow.observed_at + timedelta(minutes=1),
+                       realized_gross=Decimal("-4980"), cash=Decimal("45000"))
+        self.assertIn("drawdown intervention required", submit(loss)["reasons"])
+        recovery = replace(tomorrow, evidence_id="e"*64, observed_at=self.cutoff + timedelta(days=2),
+                           opening_equity=Decimal("45000"), completed_today=0)
+        self.assertEqual(submit(recovery)["reasons"], ["drawdown intervention required"])
+        self.assertTrue(portfolio_status()["intervention_required"])
+        with self.assertRaisesRegex(ValueError, "regressed"):
+            ledger.reconcile(loss)
+        with self.assertRaisesRegex(ValueError, "different contents"):
+            ledger.reconcile(replace(recovery, completed_today=2))
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            ledger.reconcile(replace(recovery, cash=Decimal("99999")))
+
+    def test_portfolio_fill_reconciliation_holds_position_and_counts_closed_trades(self):
+        ledger, account, lot = self.portfolio_fixture()
+        symbol = "NSE:NIFTY2631024000CE"
+        ledger.reconcile(account)
+        key = uuid4()
+        self.assertTrue(ledger.reserve(key, account.evidence_id, symbol, lot, account.observed_at)["currently_reserved"])
+        pending = replace(account, evidence_id="b"*64, observed_at=self.cutoff + timedelta(seconds=1), pending_entries=1)
+        ledger.reconcile(pending)
+        opened = replace(pending, evidence_id="c"*64, observed_at=self.cutoff + timedelta(seconds=2),
+                         cash=Decimal("43490"), position_value=Decimal("6500"), costs=Decimal("10"),
+                         open_positions=1, pending_entries=0, open_risk=Decimal("345"))
+        ledger.reconcile(opened, resolved_intent=key, disposition="filled")
+        self.assertIsNone(portfolio_status()["active_reservation"])
+        self.assertIn("position or entry pending", ledger.reserve(uuid4(), opened.evidence_id, symbol, lot,
+                                                                opened.observed_at)["reasons"])
+        closed = replace(account, evidence_id="d"*64, observed_at=self.cutoff + timedelta(seconds=3),
+                         realized_gross=Decimal("100"), costs=Decimal("20"), cash=Decimal("50080"), completed_today=1)
+        ledger.reconcile(closed)
+        with self.assertRaisesRegex(ValueError, "trade count"):
+            ledger.reconcile(replace(closed, evidence_id="e"*64, observed_at=closed.observed_at + timedelta(seconds=1),
+                                     completed_today=0))
+        self.assertTrue(portfolio_status()["uncertain"])
+        ledger.reconcile(closed)
+        self.assertIn("fresh reconciliation required", ledger.reserve(uuid4(), closed.evidence_id, symbol, lot,
+                                                                      closed.observed_at)["reasons"])
+        self.assertEqual(portfolio_status()["latest_snapshot"]["equity"], "50080")
+
+    def test_portfolio_cash_and_size_specific_costs(self):
+        ledger, account, lot = self.portfolio_fixture()
+        symbol = "NSE:NIFTY2631024000CE"
+        # Equity is still above the intervention line. Cash cannot purchase this entire lot.
+        smaller = replace(account, cash=Decimal("46000"), realized_gross=Decimal("-4000"), opening_equity=Decimal("46000"))
+        ledger.reconcile(smaller)
+        expensive = replace(lot, entry=Decimal("710"), stop=Decimal("705"), target=Decimal("722"))
+        self.assertEqual(ledger.reserve(uuid4(), smaller.evidence_id, symbol, expensive,
+                                        smaller.observed_at)["reasons"], ["insufficient cash"])
+        self.assertIn("proposed quantity exceeds policy", ledger.reserve(uuid4(), smaller.evidence_id, symbol,
+                      lot, smaller.observed_at, lots=2)["reasons"])
+        priced = replace(lot, stop=Decimal("97"), entry_friction=Decimal("25"), stop_exit_friction=Decimal("20"))
+        result = ledger.reserve(uuid4(), smaller.evidence_id, symbol, priced, smaller.observed_at, lots=2)
+        self.assertTrue(result["currently_reserved"])
+        self.assertEqual(result["sizing"]["planned_loss_inr"], "435")
+        self.assertEqual(result["sizing"]["capital_required_inr"], "13025")
+        self.assertEqual(result["sizing"]["net_reward_inr"], "1525")
+        for invalid in (0, True, 1.5):
+            with self.assertRaisesRegex(ValueError, "whole number"):
+                ledger.reserve(uuid4(), smaller.evidence_id, symbol, priced, smaller.observed_at, lots=invalid)
 
     def fresh_database(self):
         name = "trading_test_" + uuid4().hex
