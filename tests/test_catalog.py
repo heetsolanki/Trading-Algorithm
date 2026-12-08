@@ -65,7 +65,7 @@ class PostgresCatalogTests(unittest.TestCase):
         self.assertIsNone(status["latest_snapshot"])
         d = Decimal
         account = PortfolioSnapshot("a" * 64, self.cutoff, d("50000"), d("50000"), d("0"), d("0"),
-                                    d("0"), d("0"), d("0"), 0, 0, 0)
+                                    d("0"), d("0"), d("0"), 0, 0, 0, pending_exits=0)
         lot = LongLot("BUY CE", 65, d("100"), d("95"), d("112"), d("10"), d("10"), d("10"))
         return PortfolioLedger(), account, lot
 
@@ -117,6 +117,8 @@ class PostgresCatalogTests(unittest.TestCase):
         rebound = replace(opened, evidence_id="b"*64, observed_at=self.cutoff + timedelta(seconds=1),
                           position_value=Decimal("10000"), unrealized=Decimal("20"))
         self.assertIn("daily loss stop", submit(rebound)["reasons"])
+        ledger.reconcile(replace(initial, evidence_id="9"*64, observed_at=self.cutoff.replace(hour=15, minute=30),
+                                 realized_gross=Decimal("20"), costs=Decimal("20"), completed_today=1))
         tomorrow = replace(initial, evidence_id="c"*64, observed_at=self.cutoff + timedelta(days=1),
                            realized_gross=Decimal("20"), costs=Decimal("20"), completed_today=3)
         self.assertEqual(submit(tomorrow)["reasons"], ["daily trade limit"])
@@ -181,6 +183,55 @@ class PostgresCatalogTests(unittest.TestCase):
         for invalid in (0, True, 1.5):
             with self.assertRaisesRegex(ValueError, "whole number"):
                 ledger.reserve(uuid4(), smaller.evidence_id, symbol, priced, smaller.observed_at, lots=invalid)
+
+    def test_session_close_preserves_uncertain_orders_and_requires_fresh_flat_evidence(self):
+        ledger, account, lot = self.portfolio_fixture()
+        end = self.cutoff.replace(hour=15, minute=30)
+        before = replace(account, observed_at=end - timedelta(microseconds=1))
+        ledger.reconcile(before)
+        symbol = "NSE:NIFTY2631024000CE"
+        key = uuid4()
+        self.assertTrue(ledger.reserve(key, before.evidence_id, symbol, lot, before.observed_at)["currently_reserved"])
+        self.assertEqual(self.command("portfolio-close-report", str(self.day), expected_code=1)["observations"], [])
+        closing = replace(account, evidence_id="b"*64, observed_at=end, pending_exits=None)
+        ledger.reconcile(closing)
+        report = self.command("portfolio-close-report", str(self.day), expected_code=1)
+        self.assertEqual(report["observations"][0]["reasons"], ["exit order state unknown", "unresolved reservation"])
+        self.assertIn("outside reviewed F&O trading session", ledger.reserve(uuid4(), closing.evidence_id, symbol,
+                                                                            lot, end)["reasons"])
+        later = replace(closing, evidence_id="c"*64, observed_at=end + timedelta(minutes=1), pending_exits=1)
+        ledger.reconcile(later, resolved_intent=key, disposition="cancelled")
+        report = self.command("portfolio-close-report", str(self.day), expected_code=1)
+        self.assertEqual(report["observations"][-1]["reasons"], ["pending exit"])
+        clean = replace(later, evidence_id="d"*64, observed_at=end + timedelta(minutes=2), pending_exits=0)
+        ledger.reconcile(clean)
+        ledger.reconcile(clean)
+        report = self.command("portfolio-close-report", str(self.day))
+        self.assertEqual(len(report["observations"]), 3)
+        self.assertEqual(report["status"], "flat at observation")
+        self.assertFalse(report["close_review_required"])
+
+    def test_open_position_at_close_persists_across_rollover(self):
+        ledger, account, lot = self.portfolio_fixture()
+        at_close = replace(account, cash=Decimal("49900"), position_value=Decimal("100"), open_positions=1,
+                           observed_at=self.cutoff.replace(hour=15, minute=30))
+        ledger.reconcile(at_close)
+        self.assertTrue(self.command("portfolio-close-report", str(self.day), expected_code=1)["close_review_required"])
+        tomorrow = replace(account, evidence_id="b"*64, observed_at=self.cutoff + timedelta(days=1))
+        ledger.reconcile(tomorrow)
+        self.assertTrue(portfolio_status()["close_review_required"])
+        self.assertIn("prior session exposure requires review", ledger.reserve(uuid4(), tomorrow.evidence_id,
+                      "NSE:NIFTY2631024000CE", lot, tomorrow.observed_at)["reasons"])
+
+    def test_rollover_with_unresolved_order_cannot_certify_previous_close(self):
+        ledger, account, lot = self.portfolio_fixture()
+        ledger.reconcile(replace(account, pending_entries=1))
+        next_day = replace(account, evidence_id="b"*64, observed_at=self.cutoff + timedelta(days=1))
+        ledger.reconcile(next_day)
+        result = ledger.reserve(uuid4(), next_day.evidence_id, "NSE:NIFTY2631024000CE", lot, next_day.observed_at)
+        self.assertEqual(result["reasons"], ["prior session exposure requires review"])
+        report = self.command("portfolio-close-report", str(self.day), expected_code=1)
+        self.assertEqual(report["observations"], [])
 
     def fresh_database(self):
         name = "trading_test_" + uuid4().hex
@@ -445,6 +496,7 @@ class PostgresCatalogTests(unittest.TestCase):
         replay = catalog.catalog_replay(self.root, self.day, self.cutoff, 1)
         with catalog.database() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM trading_audit.migration").fetchone(), (1,))
+        self.assertFalse(self.command("portfolio-close-report", str(self.day), expected_code=1)["ledger_initialized"])
         report = dict(decision="NO TRADE", evidence="DEVELOPMENT ONLY", entries_enabled=False,
                       sessions=[dict(replay_id=replay["replay_id"])])
         key = catalog.json_digest(report)

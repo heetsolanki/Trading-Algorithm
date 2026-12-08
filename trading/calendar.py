@@ -81,13 +81,35 @@ def load_calendar(*, requested_day=None, version=None):
     return current
 
 
-def march_fo_expiry_schedule(session_day, contract_expiry):
-    """Use the February 3 NCL schedule and the actual expiry from the dated contract."""
+def _march_fo_settlements():
     data = MARCH_FO_SCHEDULE.read_bytes().replace(b"\r\n", b"\n")
     if hashlib.sha256(data).hexdigest() != MARCH_FO_SHA256:
         raise ValueError("March F&O schedule differs from the reviewed version")
     rows = csv.DictReader(io.StringIO(data.decode("ascii")))
-    settlements = {date.fromisoformat(r["trade_date"]): r["scheduled_settlement_date"] for r in rows}
+    return {date.fromisoformat(r["trade_date"]): r["scheduled_settlement_date"] for r in rows}
+
+
+def march_fo_phase(at):
+    """Scheduled normal trading only, limited to the reviewed March 2026 F&O calendar."""
+    if at.utcoffset() is None:
+        raise ValueError("F&O session check requires a timezone-aware timestamp")
+    local = at.astimezone(IST)
+    day = local.date()
+    if (day.year, day.month) != (2026, 3):
+        return dict(session=day.isoformat(), phase="unverified")
+    info = dict(session=day.isoformat(), schedule_sha256=MARCH_FO_SHA256)
+    if day not in _march_fo_settlements():
+        return dict(info, phase="non-trading day")
+    opening = datetime.combine(day, time(9, 15), IST)
+    closing = datetime.combine(day, time(15, 30), IST)
+    phase = "before open" if local < opening else "open" if local < closing else "closed"
+    return dict(info, phase=phase, open_ist=opening.isoformat(), close_ist=closing.isoformat(),
+                hours_circular="NSE/FAOP/72352", dates_circular="NCL/CMPT/72614")
+
+
+def march_fo_expiry_schedule(session_day, contract_expiry):
+    """Use the February 3 NCL schedule and the actual expiry from the dated contract."""
+    settlements = _march_fo_settlements()
     if session_day not in settlements or contract_expiry not in settlements or contract_expiry < session_day:
         raise ValueError("Session and unexpired contract must both be covered by the reviewed F&O schedule")
     return dict(calendar_days_to_expiry=(contract_expiry - session_day).days,

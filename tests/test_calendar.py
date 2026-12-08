@@ -15,7 +15,7 @@ import pyarrow.parquet as pq
 from trading.__main__ import main
 from trading.archive import coverage, digest, save_capture
 from trading.calendar import (CALENDAR_PATH, REVIEWED_SHA256, V1_SHA256, V2_SHA256,
-                              assess_minutes, load_calendar, march_fo_expiry_schedule)
+                              assess_minutes, load_calendar, march_fo_expiry_schedule, march_fo_phase)
 from trading.history import IST, HistoryRequest
 
 
@@ -23,6 +23,17 @@ DAY = date(2026, 3, 9)
 
 
 class CalendarTests(unittest.TestCase):
+    def test_fo_session_uses_dated_hours_and_ist(self):
+        for timestamp, phase in (("2026-03-09T03:44:59+00:00", "before open"),
+                                 ("2026-03-09T03:45:00+00:00", "open"),
+                                 ("2026-03-09T15:29:59.999999+05:30", "open"),
+                                 ("2026-03-09T10:00:00+00:00", "closed"),
+                                 ("2026-03-31T10:00:00+05:30", "non-trading day"),
+                                 ("2026-12-08T10:00:00+05:30", "unverified")):
+            self.assertEqual(march_fo_phase(datetime.fromisoformat(timestamp))["phase"], phase)
+        with self.assertRaisesRegex(ValueError, "timezone"):
+            march_fo_phase(datetime(2026, 3, 9, 12))
+
     def test_march_fo_expiry_counts_use_trade_dates(self):
         # March 19 is a trade date even though both March 18 and 19 settle on March 20.
         monthly = date(2026, 3, 30)

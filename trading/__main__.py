@@ -28,6 +28,8 @@ def main(argv=None):
     commands.add_parser("status", help="Show policy and audit local capture integrity")
     portfolio = commands.add_parser("portfolio-risk-status", help="Inspect the local portfolio ledger and risk stops")
     portfolio.add_argument("--initialize", action="store_true", help="Install the ledger without seeding account data")
+    closing = commands.add_parser("portfolio-close-report", help="Inspect reconciled close observations for an IST session")
+    closing.add_argument("session", type=date.fromisoformat)
     paper = commands.add_parser("megabull-readonly", help="Inspect the paper account's orders and positions")
     paper.add_argument("--verify", metavar="RECEIPT", help="Verify an existing read receipt offline")
     commands.add_parser("index-experiment-plan", help="Show the registered development experiment and session splits")
@@ -115,6 +117,10 @@ def main(argv=None):
             root = Path("var/megabull")
             result = verify_reads(root, args.verify) if args.verify is not None else capture_reads(root)
             code = int(not result["both_reads_verified"])
+        elif args.command == "portfolio-close-report":
+            from .portfolio import close_report
+            result = close_report(args.session)
+            code = int(result["status"] != "flat at observation" or bool(result["close_review_required"]))
         elif args.command == "portfolio-risk-status":
             from .portfolio import portfolio_status
             result = portfolio_status(initialize=args.initialize)
