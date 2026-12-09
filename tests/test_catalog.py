@@ -18,7 +18,7 @@ from psycopg import sql
 from trading import catalog
 from trading import recovery
 from trading.__main__ import main
-from trading.archive import save_capture
+from trading.archive import save_capture, json_digest
 from trading.history import HistoryRequest, IST, SYMBOLS
 from trading.policy import LongLot
 from trading.portfolio import PortfolioLedger, PortfolioSnapshot, portfolio_status
@@ -55,6 +55,156 @@ class PostgresCatalogTests(unittest.TestCase):
         self.raw = json.dumps(dict(s="ok", candles=rows)).encode()
         for name in SYMBOLS:
             self.capture(name)
+
+
+    def test_strategy_experiment_persistence(self):
+        folds = [
+            {
+                "evaluation": "2026-03-09",
+                "symbols": {
+                    "NIFTY": {
+                        "feature_mae": "0.002",
+                        "zero_mae": "0.001",
+                    }
+                },
+            }
+        ]
+
+        report = dict(
+            experiment="test_experiment",
+            folds=folds,
+            folds_sha256=json_digest(folds),
+            evidence="DEVELOPMENT ONLY",
+            decision="NO TRADE",
+            entries_enabled=False,
+        )
+
+
+        specification = dict(
+            experiment=report["experiment"],
+            research_rows_sha256="a" * 64,
+        )
+
+        report.update(
+            specification=specification,
+            specification_sha256=json_digest(specification),
+            research_rows_sha256="a" * 64,
+            reference_folds=folds,
+            reference_folds_sha256=json_digest(folds),
+            non_overlapping_reference_folds=folds,
+            non_overlapping_reference_folds_sha256=json_digest(folds),
+        )
+
+
+        first = catalog.record_strategy_experiment(report)
+        second = catalog.record_strategy_experiment(report)
+
+        self.assertTrue(first["created"])
+        self.assertFalse(second["created"])
+        self.assertEqual(
+            first["experiment_sha256"],
+            second["experiment_sha256"],
+        )
+        self.assertEqual(
+            first["experiment_sha256"],
+            json_digest(report),
+        )
+        self.assertFalse(first["entries_enabled"])
+
+        with catalog.database() as conn:
+            rows = conn.execute(
+                """SELECT experiment_sha256, report
+                   FROM trading_audit.strategy_experiment"""
+            ).fetchall()
+
+            versions = conn.execute(
+                """SELECT version
+                   FROM trading_audit.migration
+                   ORDER BY version"""
+            ).fetchall()
+
+        self.assertEqual(
+            rows,
+            [(first["experiment_sha256"], report)],
+        )
+        self.assertEqual(versions, [(1,), (2,), (3,), (4,)])
+
+    def test_strategy_experiment_rejects_invalid_reports(self):
+        folds = [{"evaluation": "2026-03-09"}]
+
+        report = dict(
+            experiment="test_experiment",
+            folds=folds,
+            folds_sha256=json_digest(folds),
+            evidence="DEVELOPMENT ONLY",
+            decision="NO TRADE",
+            entries_enabled=False,
+        )
+
+
+        specification = dict(
+            experiment=report["experiment"],
+            research_rows_sha256="a" * 64,
+        )
+
+        report.update(
+            specification=specification,
+            specification_sha256=json_digest(specification),
+            research_rows_sha256="a" * 64,
+            reference_folds=folds,
+            reference_folds_sha256=json_digest(folds),
+            non_overlapping_reference_folds=folds,
+            non_overlapping_reference_folds_sha256=json_digest(folds),
+        )
+
+        for changes in (
+            {"entries_enabled": True},
+            {"decision": "TRADE"},
+            {"evidence": "QUALIFIED"},
+            {"folds_sha256": "0" * 64},
+            {"folds": []},
+            {"specification_sha256": "0" * 64},
+            {"reference_folds_sha256": "0" * 64},
+            {"non_overlapping_reference_folds_sha256": "0" * 64},
+            {"research_rows_sha256": "0" * 64},
+            {"experiment": "different_experiment"},
+        ):
+
+            with self.subTest(changes=changes):
+                with self.assertRaises(ValueError):
+                    catalog.record_strategy_experiment(
+                        dict(report, **changes)
+                    )
+
+    def test_strategy_experiment_migration_upgrade(self):
+        with catalog.database() as conn:
+            catalog._schema(conn, install=True)
+
+            before = conn.execute(
+                """SELECT version, sha256
+                   FROM trading_audit.migration
+                   ORDER BY version"""
+            ).fetchall()
+
+        self.assertEqual(
+            [version for version, _ in before],
+            [1, 2, 3],
+        )
+
+        with catalog.database() as conn:
+            catalog._schema(
+                conn, install=True, experiments=True
+            )
+
+            after = conn.execute(
+                """SELECT version, sha256
+                   FROM trading_audit.migration
+                   ORDER BY version"""
+            ).fetchall()
+
+        self.assertEqual(after[:3], before)
+        self.assertEqual(after[-1][0], 4)
+
 
     def capture(self, name):
         return save_capture(self.root, HistoryRequest(name, self.day), self.raw)

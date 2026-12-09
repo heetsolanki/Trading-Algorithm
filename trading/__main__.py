@@ -33,7 +33,17 @@ def main(argv=None):
     paper = commands.add_parser("megabull-readonly", help="Inspect the paper account's orders and positions")
     paper.add_argument("--verify", metavar="RECEIPT", help="Verify an existing read receipt offline")
     commands.add_parser("index-experiment-plan", help="Show the registered development experiment and session splits")
-    commands.add_parser("index-experiment", help="Run the registered index return-sign development experiment")
+
+    experiment = commands.add_parser(
+        "index-experiment",
+        help="Run the registered index return-sign development experiment",
+    )
+    experiment.add_argument(
+        "--record",
+        action="store_true",
+        help="Save the completed experiment in the local audit catalog",
+    )
+
     decision = commands.add_parser("offline-decision", help="Assess the registered research candidate at a completed index bar")
     decision.add_argument("--as-of", required=True, type=datetime.fromisoformat, help="Development-session cutoff with UTC offset")
     decision.add_argument("--record", action="store_true", help="Save the reproducible decision in the local audit catalog")
@@ -133,9 +143,18 @@ def main(argv=None):
         elif args.command == "index-experiment-plan":
             from .index_experiment import experiment_plan
             result = experiment_plan()
+
         elif args.command == "index-experiment":
             from .index_experiment import run_experiment
+
             result = run_experiment(args.archive)
+
+            if args.record:
+                from .catalog import record_strategy_experiment
+
+                receipt = record_strategy_experiment(result)
+                result["persistence"] = receipt
+
         elif args.command == "storage-report":
             from .storage import storage_capacity
             result = storage_capacity(dict(index_history=args.archive, contracts=args.master_archive,

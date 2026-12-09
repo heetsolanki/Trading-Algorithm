@@ -19,6 +19,7 @@ from .replay import replay_index_prices
 MIGRATION = Path(__file__).with_name("migrations") / "001_index_catalog.sql"
 DECISION_MIGRATION = MIGRATION.with_name("002_offline_decision.sql")
 PORTFOLIO_MIGRATION = MIGRATION.with_name("003_portfolio_risk.sql")
+EXPERIMENT_MIGRATION = MIGRATION.with_name("004_strategy_experiments.sql")
 INDEX_ORDER = (SYMBOLS["NIFTY"], SYMBOLS["BANKNIFTY"])
 
 
@@ -36,27 +37,66 @@ def database():
         raise ValueError(f"Local PostgreSQL catalog operation failed (SQLSTATE {exc.sqlstate or 'unavailable'})") from None
 
 
-def _schema(conn, *, install, decisions=False, portfolio=False):
-    scripts = [p.read_text(encoding="utf-8") for p in (MIGRATION, DECISION_MIGRATION, PORTFOLIO_MIGRATION)]
-    expected = [(i, digest(sql.encode())) for i, sql in enumerate(scripts, start=1)]
+
+def _schema(conn, *, install, decisions=False, portfolio=False, experiments=False):
+    scripts = [
+        p.read_text(encoding="utf-8")
+        for p in (
+            MIGRATION,
+            DECISION_MIGRATION,
+            PORTFOLIO_MIGRATION,
+            EXPERIMENT_MIGRATION,
+        )
+    ]
+    expected = [
+        (i, digest(sql.encode()))
+        for i, sql in enumerate(scripts, start=1)
+    ]
+
     if install:
-        # Serialize concurrent initial installs and multi-row catalog imports.
         conn.execute("SELECT pg_catalog.pg_advisory_xact_lock(42613, 1)")
-    exists, = conn.execute("SELECT pg_catalog.to_regnamespace('trading_audit') IS NOT NULL").fetchone()
+
+    exists, = conn.execute(
+        "SELECT pg_catalog.to_regnamespace('trading_audit') IS NOT NULL"
+    ).fetchone()
+
     if not exists:
         if not install:
             raise ValueError("No PostgreSQL audit catalog has been initialized")
         conn.execute("CREATE SCHEMA trading_audit")
-        conn.execute("CREATE TABLE trading_audit.migration (version integer PRIMARY KEY, sha256 text NOT NULL)")
-    versions = conn.execute("SELECT version, sha256 FROM trading_audit.migration ORDER BY version").fetchall()
+        conn.execute(
+            "CREATE TABLE trading_audit.migration "
+            "(version integer PRIMARY KEY, sha256 text NOT NULL)"
+        )
+
+    versions = conn.execute(
+        "SELECT version, sha256 FROM trading_audit.migration ORDER BY version"
+    ).fetchall()
+
     if (exists and not versions) or versions != expected[:len(versions)]:
-        raise ValueError("PostgreSQL audit catalog migration version or checksum mismatch")
-    if install and (not exists or decisions or portfolio):
-        target = len(expected) if portfolio or not exists else 2
+        raise ValueError(
+            "PostgreSQL audit catalog migration version or checksum mismatch"
+        )
+
+    if install:
+        if experiments:
+            target = 4
+        elif portfolio or not exists:
+            target = 3
+        elif decisions:
+            target = 2
+        else:
+            target = len(versions)
+
         for version, checksum in expected[len(versions):target]:
             conn.execute(scripts[version - 1])
-            conn.execute("INSERT INTO trading_audit.migration VALUES (%s, %s)", (version, checksum))
+            conn.execute(
+                "INSERT INTO trading_audit.migration VALUES (%s, %s)",
+                (version, checksum),
+            )
+
     return not exists
+
 
 
 def record_offline_decision(report):
@@ -74,6 +114,91 @@ def record_offline_decision(report):
                               (key,)).fetchone()
         if stored != (replay_id, payload):
             raise ValueError("Stored offline decision disagrees with replay")
+
+
+def record_strategy_experiment(report):
+    """Persist a completed development experiment idempotently."""
+    payload = dict(report)
+
+    if (
+        payload.get("decision") != "NO TRADE"
+        or payload.get("entries_enabled") is not False
+        or payload.get("evidence") != "DEVELOPMENT ONLY"
+    ):
+        raise ValueError("Experiment must remain development only")
+
+    if not payload.get("folds"):
+        raise ValueError("Experiment contains no completed folds")
+
+
+    digest_fields = (
+        ("specification", "specification_sha256"),
+        ("reference_folds", "reference_folds_sha256"),
+        (
+            "non_overlapping_reference_folds",
+            "non_overlapping_reference_folds_sha256",
+        ),
+        ("folds", "folds_sha256"),
+    )
+
+    for field, digest_field in digest_fields:
+        if field not in payload:
+            raise ValueError(f"Missing experiment field: {field}")
+
+        if json_digest(payload[field]) != payload.get(digest_field):
+            raise ValueError(f"Experiment digest mismatch: {field}")
+
+    if (
+        not isinstance(payload["specification"], dict)
+        or payload["specification"].get("experiment")
+        != payload.get("experiment")
+    ):
+        raise ValueError("Experiment specification identity mismatch")
+
+    research_digest = payload.get("research_rows_sha256")
+
+    if (
+        not isinstance(research_digest, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", research_digest)
+        or research_digest
+        != payload["specification"].get("research_rows_sha256")
+    ):
+        raise ValueError("Experiment research rows digest mismatch")
+
+
+    key = json_digest(payload)
+
+    with database() as conn:
+        _schema(conn, install=True, experiments=True)
+
+        cursor = conn.execute(
+            """INSERT INTO trading_audit.strategy_experiment
+               (experiment_sha256, report)
+               VALUES (%s, %s)
+               ON CONFLICT (experiment_sha256) DO NOTHING""",
+            (key, Jsonb(payload)),
+        )
+
+        created = cursor.rowcount == 1
+
+        stored = conn.execute(
+            """SELECT report
+               FROM trading_audit.strategy_experiment
+               WHERE experiment_sha256 = %s""",
+            (key,),
+        ).fetchone()
+
+        if stored != (payload,):
+            raise ValueError(
+                "Stored experiment disagrees with the supplied report"
+            )
+
+    return dict(
+        experiment_sha256=key,
+        created=created,
+        decision="NO TRADE",
+        entries_enabled=False,
+    )
 
 
 def _record(replay):

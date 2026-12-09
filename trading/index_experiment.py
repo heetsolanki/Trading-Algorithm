@@ -102,8 +102,19 @@ def run_experiment(root):
                                        non_overlapping=_score(list(non_overlapping_rows(evaluation)), forecasts,
                                                               sampled["symbols"][symbol]))
             folds.append(dict(**split, replay_id=spec["sessions"][day], symbols=symbols))
-    return dict(experiment=spec["experiment"], specification_sha256=plan["specification_sha256"],
-                research_rows_sha256=research["rows_sha256"], reference_folds_sha256=primary["folds_sha256"],
-                non_overlapping_reference_folds_sha256=sensitivity["folds_sha256"],
-                folds=folds, folds_sha256=json_digest(folds), evidence="DEVELOPMENT ONLY",
-                decision="NO TRADE", entries_enabled=False)
+
+    return dict(
+        experiment=spec["experiment"],
+        specification=spec,
+        specification_sha256=plan["specification_sha256"],
+        research_rows_sha256=research["rows_sha256"],
+        reference_folds=primary["folds"],
+        reference_folds_sha256=primary["folds_sha256"],
+        non_overlapping_reference_folds=sensitivity["folds"],
+        non_overlapping_reference_folds_sha256=sensitivity["folds_sha256"],
+        folds=folds,
+        folds_sha256=json_digest(folds),
+        evidence="DEVELOPMENT ONLY",
+        decision="NO TRADE",
+        entries_enabled=False,
+    )

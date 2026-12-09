@@ -1,6 +1,21 @@
 # Development status
 
-**8 December 2026 · Stage 1 development · Portfolio risk ledger installed · Entries disabled**
+**9 December 2026 · Stage 1 development · Strategy experiment registry installed · Entries disabled**
+### Persistent strategy experiment registry, 9 December 2026
+
+Migration 004 adds PostgreSQL persistence for completed development experiments. The registry retains the full experiment specification, pinned research input digest, reference forecasts, all walk-forward folds and their corresponding digests. Repeated registration of an identical report does not create duplicate records.
+
+The registered return-sign experiment was executed twice against the seven pinned March 2026 development sessions. Both executions produced the same experiment digest:
+
+`0dad6f271eaef8f92593db469038ab6f3acc289ac0acb7035d1a652ed27ac689`
+
+The first execution created the record; the second reused it.
+
+The candidate outperformed both reference forecasts in zero of 12 overlapping index/session evaluations and three of 12 non-overlapping evaluations. The experiment contains 3,600 overlapping evaluation rows and 60 non-overlapping evaluation rows. The candidate has not demonstrated sufficient predictive advantage and remains unqualified. All unfavorable results are retained. No retrospective parameter optimization was performed.
+
+All 122 distinct tests passed across 108 standard/PostgreSQL tests and 14 protected-archive tests. Archive reconciliation matched all 16 registered index receipts, with no missing, changed or uncataloged receipts and no archive issues.
+
+The system remains in Stage 1 development. Entries remain disabled and the decision remains NO TRADE. No profitability, executable option pricing or paper execution performance has been established.
 
 The archive contains **16 FYERS index receipts covering 14 distinct index series** across 5, 6 and 9–13 March 2026. March 9 has two original option calls, four additional NIFTY weekly reference options and one BANKNIFTY future. Each covers 375 minutes. The original calls and future pass the NSE daily price checks. All four additional options disagree with the NSE last trade. For the original calls, minute volume units and final minute OI remain unresolved after the FYERS reply. A separate option capture covers 26 March 2025. Three March 9 NIFTY index receipts contain identical observations. One public FYERS contract-master snapshot contains 6,938 in-scope option listings. Verified historical bid/ask quotes and MegaBull paper executions: **0**. There is no performance or profitability estimate.
 
@@ -78,7 +93,7 @@ The 8 December directive gives priority to an integrated offline decision workfl
 | 1–2 · Data capabilities and offline decisions | The registered index research candidate now runs against completed bars and produces a timestamped decision with field restrictions, model and replay versions, risk outcome and an optional PostgreSQL receipt. |
 | 3 · Central risk and portfolio | Transactional reconciliation, whole-lot risk checks, reservations, loss stops and March session-close exposure review are software-tested. The installed ledger has no account evidence. Actual exit scheduling/execution, broker cutoffs, operator recovery and strategy suspension remain open. |
 | 4 · MegaBull feasibility | Read-only order/position capture and offline verification are software-tested. The first authenticated receipt is outstanding. Verify it offline and check identity, completeness, allocation, prices and costs before populating the ledger. Zero verified paper executions. |
-| 5–6 · Discovery, qualification and analytics | **Next independent task:** register the existing index candidate's completed walk-forward run in PostgreSQL with its specification, exact input digests, reference scores and all fold outcomes. Make replay idempotent and preserve weak and failed results. The seven inspected dates remain development data. |
+| 5–6 · Discovery, qualification and analytics | Experiment registry implemented and verified. The return-sign candidate remains unqualified. **Next independent task:** implement a minimal strategy qualification workflow that evaluates registered candidates against reference forecasts, chronological validation, independent holdout evidence and applicable execution constraints. Preserve unsuccessful candidates. Do not tune against the seven existing development sessions or introduce unnecessary infrastructure. |
 | 7–9 · Integration, operations and acceptance | Scheduling, execution isolation, dashboard, Windows launch/recovery and full Stage 1 integration and acceptance remain open. |
 
 **Deferred evidence**
