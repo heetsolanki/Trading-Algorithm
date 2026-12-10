@@ -110,6 +110,36 @@ class PostgresCatalogTests(unittest.TestCase):
             json_digest(report),
         )
         self.assertFalse(first["entries_enabled"])
+        self.assertEqual(
+            catalog.read_strategy_experiment(
+                first["experiment_sha256"]
+            ),
+            report,
+        )
+
+        with self.assertRaisesRegex(ValueError, "absent"):
+            catalog.read_strategy_experiment("0" * 64)
+
+        with catalog.database() as conn:
+            conn.execute(
+                """UPDATE trading_audit.strategy_experiment
+                   SET report = report || '{"modified": true}'::jsonb
+                   WHERE experiment_sha256 = %s""",
+                (first["experiment_sha256"],),
+            )
+
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            catalog.read_strategy_experiment(
+                first["experiment_sha256"]
+            )
+
+        with catalog.database() as conn:
+            conn.execute(
+                """UPDATE trading_audit.strategy_experiment
+                   SET report = report - 'modified'
+                   WHERE experiment_sha256 = %s""",
+                (first["experiment_sha256"],),
+            )
 
         with catalog.database() as conn:
             rows = conn.execute(
@@ -205,6 +235,41 @@ class PostgresCatalogTests(unittest.TestCase):
         self.assertEqual(after[:3], before)
         self.assertEqual(after[-1][0], 4)
 
+
+    def test_strategy_experiment_read_requires_valid_digest(self):
+        for invalid in ("", "../experiment", "a" * 63, None):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(ValueError, "SHA-256"):
+                    catalog.read_strategy_experiment(invalid)
+
+    def test_strategy_experiment_read_does_not_install_migration(self):
+        with catalog.database() as conn:
+            catalog._schema(conn, install=True)
+
+            before = conn.execute(
+                """SELECT version, sha256
+                   FROM trading_audit.migration
+                   ORDER BY version"""
+            ).fetchall()
+
+        with self.assertRaisesRegex(ValueError, "not been initialized"):
+            catalog.read_strategy_experiment("a" * 64)
+
+        with catalog.database() as conn:
+            after = conn.execute(
+                """SELECT version, sha256
+                   FROM trading_audit.migration
+                   ORDER BY version"""
+            ).fetchall()
+
+            exists, = conn.execute(
+                """SELECT pg_catalog.to_regclass(
+                    'trading_audit.strategy_experiment'
+                ) IS NOT NULL"""
+            ).fetchone()
+
+        self.assertEqual(before, after)
+        self.assertFalse(exists)
 
     def capture(self, name):
         return save_capture(self.root, HistoryRequest(name, self.day), self.raw)

@@ -471,6 +471,26 @@ class ObservedFeaturesTests(unittest.TestCase):
 
     def test_registered_sign_forecasts_match_original_closes(self):
         report = self.command("index-experiment")
+        from trading.archive import json_digest
+        from trading.qualification import assess_qualification
+
+        assessment = self.command("strategy-qualification", json_digest(report))
+        self.assertEqual(assessment, assess_qualification(report))
+        self.assertEqual(assessment["checks"]["walk_forward"]["verified_folds"], 6)
+        comparison = assessment["checks"]["forecast_comparison"]
+        self.assertEqual([comparison[m]["beats_both_references"] for m in ("all_rows", "non_overlapping")], [0, 3])
+        self.assertFalse(assessment["stage_a_eligible"] or assessment["stage_b_qualified"] or assessment["entries_enabled"])
+        first = report["folds"][0]
+        for fields, reason in (({"training": [first["evaluation"]]}, "split"),
+                               ({"replay_id": "0" * 64}, "split")):
+            folds = [dict(first, **fields), *report["folds"][1:]]
+            with self.assertRaisesRegex(ValueError, reason):
+                assess_qualification(dict(report, folds=folds, folds_sha256=json_digest(folds)))
+        symbol, values = next(iter(first["symbols"].items()))
+        wrong_cutoff = dict(values, training_through_utc=first["evaluation"] + "T10:00:00+05:30")
+        folds = [dict(first, symbols={**first["symbols"], symbol: wrong_cutoff}), *report["folds"][1:]]
+        with self.assertRaisesRegex(ValueError, "training"):
+            assess_qualification(dict(report, folds=folds, folds_sha256=json_digest(folds)))
         self.assertFalse(report["entries_enabled"])
         self.assertEqual(report["reference_folds_sha256"], "656885775e761282d17dccf9d8dfb4833eb7b7577a4d57f3a810025720a81b53")
         self.assertEqual(report["non_overlapping_reference_folds_sha256"], "6ee5b2d33cfe1ea84e5c8b1b229636bdb569ad18299373198592d204e3744a8c")

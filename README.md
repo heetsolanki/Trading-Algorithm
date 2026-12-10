@@ -1,7 +1,7 @@
 # Trading-Algorithm
 Data-driven automated trading system
 
-This Windows project is in Stage 1 development. It archives the public FYERS option contract master and can request one prior Indian civil date of FYERS one-minute **underlying index** candles for NIFTY or BANKNIFTY. The workstation reports `NO TRADE`. Options research, strategy qualification and paper execution are pending.
+This Windows project is in Stage 1 development. It archives FYERS observations, replays verified NIFTY and BANKNIFTY index sessions, and assesses stored development experiments. The current candidate lacks independent holdout and executable option evidence. The workstation reports `NO TRADE`.
 
 ## Run locally
 
@@ -374,6 +374,18 @@ Run `.\.venv\Scripts\python.exe -m trading index-experiment-plan` offline to see
 With the archive owner's read-only catalog settings, run `.\.venv\Scripts\python.exe -m trading index-experiment`. For each index and evaluation date, the report gives the earlier dates used for training, the number of rows and fitted forecast per sign, the count of fallback predictions, and the mean absolute errors of all three forecasts. Each sampling rule has a digest of the ordered anchor times, maturity times and predictions. Errors and forecasts are fractional index returns. Multiply by 10,000 for basis points.
 
 ## Offline research decisions
+
+### Inspect a candidate's qualification evidence
+
+With the local catalog running, use the registered experiment ID on a read-only connection:
+
+```powershell
+.\.venv\Scripts\python.exe -m trading strategy-qualification 0dad6f271eaef8f92593db469038ab6f3acc289ac0acb7035d1a652ed27ac689
+```
+
+The report checks the experiment and input digests, compares both sampling rules with the two reference forecasts, and verifies the recorded training and evaluation sessions for the registered return-sign plan. It lists missing Stage A and Stage B evidence separately. Exit 0 means the assessment ran successfully. The eligibility flags determine the reported qualification status. An invalid ID, missing experiment or inconsistent report returns exit 2.
+
+### Replay an offline decision
 
 With the existing catalog running and the archive owner's PostgreSQL settings, run:
 

@@ -116,10 +116,7 @@ def record_offline_decision(report):
             raise ValueError("Stored offline decision disagrees with replay")
 
 
-def record_strategy_experiment(report):
-    """Persist a completed development experiment idempotently."""
-    payload = dict(report)
-
+def _validate_strategy_experiment(payload):
     if (
         payload.get("decision") != "NO TRADE"
         or payload.get("entries_enabled") is not False
@@ -166,6 +163,10 @@ def record_strategy_experiment(report):
         raise ValueError("Experiment research rows digest mismatch")
 
 
+def record_strategy_experiment(report):
+    """Persist a completed development experiment idempotently."""
+    payload = dict(report)
+    _validate_strategy_experiment(payload)
     key = json_digest(payload)
 
     with database() as conn:
@@ -199,6 +200,55 @@ def record_strategy_experiment(report):
         decision="NO TRADE",
         entries_enabled=False,
     )
+
+
+def read_strategy_experiment(experiment_sha256):
+    """Retrieve and verify a registered development experiment."""
+
+    if (
+        not isinstance(experiment_sha256, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", experiment_sha256)
+    ):
+        raise ValueError("Expected a SHA-256 experiment ID")
+
+    with database() as conn:
+        conn.execute("SET TRANSACTION READ ONLY")
+        _schema(conn, install=False)
+
+        exists, = conn.execute(
+            """SELECT pg_catalog.to_regclass(
+                'trading_audit.strategy_experiment'
+            ) IS NOT NULL"""
+        ).fetchone()
+
+        if not exists:
+            raise ValueError(
+                "Strategy experiment registry has not been initialized"
+            )
+
+        stored = conn.execute(
+            """SELECT report
+               FROM trading_audit.strategy_experiment
+               WHERE experiment_sha256 = %s""",
+            (experiment_sha256,),
+        ).fetchone()
+
+        if stored is None:
+            raise ValueError(
+                "Experiment ID is absent from the PostgreSQL audit catalog"
+            )
+
+        report = stored[0]
+
+        if not isinstance(report, dict):
+            raise ValueError("Invalid stored experiment report")
+
+        if json_digest(report) != experiment_sha256:
+            raise ValueError("Stored experiment digest mismatch")
+
+        _validate_strategy_experiment(report)
+
+    return report
 
 
 def _record(replay):
