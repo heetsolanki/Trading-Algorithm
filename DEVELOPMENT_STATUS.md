@@ -10,6 +10,8 @@ The March return-sign candidate beat both references in 0 of 12 index/session co
 
 All 136 distinct tests passed across 122 standard/PostgreSQL tests and 14 protected-archive checks. The CLI assessment matched a fresh replay of the seven registered development sessions. The tests also rejected altered split dates, replay IDs, training cutoffs and malformed scores. The environment passed `pip check`.
 
+Migration 005 preserves each versioned development assessment and its unmet gates under the source experiment ID. Two writes of the March assessment produced exactly one row in the local catalog. A separate read-only history query verified its digest and both false qualification flags. Recording is optional. Looking up an assessment or its history leaves older databases untouched.
+
 ### Persistent strategy experiment registry, 9 December 2026
 
 Migration 004 adds PostgreSQL persistence for completed development experiments. The registry retains the full experiment specification, pinned research input digest, reference forecasts, all walk-forward folds and their corresponding digests. Repeated registration of an identical report does not create duplicate records.
@@ -102,7 +104,7 @@ The 8 December directive gives priority to an integrated offline decision workfl
 | 1–2 · Data capabilities and offline decisions | The registered index research candidate now runs against completed bars and produces a timestamped decision with field restrictions, model and replay versions, risk outcome and an optional PostgreSQL receipt. |
 | 3 · Central risk and portfolio | Transactional reconciliation, whole-lot risk checks, reservations, loss stops and March session-close exposure review are software-tested. The installed ledger has no account evidence. Actual exit scheduling/execution, broker cutoffs, operator recovery and strategy suspension remain open. |
 | 4 · MegaBull feasibility | Read-only order/position capture and offline verification are software-tested. The first authenticated receipt is outstanding. Verify it offline and check identity, completeness, allocation, prices and costs before populating the ledger. Zero verified paper executions. |
-| 5–6 · Discovery, qualification and analytics | The registered return-sign experiment has a reproducible, read-only qualification assessment. **Next independent task:** persist versioned qualification assessments against their exact experiment ID, including every unmet gate, and verify history and idempotent retries without granting trading permissions. The seven inspected dates remain development evidence. |
+| 5–6 · Discovery, qualification and analytics | The registered return-sign candidate has a reproducible qualification assessment and persistent history. **Next independent task:** implement a predeclared holdout manifest that rejects overlap with inspected development sessions and records holdout use by candidate version. Verify isolation and repeat-use restrictions with test fixtures before assigning or opening any genuine holdout. |
 | 7–9 · Integration, operations and acceptance | Scheduling, execution isolation, dashboard, Windows launch/recovery and full Stage 1 integration and acceptance remain open. |
 
 **Deferred evidence**

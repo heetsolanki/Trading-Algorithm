@@ -52,6 +52,9 @@ def main(argv=None):
         "experiment_sha256",
         help="SHA-256 identifier of the registered experiment",
     )
+    qualification_action = qualification.add_mutually_exclusive_group()
+    qualification_action.add_argument("--record", action="store_true", help="Save the computed qualification assessment")
+    qualification_action.add_argument("--history", action="store_true", help="Read the assessments saved for this experiment")
     decision = commands.add_parser("offline-decision", help="Assess the registered research candidate at a completed index bar")
     decision.add_argument("--as-of", required=True, type=datetime.fromisoformat, help="Development-session cutoff with UTC offset")
     decision.add_argument("--record", action="store_true", help="Save the reproducible decision in the local audit catalog")
@@ -164,9 +167,12 @@ def main(argv=None):
                 result["persistence"] = receipt
 
         elif args.command == "strategy-qualification":
-            from .qualification import assess_registered_experiment
+            from .qualification import assess_registered_experiment, qualification_history
 
-            result = assess_registered_experiment(args.experiment_sha256)
+            if args.history:
+                result = qualification_history(args.experiment_sha256)
+            else:
+                result = assess_registered_experiment(args.experiment_sha256, record=args.record)
         elif args.command == "storage-report":
             from .storage import storage_capacity
             result = storage_capacity(dict(index_history=args.archive, contracts=args.master_archive,

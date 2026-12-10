@@ -3,9 +3,10 @@
 
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from psycopg.types.json import Jsonb
 
 from .archive import json_digest
-from .catalog import read_strategy_experiment
+from .catalog import _schema, database, read_strategy_experiment
 from .history import IST, SYMBOLS
 from .index_experiment import experiment_plan
 
@@ -175,7 +176,43 @@ def assess_qualification(report):
         qualification_sha256=json_digest(assessment),
     )
 
-def assess_registered_experiment(experiment_sha256):
-    """Assess a verified experiment from the local audit catalog."""
+def assess_registered_experiment(experiment_sha256, *, record=False):
+    """Assess a verified experiment and optionally retain its versioned gate evidence."""
     report = read_strategy_experiment(experiment_sha256)
-    return assess_qualification(report)
+    result = assess_qualification(report)
+    if record:
+        payload = dict(result)
+        key = payload.pop("qualification_sha256")
+        with database() as conn:
+            _schema(conn, install=True, qualifications=True)
+            source = conn.execute("""SELECT report FROM trading_audit.strategy_experiment
+                                     WHERE experiment_sha256=%s FOR SHARE""", (experiment_sha256,)).fetchone()
+            if source != (report,):
+                raise ValueError("Experiment changed before recording qualification")
+            conn.execute("""INSERT INTO trading_audit.qualification_assessment
+                            (qualification_sha256, experiment_sha256, assessment) VALUES (%s,%s,%s)
+                            ON CONFLICT (qualification_sha256) DO NOTHING""", (key, experiment_sha256, Jsonb(payload)))
+            stored = conn.execute("""SELECT experiment_sha256, assessment FROM trading_audit.qualification_assessment
+                                     WHERE qualification_sha256=%s""", (key,)).fetchone()
+            if stored != (experiment_sha256, payload):
+                raise ValueError("Stored qualification differs from computed assessment")
+    return result
+
+
+def qualification_history(experiment_sha256):
+    """Read the recorded assessments, including reports from older assessment versions."""
+    read_strategy_experiment(experiment_sha256)
+    with database() as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        _schema(conn, install=False)
+        installed, = conn.execute("SELECT EXISTS(SELECT 1 FROM trading_audit.migration WHERE version=5)").fetchone()
+        history = []
+        if installed:
+            rows = conn.execute("""SELECT qualification_sha256, assessment, recorded_at
+                                   FROM trading_audit.qualification_assessment WHERE experiment_sha256=%s
+                                   ORDER BY recorded_at, qualification_sha256""", (experiment_sha256,))
+            for key, assessment, recorded in rows:
+                if json_digest(assessment) != key or assessment.get("experiment_sha256") != experiment_sha256:
+                    raise ValueError("Stored qualification history digest mismatch")
+                history.append(dict(qualification_sha256=key, recorded_at=recorded.isoformat(), assessment=assessment))
+    return dict(experiment_sha256=experiment_sha256, assessments=history, decision="NO TRADE", entries_enabled=False)

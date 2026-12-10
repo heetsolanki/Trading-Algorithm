@@ -20,6 +20,7 @@ MIGRATION = Path(__file__).with_name("migrations") / "001_index_catalog.sql"
 DECISION_MIGRATION = MIGRATION.with_name("002_offline_decision.sql")
 PORTFOLIO_MIGRATION = MIGRATION.with_name("003_portfolio_risk.sql")
 EXPERIMENT_MIGRATION = MIGRATION.with_name("004_strategy_experiments.sql")
+QUALIFICATION_MIGRATION = MIGRATION.with_name("005_qualification_assessments.sql")
 INDEX_ORDER = (SYMBOLS["NIFTY"], SYMBOLS["BANKNIFTY"])
 
 
@@ -38,7 +39,7 @@ def database():
 
 
 
-def _schema(conn, *, install, decisions=False, portfolio=False, experiments=False):
+def _schema(conn, *, install, decisions=False, portfolio=False, experiments=False, qualifications=False):
     scripts = [
         p.read_text(encoding="utf-8")
         for p in (
@@ -46,6 +47,7 @@ def _schema(conn, *, install, decisions=False, portfolio=False, experiments=Fals
             DECISION_MIGRATION,
             PORTFOLIO_MIGRATION,
             EXPERIMENT_MIGRATION,
+            QUALIFICATION_MIGRATION,
         )
     ]
     expected = [
@@ -79,7 +81,9 @@ def _schema(conn, *, install, decisions=False, portfolio=False, experiments=Fals
         )
 
     if install:
-        if experiments:
+        if qualifications:
+            target = 5
+        elif experiments:
             target = 4
         elif portfolio or not exists:
             target = 3

@@ -58,13 +58,14 @@ class PostgresCatalogTests(unittest.TestCase):
 
 
     def test_strategy_experiment_persistence(self):
+        metrics = dict(feature_mae="0.002", zero_mae="0.001", prior_mean_mae="0.003", scored_rows=1)
         folds = [
             {
                 "evaluation": "2026-03-09",
                 "symbols": {
                     "NIFTY": {
-                        "feature_mae": "0.002",
-                        "zero_mae": "0.001",
+                        "all_rows": metrics,
+                        "non_overlapping": metrics,
                     }
                 },
             }
@@ -110,6 +111,24 @@ class PostgresCatalogTests(unittest.TestCase):
             json_digest(report),
         )
         self.assertFalse(first["entries_enabled"])
+        args = ("strategy-qualification", first["experiment_sha256"])
+        self.assertEqual(self.command(*args, "--history")["assessments"], [])
+        assessment = self.command(*args)
+        with catalog.database() as db:
+            self.assertEqual(db.execute("SELECT max(version) FROM trading_audit.migration").fetchone(), (4,))
+        for _ in range(2):
+            self.assertEqual(self.command(*args, "--record"), assessment)
+        history = self.command(*args, "--history")["assessments"]
+        self.assertEqual(len(history), 1)
+        payload = dict(assessment)
+        key = payload.pop("qualification_sha256")
+        self.assertEqual((history[0]["qualification_sha256"], history[0]["assessment"]), (key, payload))
+        with catalog.database() as db:
+            db.execute("""UPDATE trading_audit.qualification_assessment SET assessment=assessment || '{"extra":1}'::jsonb
+                          WHERE qualification_sha256=%s""", (key,))
+        with contextlib.redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(main([*args, "--history"]), 2)
+        self.assertIn("digest mismatch", error.getvalue())
         self.assertEqual(
             catalog.read_strategy_experiment(
                 first["experiment_sha256"]
@@ -157,7 +176,7 @@ class PostgresCatalogTests(unittest.TestCase):
             rows,
             [(first["experiment_sha256"], report)],
         )
-        self.assertEqual(versions, [(1,), (2,), (3,), (4,)])
+        self.assertEqual(versions, [(1,), (2,), (3,), (4,), (5,)])
 
     def test_strategy_experiment_rejects_invalid_reports(self):
         folds = [{"evaluation": "2026-03-09"}]

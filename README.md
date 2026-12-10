@@ -385,6 +385,8 @@ With the local catalog running, use the registered experiment ID on a read-only 
 
 The report checks the experiment and input digests, compares both sampling rules with the two reference forecasts, and verifies the recorded training and evaluation sessions for the registered return-sign plan. It lists missing Stage A and Stage B evidence separately. Exit 0 means the assessment ran successfully. The eligibility flags determine the reported qualification status. An invalid ID, missing experiment or inconsistent report returns exit 2.
 
+Add `--record` on a writable local connection to preserve the full assessment against the source experiment. Repeated recording of the same assessment reuses its digest. Add `--history` on a read-only connection to retrieve the saved assessments in recording order, with their timestamps and unmet gates. An empty history means no assessment has been saved for that experiment.
+
 ### Replay an offline decision
 
 With the existing catalog running and the archive owner's PostgreSQL settings, run:
