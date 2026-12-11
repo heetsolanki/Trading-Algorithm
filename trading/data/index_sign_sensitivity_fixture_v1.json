@@ -1,0 +1,17 @@
+{
+  "family": "index_sign_minimum_group_rows_fixture_v1",
+  "source": "SOFTWARE FIXTURE",
+  "parent_specification_sha256": "f9c7e4b22ffbd8766eb9d06154f69fe881847b9f6e6d27b4fe7fbe3083ad598f",
+  "fixture_sha256": "108341275ebd0304748c3eae7cd93bdfe28ed753ce9f5840084d1db66f53457a",
+  "sessions_ist": {
+    "2000-01-03": ["09:15", "10:38"],
+    "2000-01-04": ["09:15", "10:38"],
+    "2000-01-05": ["09:15", "11:33"]
+  },
+  "parameter": "minimum_group_rows",
+  "values": [1, 3, 5],
+  "baseline_value": 1,
+  "rule": "Use the fitted sign-group forecast when its earlier-session sample count reaches the threshold. Otherwise use the earlier-session unconditional mean for that index.",
+  "controls": "Use the parent feature, warmup, horizon, rounding, references, sampling and metric. All variants share the same expanding session splits and observations.",
+  "selection": "Retain all variants in declared order. Report every fold, index and sampling rule. No winner selection, qualification or trading."
+}
