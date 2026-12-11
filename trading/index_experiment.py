@@ -49,19 +49,19 @@ def _sign(row):
     return "negative" if value < 0 else "positive"
 
 
-def _fit(training, groups, prior_mean):
+def _fit(training, groups, prior_mean, *, minimum_group_rows=1):
     outcomes = defaultdict(list)
     for row in training:
         outcomes[_sign(row)].append(Decimal(row["realized_return"]))
     forecasts = {}
     for group in groups:
         values = outcomes[group]
-        mean = fraction_text(sum(values) / len(values)) if values else prior_mean
+        mean = fraction_text(sum(values) / len(values)) if len(values) >= minimum_group_rows else prior_mean
         forecasts[group] = dict(training_rows=len(values), forecast=mean)
     return forecasts
 
 
-def _score(rows, forecasts, reference):
+def _score(rows, forecasts, reference, *, minimum_group_rows=1):
     total_error = Decimal(0)
     predictions = []
     fallback_rows = 0
@@ -70,39 +70,52 @@ def _score(rows, forecasts, reference):
         prediction = group["forecast"]
         total_error += abs(Decimal(prediction) - Decimal(row["realized_return"]))
         predictions.append((row["anchor_available_at_utc"], row["outcome_available_at_utc"], prediction))
-        fallback_rows += int(group["training_rows"] == 0)
+        fallback_rows += int(group["training_rows"] < minimum_group_rows)
     return dict(scored_rows=len(rows), fallback_rows=fallback_rows, predictions_sha256=json_digest(predictions),
                 feature_mae=fraction_text(total_error / len(rows)) if rows else None,
                 prior_mean_mae=reference["mean_forecast_mae"], zero_mae=reference["zero_forecast_mae"])
 
 
-def run_experiment(root):
-    plan = experiment_plan()
-    spec = plan["specification"]
-    research = _development_rows(root, spec)
+def score_sign_folds(splits, research, primary, sensitivity, groups, *, minimum_group_rows=1):
+    if type(minimum_group_rows) is not int or minimum_group_rows < 1:
+        raise ValueError("Minimum sign-group training size must be a positive integer")
     by_day_symbol = defaultdict(list)
     for row in research["rows"]:
         by_day_symbol[row["session"], row["symbol"]].append(row)
-    primary = index_baseline(research)
-    sensitivity = index_baseline(research, non_overlapping=True)
     folds = []
+    days = [s["session"] for s in research["sessions"]]
+    if days != sorted(set(days)):
+        raise ValueError("Expected unique chronological research sessions")
     with localcontext(CALCULATION):
-        for split, full, sampled in zip(plan["folds"], primary["folds"][1:], sensitivity["folds"][1:], strict=True):
+        inputs = zip(splits, primary["folds"][1:], sensitivity["folds"][1:], research["sessions"][1:], strict=True)
+        for i, (split, full, sampled, session) in enumerate(inputs, 1):
             day = split["evaluation"]
-            if day != full["session"] or day != sampled["session"]:
+            if (split["training"] != days[:i] or day != session["session"] or full["session"] != day
+                    or sampled["session"] != day or full["replay_id"] != session["replay_id"]
+                    or sampled["replay_id"] != session["replay_id"]):
                 raise ValueError("Reference folds disagree with the registered evaluation dates")
             symbols = {}
             for symbol in SYMBOLS.values():
                 train = [r for earlier in split["training"] for r in by_day_symbol[earlier, symbol]]
                 evaluation = by_day_symbol[day, symbol]
                 reference = full["symbols"][symbol]
-                forecasts = _fit(train, spec["groups"], reference["mean_forecast"])
+                forecasts = _fit(train, groups, reference["mean_forecast"], minimum_group_rows=minimum_group_rows)
                 symbols[symbol] = dict(training_rows=len(train), training_through_utc=reference["training_through_utc"],
-                                       groups=forecasts, all_rows=_score(evaluation, forecasts, reference),
+                                       groups=forecasts, all_rows=_score(evaluation, forecasts, reference,
+                                                                        minimum_group_rows=minimum_group_rows),
                                        non_overlapping=_score(list(non_overlapping_rows(evaluation)), forecasts,
-                                                              sampled["symbols"][symbol]))
-            folds.append(dict(**split, replay_id=spec["sessions"][day], symbols=symbols))
+                                                              sampled["symbols"][symbol], minimum_group_rows=minimum_group_rows))
+            folds.append(dict(**split, replay_id=full["replay_id"], symbols=symbols))
+    return folds
 
+
+def run_experiment(root):
+    plan = experiment_plan()
+    spec = plan["specification"]
+    research = _development_rows(root, spec)
+    primary = index_baseline(research)
+    sensitivity = index_baseline(research, non_overlapping=True)
+    folds = score_sign_folds(plan["folds"], research, primary, sensitivity, spec["groups"])
     return dict(
         experiment=spec["experiment"],
         specification=spec,

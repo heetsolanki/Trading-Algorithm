@@ -377,6 +377,12 @@ On a writable local connection, `index-experiment --record` saves the exact spec
 
 Use `experiment-attempts` on a read-only connection to see the recorded history and reports without a linked attempt. Earlier reports retain their original identity. Runs without `--record` are read-only reproductions and do not enter this inventory. Attempt counts alone cannot establish the number of independent hypotheses tested.
 
+### Reproduce the parameter-sensitivity fixture
+
+Run `index-sensitivity-fixture --plan` to inspect the frozen thresholds and fixture digest. Run `index-sensitivity-fixture` to score the full family offline. Both are subcommands of `.\.venv\Scripts\python.exe -m trading`. The scorer reads the versioned software fixture in `tests/fixtures`. It requires no archive or database connection.
+
+The threshold is the number of earlier-session outcomes required for a return sign to use its own mean. Below it, the forecast uses that index's earlier-session mean. Threshold 1 reproduces the registered rule. Thresholds 3 and 5 vary only the sample requirement. The report retains every forecast group, fallback count, prediction digest and error against both references. The regression compares all 24 index, fold, threshold and sampling combinations to `tests/fixtures/index_sensitivity_scores_v1.csv`.
+
 ## Offline research decisions
 
 ### Inspect a candidate's qualification evidence

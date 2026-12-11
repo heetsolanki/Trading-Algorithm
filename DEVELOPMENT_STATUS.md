@@ -1,6 +1,14 @@
 # Development status
 
-**11 December 2026 · Stage 1 development · Recorded research attempts and chronological fixture scoring · Entries disabled**
+**11 December 2026 · Stage 1 development · Parameter sensitivity verified on a predeclared software fixture · Entries disabled**
+
+### Index return-sign parameter sensitivity, 11 December 2026
+
+Commit `39843d2` froze the three minimum sign-group sample sizes (1, 3 and 5), parent rule, software input digest, and expanding-session evaluation before scoring. The experiment uses two indices across three fixture sessions, with the first session reserved for training. Every variant sees identical features, matured outcomes and references. The original March candidate still requires one earlier observation in a sign group.
+
+The report digest is `2cf3a3202ccff10e8353e0326fba472d8fd78ca520e5a7696f1e75238e253e1e`. All 24 comparisons are retained in `tests/fixtures/index_sensitivity_scores_v1.csv`. Independent fraction arithmetic reproduced the fitted forecasts, cutoffs, fallback counts, and all three errors directly from the fixture closes. These comparisons test software behavior. They establish neither market performance nor a preferred parameter. The genuine holdout remains unopened.
+
+All 152 distinct tests passed, including 138 standard/PostgreSQL checks and 14 read-only March archive regressions. The dependency check passed.
 
 ### Recorded development attempts, 11 December 2026
 
@@ -132,7 +140,7 @@ The 8 December directive gives priority to an integrated offline decision workfl
 | 1–2 · Data capabilities and offline decisions | The registered index research candidate now runs against completed bars and produces a timestamped decision with field restrictions, model and replay versions, risk outcome and an optional PostgreSQL receipt. |
 | 3 · Central risk and portfolio | Transactional reconciliation, whole-lot risk checks, reservations, loss stops and March session-close exposure review are software-tested. The installed ledger has no account evidence. Actual exit scheduling/execution, broker cutoffs, operator recovery and strategy suspension remain open. |
 | 4 · MegaBull feasibility | Read-only order/position capture and offline verification are software-tested. The first authenticated receipt is outstanding. Verify it offline and check identity, completeness, allocation, prices and costs before populating the ledger. Zero verified paper executions. |
-| 5–6 · Discovery, qualification and analytics | Chronological scoring and attempt accounting are fixture-tested. Next, exercise a bounded, predeclared family of candidate parameter settings on development fixtures. Retain every variant and its reference comparison so selection and sensitivity can be audited before any new market observations are inspected. Genuine holdout allocation remains deferred. |
+| 5–6 · Discovery, qualification and analytics | Chronological scoring, attempt accounting and bounded parameter sensitivity are fixture-tested. Next, evaluate the same frozen forecasts by the existing as-of volatility regime, preserving warmup rows and empty groups. Genuine holdout allocation remains deferred. |
 | 7–9 · Integration, operations and acceptance | Scheduling, execution isolation, dashboard, Windows launch/recovery and full Stage 1 integration and acceptance remain open. |
 
 **Deferred evidence**

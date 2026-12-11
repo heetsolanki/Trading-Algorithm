@@ -33,6 +33,8 @@ def main(argv=None):
     paper = commands.add_parser("megabull-readonly", help="Inspect the paper account's orders and positions")
     paper.add_argument("--verify", metavar="RECEIPT", help="Verify an existing read receipt offline")
     commands.add_parser("index-experiment-plan", help="Show the registered development experiment and session splits")
+    family = commands.add_parser("index-sensitivity-fixture", help="Score every predeclared variant on the pinned software fixture")
+    family.add_argument("--plan", action="store_true", help="Show the frozen family without reading fixture closes")
     commands.add_parser("experiment-attempts", help="List recorded development attempts and unlinked reports")
     commands.add_parser("holdout-status", help="Inspect final holdout declarations and use without accessing market data")
     declaration = commands.add_parser("declare-holdout", help="Register a frozen final holdout metadata manifest")
@@ -166,6 +168,9 @@ def main(argv=None):
         elif args.command == "index-experiment-plan":
             from .index_experiment import experiment_plan
             result = experiment_plan()
+        elif args.command == "index-sensitivity-fixture":
+            from .index_sensitivity import score_sensitivity_fixture, sensitivity_plan
+            result = sensitivity_plan() if args.plan else score_sensitivity_fixture()
 
         elif args.command == "index-experiment":
             from .index_experiment import run_experiment, run_recorded_experiment
