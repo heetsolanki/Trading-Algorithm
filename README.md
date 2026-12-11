@@ -403,7 +403,9 @@ When an untouched dataset and evaluation protocol have been selected, `declare-h
 
 Declare all candidates that will share the period together. The registry rejects overlapping declarations, duplicate datasets, reuse of a candidate version and overlap with recorded development dates. The internal evaluation interface commits one access for the entire cohort before loading any bytes. Digest failures, evaluator errors and interrupted processes consume that access. Only a complete result covering every declared version can finish the run. Completion records the evaluation and its digest. Qualification and entry authorization remain separate.
 
-Keep the sealed input outside all development archive roots. The registry can check cataloged dates and known dataset identifiers. Prior inspection outside the application requires independent provenance. The evaluator interface has been exercised with isolated fixtures. A genuine-data scorer and an independently reviewed statistical acceptance rule are still outstanding.
+Keep the sealed input outside all development archive roots. The registry can check cataloged dates and known dataset identifiers. Prior inspection outside the application requires independent provenance.
+
+The internal index scorer accepts only sealed software fixtures and a separate calendar covering every declared date. It uses the fitted sign groups and prior mean from the last registered development fold and a zero-return reference. All forecasts stay fixed across the entire evaluation. For each index and session it records mean absolute error on all mature anchors and on disjoint horizons. Fixture scores carry no qualification weight. Genuine evaluation still requires independently verified input provenance, reviewed cash-session coverage and a predeclared statistical acceptance rule.
 
 ### Replay an offline decision
 

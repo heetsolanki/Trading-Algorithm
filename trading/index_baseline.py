@@ -18,6 +18,15 @@ def non_overlapping_rows(rows):
             previous_end = datetime.fromisoformat(row["outcome_available_at_utc"])
 
 
+def reference_errors(outcomes, forecast):
+    if forecast is None or not outcomes:
+        return dict(mean_forecast_mae=None, zero_forecast_mae=None)
+    with localcontext(CALCULATION):
+        prediction = Decimal(forecast)
+        return dict(mean_forecast_mae=fraction_text(sum(abs(y - prediction) for y in outcomes) / len(outcomes)),
+                    zero_forecast_mae=fraction_text(sum(abs(y) for y in outcomes) / len(outcomes)))
+
+
 def index_baseline(research, *, non_overlapping=False):
     by_session = defaultdict(list)
     for row in research["rows"]:
@@ -40,15 +49,11 @@ def index_baseline(research, *, non_overlapping=False):
                 selected = list(non_overlapping_rows(rows)) if non_overlapping else rows
                 outcomes = [Decimal(r["realized_return"]) for r in selected]
                 forecast = fraction_text(totals[symbol] / counts[symbol]) if counts[symbol] else None
-                mean_mae = zero_mae = None
+                errors = reference_errors(outcomes, forecast)
                 if forecast is not None and outcomes:
-                    prediction = Decimal(forecast)
-                    mean_mae = fraction_text(sum(abs(y - prediction) for y in outcomes) / len(outcomes))
-                    zero_mae = fraction_text(sum(abs(y) for y in outcomes) / len(outcomes))
                     scored_rows += len(outcomes)
                 by_symbol[symbol] = dict(training_rows=counts[symbol], training_through_utc=last_maturity[symbol],
-                                         mean_forecast=forecast, eligible_outcomes=len(rows),
-                                         mean_forecast_mae=mean_mae, zero_forecast_mae=zero_mae)
+                                         mean_forecast=forecast, eligible_outcomes=len(rows), **errors)
                 if non_overlapping:
                     intervals = [(r["anchor_available_at_utc"], r["outcome_available_at_utc"]) for r in selected]
                     by_symbol[symbol].update(selected_outcomes=len(selected), intervals_sha256=json_digest(intervals))

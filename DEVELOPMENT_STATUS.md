@@ -1,6 +1,16 @@
 # Development status
 
-**10 December 2026 · Stage 1 development · Final holdout controls tested with isolated fixtures · Entries disabled**
+**11 December 2026 · Stage 1 development · Chronological holdout scoring verified with software fixtures · Entries disabled**
+
+### Chronological index holdout scorer, 11 December 2026
+
+The single-use evaluator now has a fixture-tested scorer for the registered return-sign rule. It takes the sign-group forecasts and prior mean used in the final development fold. For the March candidate these were fitted through 12 March and evaluated on 13 March. All seven March dates remain development evidence. The scorer keeps the fit fixed across subsequent fixture sessions.
+
+The scorer requires both index identities at every scheduled minute, checks the training and observation cutoffs, and derives features and mature 60-minute outcomes from closes. Per index and session it records the candidate, prior-mean and zero-return errors on overlapping and disjoint anchors. Fixture tests cover late price changes, missing or reordered bars, unknown calendar dates, early cutoffs, unseen signs and a session too short for a mature outcome. A disposable PostgreSQL catalog verified the completed result digest and rejected a second read.
+
+The scorer accepts explicitly marked software fixtures. Genuine input provenance, independently reviewed cash-session coverage and a predeclared statistical acceptance rule remain outstanding. No genuine holdout was allocated or opened. Execution-quality evidence, Stage A eligibility and forward paper validation remain outstanding. The ₹50,000 baseline and entry restrictions apply.
+
+All 147 distinct tests passed across 133 standard/PostgreSQL checks and 14 read-only development-archive checks. Both stored March reference-fold digests reproduced after sharing the reference-error calculation with the scorer. The environment passed `pip check`.
 
 ### Final holdout isolation and access, 10 December 2026
 
@@ -114,7 +124,7 @@ The 8 December directive gives priority to an integrated offline decision workfl
 | 1–2 · Data capabilities and offline decisions | The registered index research candidate now runs against completed bars and produces a timestamped decision with field restrictions, model and replay versions, risk outcome and an optional PostgreSQL receipt. |
 | 3 · Central risk and portfolio | Transactional reconciliation, whole-lot risk checks, reservations, loss stops and March session-close exposure review are software-tested. The installed ledger has no account evidence. Actual exit scheduling/execution, broker cutoffs, operator recovery and strategy suspension remain open. |
 | 4 · MegaBull feasibility | Read-only order/position capture and offline verification are software-tested. The first authenticated receipt is outstanding. Verify it offline and check identity, completeness, allocation, prices and costs before populating the ledger. Zero verified paper executions. |
-| 5–6 · Discovery, qualification and analytics | Holdout declarations and single-use access are fixture-tested. **Next independent task:** connect the frozen candidate and reference forecasts to a chronological fixture scorer. Verify instrument identity, session coverage, training cutoff and label maturity against the sealed input before recording the candidate and reference scores. Genuine holdout allocation remains deferred. |
+| 5–6 · Discovery, qualification and analytics | Single-use chronological index scoring is fixture-tested. The next independent task is to register recorded development attempts before evaluation and retain failed or interrupted attempts alongside completed reports for selection-bias accounting. Genuine holdout allocation remains deferred. |
 | 7–9 · Integration, operations and acceptance | Scheduling, execution isolation, dashboard, Windows launch/recovery and full Stage 1 integration and acceptance remain open. |
 
 **Deferred evidence**

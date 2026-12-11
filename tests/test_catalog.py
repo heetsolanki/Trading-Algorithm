@@ -152,6 +152,28 @@ class PostgresCatalogTests(unittest.TestCase):
         with catalog.database() as conn:
             self.assertEqual(conn.execute("SELECT started_at FROM trading_audit.holdout_plan").fetchone(), (None,))
 
+    def test_chronological_fixture_scores_are_recorded_once(self):
+        from functools import partial
+        from tests.test_index_holdout import fixture_input, fixture_plan, frozen_fixture_report
+        from trading.index_holdout import score_index_holdout_fixture
+
+        calendar, payload = fixture_input()
+        sealed = json.dumps(payload).encode()
+        with frozen_fixture_report() as report:
+            candidate = catalog.record_strategy_experiment(report)["experiment_sha256"]
+            key = declare_holdout(fixture_plan(report, sealed))
+            loader = Mock(return_value=sealed)
+            scorer = partial(score_index_holdout_fixture, calendar=calendar)
+            result = evaluate_holdout_once(key, loader, scorer)
+            with self.assertRaisesRegex(ValueError, "already used"):
+                evaluate_holdout_once(key, loader, scorer)
+            loader.assert_called_once_with(catalog.digest(sealed))
+        stored, = holdout_status()["plans"]
+        self.assertEqual((stored["state"], stored["result_sha256"]), ("completed", json_digest(result)))
+        score = result["evaluations"][candidate]
+        self.assertEqual(score["evidence"], "SOFTWARE FIXTURE")
+        self.assertEqual(score["scores"]["2026-03-16"][SYMBOLS["NIFTY"]]["all_rows"]["feature_mae"], "0.100000000000")
+
     def test_failed_holdout_and_interrupted_reader_are_consumed(self):
         for index, failure in enumerate((ValueError, KeyboardInterrupt, ValueError)):
             plan, _ = self.holdout_fixture("failure_" + str(index))
