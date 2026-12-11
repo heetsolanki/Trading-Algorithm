@@ -4,6 +4,8 @@ param()
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+. "$PSScriptRoot\Import-DotEnv.ps1"
+Import-ProjectDotEnv
 Push-Location -LiteralPath $root
 try {
     if (-not (Test-Path '.venv\Scripts\python.exe')) {
@@ -25,9 +27,9 @@ try {
         if ($LASTEXITCODE -eq 3) {
             & $pgCtl -D var\catalog-pgdata -l var\catalog-pgdata\server.log -w start
         }
-        $env:PGPORT = '55439'
-        $env:PGUSER = $env:USERNAME
-        $env:PGDATABASE = 'trading_catalog'
+        if (-not $env:PGPORT) { $env:PGPORT = '55439' }
+        if (-not $env:PGUSER) { $env:PGUSER = $env:USERNAME }
+        if (-not $env:PGDATABASE) { $env:PGDATABASE = 'trading_catalog' }
         .\.venv\Scripts\python.exe -m trading portfolio-risk-status --initialize | Out-Null
     }
 

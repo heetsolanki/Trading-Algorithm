@@ -12,11 +12,11 @@ This creates `.venv`, installs pinned dependencies from `requirements.lock`, ini
 
 ## 2. Configuration & Credential Management
 
-Copy `.env.example` as a reference for process-scoped environment variables. **Never commit secrets to Git.**
+Copy `.env.example` to `.env` in the repository root and populate your local values. `.env` is ignored by Git and is loaded automatically on startup by both the Python application (`trading/__init__.py`) and the Windows PowerShell launchers (`scripts/Import-DotEnv.ps1`), regardless of your current working directory. **Explicit process environment variables always take precedence over `.env` values** (for example, setting `$env:PGDATABASE = 'trading_catalog_test'` for PostgreSQL integration tests). **Never commit `.env` or real secrets to Git.**
 
-- **FYERS (Market Data Only — Non-Trading App)**: Run `.\scripts\Connect-Fyers.ps1` in your private PowerShell session. It opens the browser OAuth flow, validates the state nonce, and sets process-scoped `FYERS_APP_ID` and `FYERS_ACCESS_TOKEN`.
-- **MegaBull (Paper Trading Only)**: Generate a monthly API key in your MegaBull profile (`trade.megabull.in`) and set `$env:MEGABULL_API_KEY = '<your-key>'` in your private PowerShell session before launching paper mode.
-- **Credential Rotation**: FYERS access tokens expire daily; re-run `Connect-Fyers.ps1` before market open. MegaBull keys rotate monthly in the MegaBull profile portal.
+- **FYERS (Market Data Only — Non-Trading App)**: Run `.\scripts\Connect-Fyers.ps1` in your private PowerShell session. It reads `FYERS_APP_ID`, `FYERS_APP_SECRET`, and `FYERS_REDIRECT_URL` from `.env` (or prompts if absent), completes browser OAuth, and sets process-scoped `FYERS_ACCESS_TOKEN`.
+- **MegaBull (Paper Trading Only)**: Generate a monthly API key in your MegaBull profile (`trade.megabull.in`) and store it in `.env` as `MEGABULL_API_KEY` (or set `$env:MEGABULL_API_KEY` in your PowerShell session).
+- **Credential Rotation**: FYERS access tokens expire daily; re-run `Connect-Fyers.ps1` (and update `FYERS_ACCESS_TOKEN` in `.env` if persisted) before market open. MegaBull keys rotate monthly in the MegaBull profile portal.
 
 ## 3. One-Click Daily Launch
 

@@ -461,7 +461,9 @@ The probe reads today's orders and the position list using two sequential reques
 
 ## Autonomous Operation, Dashboard & Windows Launcher
 
-See [Architecture Overview](docs/ARCHITECTURE.md) and [Operations & Handover Guide](docs/OPERATIONS_GUIDE.md) for complete setup, daily operation, credential rotation, backup/restore, and troubleshooting instructions.
+See [Architecture Overview](docs/ARCHITECTURE.md) and [Operations & Handover Guide](docs/OPERATIONS_GUIDE.md) for complete setup, daily operation, `.env` configuration, credential rotation, backup/restore, and troubleshooting instructions.
+
+Configuration is loaded automatically from the project-root `.env` file (created from `.env.example`, ignored by Git) before any CLI command or PowerShell launcher runs. Explicit process environment variables always override `.env` values.
 
 Quick commands:
 

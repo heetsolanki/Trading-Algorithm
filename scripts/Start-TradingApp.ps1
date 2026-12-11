@@ -7,6 +7,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+. "$PSScriptRoot\Import-DotEnv.ps1"
+Import-ProjectDotEnv
 Push-Location -LiteralPath $root
 try {
     $pgCtl = '.\var\postgresql-18.7\pgsql\bin\pg_ctl.exe'

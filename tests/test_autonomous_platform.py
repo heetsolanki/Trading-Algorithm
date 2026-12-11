@@ -324,7 +324,7 @@ class AutonomousPlatformTests(unittest.TestCase):
             self.assertTrue((restored / "history" / "dummy" / "manifest.json").is_file())
 
             # Runtime shadow tick + crash detection.
-            rt = TradingRuntime(mode="shadow", var_root=var_dir)
+            rt = TradingRuntime(mode="shadow", var_root=var_dir, use_db=False)
             n_bars, b_bars = _synthetic_session_bars(date(2026, 3, 9), minutes=45)
             for nb, bb in zip(n_bars, b_bars):
                 entry = rt.step_market_tick(at=nb.available_at_utc, nifty_bar=nb, banknifty_bar=bb)
@@ -334,7 +334,7 @@ class AutonomousPlatformTests(unittest.TestCase):
 
             # Simulate uncertain prior state on disk.
             (var_dir / "runtime_state.json").write_text(json.dumps({"open_position": "NSE:TEST", "uncertain": True}), encoding="utf-8")
-            rt2 = TradingRuntime(mode="paper", var_root=var_dir)
+            rt2 = TradingRuntime(mode="paper", var_root=var_dir, use_db=False)
             self.assertTrue(rt2.detect_uncertain_restart())
 
             # Dashboard HTTP server endpoints.
@@ -364,6 +364,75 @@ class AutonomousPlatformTests(unittest.TestCase):
 
         diag = run_diagnostics(check_db=False)
         self.assertTrue(diag["healthy"])
+
+    def test_connectivity_classification_and_dashboard_verification(self):
+        from trading.live_data import check_connectivity
+
+        # 1. Expired FYERS token (code -15) vs MegaBull read-only auth failure vs success.
+        class ExpiredFyersSDK:
+            def quotes(self, data=None):
+                return {"s": "error", "code": -15, "message": "secret_token_should_not_leak"}
+
+        class WorkingFyersSDK:
+            def quotes(self, data=None):
+                return {"s": "ok", "d": [{"n": SYMBOLS["NIFTY"], "v": {"lp": 24150.5}}]}
+
+        def mb_auth_fail(method, path, key, body):
+            return 401, b'{"error":"unauthorized"}'
+
+        def mb_ok(method, path, key, body):
+            if path == "/api/order/my":
+                return 200, b'{"open":[],"executed":[]}'
+            if path == "/api/position/my":
+                return 200, b'[]'
+            return 404, b"{}"
+
+        fyers_exp = FyersLiveClient(sdk_client=ExpiredFyersSDK())
+        mb_fail_client = MegaBullClient("test-key", transport=mb_auth_fail)
+        res_fail = check_connectivity(
+            fyers_exp,
+            mb_fail_client,
+            now=datetime(2026, 3, 9, 17, 0, tzinfo=IST),  # market closed
+        )
+        self.assertFalse(res_fail["fyers"]["connected"])
+        self.assertTrue(res_fail["fyers"]["token_expired"])
+        self.assertEqual(res_fail["fyers"]["status"], "token_expired")
+        self.assertNotIn("secret_token_should_not_leak", res_fail["fyers"]["error"])
+        self.assertFalse(res_fail["megabull"]["connected"])
+        self.assertEqual(res_fail["megabull"]["status"], "auth_failed")
+        self.assertEqual(res_fail["market_status"]["phase"], "closed")
+
+        # 2. Genuine verified responses mark both online independently of trading session or qualification.
+        fyers_ok = FyersLiveClient(sdk_client=WorkingFyersSDK())
+        mb_ok_client = MegaBullClient("test-key", transport=mb_ok)
+        res_ok = check_connectivity(fyers_ok, mb_ok_client, now=datetime(2026, 3, 9, 17, 0, tzinfo=IST))
+        self.assertTrue(res_ok["fyers"]["connected"])
+        self.assertEqual(res_ok["fyers"]["verified_via"], "quotes")
+        self.assertTrue(res_ok["megabull"]["connected"])
+        self.assertEqual(res_ok["megabull"]["verified_via"], "readonly_orders_and_positions")
+        self.assertTrue(res_ok["ready_for_paper"])
+
+        # 3. Dashboard overview + refresh_connectivity control endpoint reflect verified state.
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = TradingRuntime(
+                mode="shadow",
+                fyers_client=fyers_ok,
+                execution_manager=PaperExecutionManager(mb_ok_client),
+                var_root=Path(tmp),
+                use_db=False,
+            )
+            dash_state = DashboardState(rt, archive_root=Path(tmp) / "history")
+            dash_state.refresh_connectivity(reload_env=False)
+            ov = dash_state.overview()
+            self.assertTrue(ov["connectivity"]["fyers"]["connected"])
+            self.assertTrue(ov["connectivity"]["megabull"]["connected"])
+            self.assertFalse(ov["session_active"])
+
+            # Verify refresh_connectivity control updates state when FYERS expires.
+            rt.fyers = fyers_exp
+            refreshed = dash_state.handle_control("refresh_connectivity", {})
+            self.assertFalse(refreshed["connectivity"]["fyers"]["connected"])
+            self.assertTrue(refreshed["connectivity"]["fyers"]["token_expired"])
 
     def test_stage_a_paper_gate_and_proxy_isolation(self):
         n_bars, b_bars = _synthetic_session_bars(date(2026, 3, 9), drift_per_min=0.00012, minutes=120)

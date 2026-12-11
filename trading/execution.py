@@ -28,6 +28,10 @@ LIMIT = 8 * 1024 * 1024
 class MegaBullExecutionError(ValueError):
     """Sanitized MegaBull API or execution safety failure."""
 
+    def __init__(self, message: str, *, http_status: int | None = None):
+        super().__init__(message)
+        self.http_status = http_status
+
 
 def _http_request(method: str, path: str, key: str, body: dict | list | None = None) -> tuple[int, bytes]:
     payload_bytes = json.dumps(body, separators=(",", ":")).encode("utf-8") if body is not None else None
@@ -62,7 +66,7 @@ class MegaBullClient:
     def _call(self, method: str, path: str, body: dict | list | None = None) -> Any:
         status, raw = self._transport(method, path, self._key, body)
         if status < 200 or status >= 300:
-            raise MegaBullExecutionError(f"MegaBull {method} {path} returned HTTP {status}")
+            raise MegaBullExecutionError(f"MegaBull {method} {path} returned HTTP {status}", http_status=status)
         try:
             return json.loads(raw, parse_float=Decimal, object_pairs_hook=_unique_keys)
         except (ValueError, RecursionError, ArithmeticError):

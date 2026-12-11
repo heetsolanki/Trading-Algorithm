@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import webbrowser
 from dataclasses import asdict
@@ -15,13 +16,16 @@ from urllib.parse import urlparse
 
 from .archive import coverage
 from .backup import disk_health
+from .config import load_project_env
 from .discovery import discover_candidates
+from .execution import MegaBullClient, MegaBullExecutionError, PaperExecutionManager
 from .history import SYMBOLS
 from .indicators import parse_bars
-from .live_data import check_connectivity
+from .live_data import FyersLiveClient, check_connectivity
 from .policy import APPROVED_POLICY
 from .replay import replay_index_prices
 from .runtime import TradingRuntime
+from .schedule import market_phase
 from .strategies import default_strategies
 from .validation import qualify_strategy_stage_a
 
@@ -32,12 +36,23 @@ STATIC_HTML = Path(__file__).with_name("static") / "index.html"
 class DashboardState:
     """Thread-safe container linking TradingRuntime, archive data, and research snapshots."""
 
-    def __init__(self, runtime: TradingRuntime, *, archive_root: Path = Path("var/history")):
+    def __init__(
+        self,
+        runtime: TradingRuntime,
+        *,
+        archive_root: Path = Path("var/history"),
+        connectivity_ttl_seconds: int = 45,
+        auto_clients: bool = False,
+    ):
         self.runtime = runtime
         self.archive_root = archive_root
         self.lock = threading.Lock()
         self.last_discovery: dict | None = None
         self.last_qualifications: dict[str, dict] = {}
+        self.connectivity_ttl_seconds = connectivity_ttl_seconds
+        self.auto_clients = auto_clients
+        self._injected_fyers_sdk = bool(runtime.fyers is not None and runtime.fyers._sdk is not None)
+        self.last_connectivity: dict | None = None
 
     def _load_archived_bars(self) -> tuple[list, list]:
         audit = coverage(self.archive_root)
@@ -79,18 +94,58 @@ class DashboardState:
             self.last_qualifications = quals
         return {"status": "OK", "discovery": self.last_discovery, "qualifications": quals}
 
+    def _connectivity_clients(self) -> tuple[FyersLiveClient | None, Any]:
+        fyers = self.runtime.fyers
+        mb = self.runtime.exec_mgr.client if self.runtime.exec_mgr else None
+        if self.auto_clients:
+            if not self._injected_fyers_sdk:
+                fyers = FyersLiveClient(snapshot_dir=self.runtime.var_root / "live")
+                self.runtime.fyers = fyers
+            if mb is None and os.environ.get("MEGABULL_API_KEY", "").strip():
+                try:
+                    mb = MegaBullClient()
+                except MegaBullExecutionError:
+                    mb = None
+        return fyers, mb
+
+    def refresh_connectivity(self, *, reload_env: bool = True) -> dict:
+        if reload_env and self.auto_clients:
+            load_project_env(reload_if_changed=True)
+        fyers, mb = self._connectivity_clients()
+        conn = check_connectivity(fyers, mb)
+        with self.lock:
+            self.last_connectivity = conn
+        return conn
+
+    def _current_connectivity(self) -> dict:
+        with self.lock:
+            cached = self.last_connectivity
+        if cached is not None:
+            return cached
+        return self.refresh_connectivity(reload_env=False)
+
     def overview(self) -> dict:
+        conn = self._current_connectivity()
+        now = datetime.now(timezone.utc)
+        mkt = market_phase(now)
         with self.lock:
             rt = self.runtime.state.to_dict()
-            conn = check_connectivity(self.runtime.fyers, self.runtime.exec_mgr.client if self.runtime.exec_mgr else None)
+            session_active = (
+                not rt["paused"]
+                and not rt["emergency_stop"]
+                and not rt["crash_uncertain"]
+                and rt["last_phase"] in ("open", "late_session")
+            )
             return {
                 "application": "Trading-Algorithm Autonomous Options System",
                 "mode": rt["mode"],
+                "session_active": session_active,
                 "paused": rt["paused"],
                 "emergency_stop": rt["emergency_stop"],
                 "crash_uncertain": rt["crash_uncertain"],
                 "last_phase": rt["last_phase"],
                 "last_heartbeat_utc": rt["last_heartbeat_utc"],
+                "market_status": mkt,
                 "connectivity": conn,
                 "policy": asdict(APPROVED_POLICY),
                 "warnings": rt["errors"],
@@ -166,7 +221,7 @@ class DashboardState:
     def data_centre(self) -> dict:
         audit = coverage(self.archive_root)
         disk = disk_health(self.runtime.var_root)
-        conn = check_connectivity(self.runtime.fyers, self.runtime.exec_mgr.client if self.runtime.exec_mgr else None)
+        conn = self._current_connectivity()
         return {
             "disk": disk,
             "connectivity": conn,
@@ -201,10 +256,14 @@ class DashboardState:
                 self.runtime.save_state()
             elif action == "run_research":
                 pass
+            elif action == "refresh_connectivity":
+                pass
             else:
                 raise ValueError(f"Unknown control action: {action}")
         if action == "run_research":
             return self.run_offline_research(allow_bsm_proxy=bool(payload.get("allow_bsm_proxy", True)))
+        if action == "refresh_connectivity":
+            return {"ok": True, "connectivity": self.refresh_connectivity(reload_env=True)}
         return {"ok": True, "state": self.runtime.state.to_dict()}
 
 
@@ -282,10 +341,44 @@ def serve_dashboard(
     open_browser: bool = True,
     archive_root: Path = Path("var/history"),
     var_root: Path = Path("var"),
+    connectivity_interval_seconds: int = 45,
 ) -> None:
-    rt = TradingRuntime(mode="shadow", var_root=var_root)
+    load_project_env(reload_if_changed=True)
+    fyers_client = FyersLiveClient(snapshot_dir=var_root / "live")
+    exec_mgr = None
+    if os.environ.get("MEGABULL_API_KEY", "").strip():
+        try:
+            exec_mgr = PaperExecutionManager(MegaBullClient())
+        except MegaBullExecutionError:
+            exec_mgr = None
+    rt = TradingRuntime(
+        mode="shadow",
+        fyers_client=fyers_client,
+        execution_manager=exec_mgr,
+        var_root=var_root,
+    )
     rt.detect_uncertain_restart()
-    state = DashboardState(rt, archive_root=archive_root)
+    state = DashboardState(
+        rt,
+        archive_root=archive_root,
+        connectivity_ttl_seconds=connectivity_interval_seconds,
+        auto_clients=True,
+    )
+    # Run an immediate verified startup connectivity check before serving.
+    state.refresh_connectivity(reload_env=False)
+
+    stop_event = threading.Event()
+
+    def _periodic_connectivity() -> None:
+        while not stop_event.wait(max(10, connectivity_interval_seconds)):
+            try:
+                state.refresh_connectivity(reload_env=True)
+            except Exception:
+                continue
+
+    monitor = threading.Thread(target=_periodic_connectivity, daemon=True)
+    monitor.start()
+
     server = create_server(state, host=host, port=port)
     url = f"http://{host}:{server.server_address[1]}/"
     print(f"Dashboard running at {url}")
@@ -296,4 +389,5 @@ def serve_dashboard(
     except KeyboardInterrupt:
         pass
     finally:
+        stop_event.set()
         server.server_close()

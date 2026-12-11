@@ -15,10 +15,18 @@ from typing import Any, Callable, Sequence
 
 from .archive import digest
 from .history import IST, SYMBOLS
+from .schedule import market_phase
+
+
+EXPIRED_FYERS_CODES = (-8, -15, -16, -17)
 
 
 class LiveDataError(ValueError):
     """Sanitized live market data or connectivity error."""
+
+    def __init__(self, message: str, *, code: int | None = None):
+        super().__init__(message)
+        self.code = code
 
 
 class RateLimiter:
@@ -121,7 +129,7 @@ class FyersLiveClient:
         if not isinstance(resp, dict) or resp.get("s") != "ok":
             self.consecutive_errors += 1
             code = resp.get("code") if isinstance(resp, dict) else None
-            raise LiveDataError(f"FYERS {label} rejected (code={code})")
+            raise LiveDataError(f"FYERS {label} rejected (code={code})", code=code if isinstance(code, int) else None)
         self.consecutive_errors = 0
         self.last_success_utc = datetime.now(timezone.utc)
         if self.snapshot_dir is not None:
@@ -146,9 +154,19 @@ class FyersLiveClient:
         return key
 
     def verify_connection(self) -> dict:
-        client = self._client()
-        prof = self._invoke("profile", client.get_profile)
-        return {"connected": True, "fy_id": prof.get("data", {}).get("fy_id"), "checked_utc": datetime.now(timezone.utc).isoformat()}
+        """Verify FYERS connectivity and token validity with a read-only market data request."""
+        symbol = SYMBOLS["NIFTY"]
+        quotes = self.get_quotes([symbol])
+        row = quotes.get(symbol)
+        if not row or row.get("ltp") is None:
+            raise LiveDataError("FYERS market data check returned no NIFTY quote")
+        return {
+            "connected": True,
+            "verified_via": "quotes",
+            "symbol": symbol,
+            "ltp": row.get("ltp"),
+            "checked_utc": datetime.now(timezone.utc).isoformat(),
+        }
 
     def get_quotes(self, symbols: Sequence[str]) -> dict[str, dict]:
         if not symbols or len(symbols) > 50:
@@ -244,28 +262,86 @@ class FyersLiveClient:
 def check_connectivity(
     fyers_client: FyersLiveClient | None = None,
     megabull_client: Any = None,
+    *,
+    now: datetime | None = None,
 ) -> dict:
-    """Check FYERS and MegaBull connectivity independently without altering trading state."""
-    fyers_status = {"configured": False, "connected": False, "error": "credentials_missing"}
+    """Check FYERS and MegaBull connectivity independently without submitting orders."""
+    checked_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    mkt = market_phase(checked_at)
+
+    fyers_status = {
+        "configured": False,
+        "connected": False,
+        "status": "missing_credentials",
+        "token_expired": False,
+        "error": "FYERS_APP_ID and FYERS_ACCESS_TOKEN not configured",
+    }
     if fyers_client is not None and fyers_client.has_credentials:
         fyers_status["configured"] = True
         try:
             info = fyers_client.verify_connection()
-            fyers_status.update(connected=True, error=None, fy_id=info.get("fy_id"))
+            fyers_status.update(
+                connected=True,
+                status="connected",
+                token_expired=False,
+                error=None,
+                verified_via=info.get("verified_via"),
+                symbol=info.get("symbol"),
+                ltp=info.get("ltp"),
+            )
         except LiveDataError as exc:
-            fyers_status["error"] = str(exc)
+            code = getattr(exc, "code", None)
+            if code in EXPIRED_FYERS_CODES:
+                fyers_status.update(
+                    status="token_expired",
+                    token_expired=True,
+                    error=f"FYERS token expired or invalid (code={code}). Re-authenticate with Connect-Fyers.ps1.",
+                )
+            elif code == -403:
+                fyers_status.update(
+                    status="permission_denied",
+                    error="FYERS market-data permission denied (code=-403).",
+                )
+            else:
+                fyers_status.update(status="unreachable", error=str(exc))
 
-    mb_status = {"configured": False, "connected": False, "error": "credentials_missing"}
+    mb_status = {
+        "configured": False,
+        "connected": False,
+        "status": "missing_credentials",
+        "error": "MEGABULL_API_KEY not configured",
+    }
     if megabull_client is not None:
         mb_status["configured"] = True
         try:
-            megabull_client.get_user()
-            mb_status.update(connected=True, error=None)
+            orders = megabull_client.get_orders()
+            positions = megabull_client.get_positions()
+            if not isinstance(orders, dict) or not isinstance(positions, list):
+                mb_status.update(status="unrecognized_response", error="MegaBull read-only response format unrecognized")
+            else:
+                mb_status.update(
+                    connected=True,
+                    status="connected",
+                    error=None,
+                    verified_via="readonly_orders_and_positions",
+                    open_orders=len(orders.get("open", [])),
+                    positions=len(positions),
+                )
         except Exception as exc:
-            mb_status["error"] = str(exc)
+            http_status = getattr(exc, "http_status", None)
+            if http_status in (401, 402, 403):
+                mb_status.update(status="auth_failed", error=f"MegaBull authentication or account check failed (HTTP {http_status})")
+            else:
+                mb_status.update(status="unreachable", error=str(exc))
 
     return {
-        "checked_utc": datetime.now(timezone.utc).isoformat(),
+        "checked_utc": checked_at.isoformat(),
+        "market_status": {
+            "phase": mkt["phase"],
+            "is_trading_day": mkt["is_trading_day"],
+            "reason": mkt["reason"],
+            "entries_window_open": mkt["entries_window_open"],
+        },
         "fyers": fyers_status,
         "megabull": mb_status,
         "ready_for_shadow": fyers_status["connected"],

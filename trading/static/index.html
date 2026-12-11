@@ -61,10 +61,13 @@
 <main>
   <section id="sec-overview" class="section active">
     <div class="grid">
-      <div class="card"><h3>Operating Mode</h3><div class="metric" id="ov-mode">-</div></div>
-      <div class="card"><h3>FYERS Connection</h3><div class="metric" id="ov-fyers">-</div></div>
-      <div class="card"><h3>MegaBull Connection</h3><div class="metric" id="ov-mb">-</div></div>
-      <div class="card"><h3>Capital Baseline</h3><div class="metric" id="ov-cap">₹50,000</div></div>
+      <div class="card"><h3>Operating Mode &amp; Session</h3><div class="metric" id="ov-mode">-</div><div id="ov-session" style="color:var(--muted);font-size:12px;margin-top:6px;">-</div></div>
+      <div class="card"><h3>FYERS Market Data API</h3><div class="metric" id="ov-fyers">-</div><div id="ov-fyers-detail" style="color:var(--muted);font-size:12px;margin-top:6px;">-</div></div>
+      <div class="card"><h3>MegaBull Paper API</h3><div class="metric" id="ov-mb">-</div><div id="ov-mb-detail" style="color:var(--muted);font-size:12px;margin-top:6px;">-</div></div>
+      <div class="card"><h3>Market Status &amp; Capital</h3><div class="metric" id="ov-market">-</div><div id="ov-cap" style="color:var(--muted);font-size:12px;margin-top:6px;">Capital Baseline: ₹50,000</div></div>
+    </div>
+    <div class="controls-bar" style="margin-bottom:14px;">
+      <button class="btn primary" onclick="sendControl('refresh_connectivity', {})">Re-check Provider Connectivity</button>
     </div>
     <div class="card"><h3>Approved Risk Policy &amp; Runtime Status</h3><pre id="ov-json">Loading...</pre></div>
   </section>
@@ -161,11 +164,28 @@ async function refreshAll() {
       getJson('/api/data-centre'), getJson('/api/audit')
     ]);
     document.getElementById('hdr-mode').textContent = 'MODE: ' + (ov.mode || 'unknown').toUpperCase();
-    const st = ov.emergency_stop ? 'EMERGENCY STOP' : ov.crash_uncertain ? 'UNCERTAIN' : ov.paused ? 'PAUSED' : 'ACTIVE';
+    const st = ov.emergency_stop ? 'EMERGENCY STOP' : ov.crash_uncertain ? 'UNCERTAIN' : ov.paused ? 'PAUSED' : (ov.session_active ? 'SESSION ACTIVE' : 'IDLE / STANDBY');
     document.getElementById('hdr-status').textContent = 'STATUS: ' + st;
     document.getElementById('ov-mode').textContent = (ov.mode || '-').toUpperCase();
-    document.getElementById('ov-fyers').textContent = ov.connectivity?.fyers?.connected ? 'CONNECTED' : 'OFFLINE';
-    document.getElementById('ov-mb').textContent = ov.connectivity?.megabull?.connected ? 'CONNECTED' : 'OFFLINE';
+    document.getElementById('ov-session').textContent = ov.session_active ? 'Trading session active' : 'Trading session inactive (phase: ' + (ov.last_phase || 'idle') + ')';
+
+    const fy = ov.connectivity?.fyers || {};
+    const fyLabels = {connected: 'CONNECTED', token_expired: 'TOKEN EXPIRED', permission_denied: 'PERMISSION DENIED', missing_credentials: 'NO CREDENTIALS', unreachable: 'UNREACHABLE'};
+    const fyEl = document.getElementById('ov-fyers');
+    fyEl.textContent = fy.connected ? 'CONNECTED' : (fyLabels[fy.status] || 'OFFLINE');
+    fyEl.style.color = fy.connected ? 'var(--good)' : (fy.token_expired ? 'var(--warn)' : 'var(--bad)');
+    document.getElementById('ov-fyers-detail').textContent = fy.connected ? ('Verified via ' + (fy.verified_via || 'quotes') + ' (' + (fy.symbol || 'NIFTY') + ')') : (fy.error || 'Not verified');
+
+    const mb = ov.connectivity?.megabull || {};
+    const mbLabels = {connected: 'CONNECTED', auth_failed: 'AUTH FAILED', missing_credentials: 'NO CREDENTIALS', unreachable: 'UNREACHABLE'};
+    const mbEl = document.getElementById('ov-mb');
+    mbEl.textContent = mb.connected ? 'CONNECTED' : (mbLabels[mb.status] || 'OFFLINE');
+    mbEl.style.color = mb.connected ? 'var(--good)' : 'var(--bad)';
+    document.getElementById('ov-mb-detail').textContent = mb.connected ? ('Verified via ' + (mb.verified_via || 'read-only API')) : (mb.error || 'Not verified');
+
+    const mkt = ov.market_status || {};
+    document.getElementById('ov-market').textContent = (mkt.phase || 'unknown').replace(/_/g, ' ').toUpperCase();
+    document.getElementById('ov-cap').textContent = (mkt.reason || '') + ' · Capital ₹' + (ov.policy?.starting_capital_inr || 50000);
     document.getElementById('ov-json').textContent = JSON.stringify(ov, null, 2);
     document.getElementById('int-json').textContent = JSON.stringify(intel, null, 2);
     document.getElementById('str-json').textContent = JSON.stringify(str, null, 2);

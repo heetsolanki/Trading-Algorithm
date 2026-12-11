@@ -93,6 +93,8 @@ function Invoke-FyersJson([Net.Http.HttpClient] $Client, [Net.Http.HttpRequestMe
 
 function Connect-Fyers {
     $ErrorActionPreference = 'Stop'
+    . "$PSScriptRoot\Import-DotEnv.ps1"
+    Import-ProjectDotEnv
     $step = 'local inputs'
     $statusPath = $null
     try {
