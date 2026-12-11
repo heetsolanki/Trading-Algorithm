@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import tempfile
+import time
 from collections import defaultdict
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -66,6 +67,19 @@ def publish_projection(folder: Path, filename: str, expected: pa.Table):
     return dict(parquet_sha256=parquet_hash, path=str(path), rows=stored.num_rows, raw_parquet_match=True)
 
 
+def _publish_index_capture(stage, destination):
+    # Windows can briefly deny a directory rename after all capture files have closed.
+    for delay in (0.05, 0.1, 0.2):
+        try:
+            stage.rename(destination)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32, 33):
+                raise
+            time.sleep(delay)
+    stage.rename(destination)
+
+
 def save_capture(root: Path, query: HistoryRequest, body: bytes) -> dict:
     received = datetime.now(timezone.utc).isoformat()
     root.mkdir(parents=True, exist_ok=True)
@@ -104,7 +118,7 @@ def save_capture(root: Path, query: HistoryRequest, body: bytes) -> dict:
     manifest = json.dumps(meta, sort_keys=True, indent=2).encode()
     version = digest(manifest)
     _write(stage / "manifest.json", manifest)
-    stage.rename(root / version)
+    _publish_index_capture(stage, root / version)
     return {"capture_id": version, **meta}
 
 

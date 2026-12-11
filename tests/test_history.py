@@ -92,6 +92,41 @@ class ArchiveTests(unittest.TestCase):
     def capture(self, payload):
         return save_capture(self.root, QUERY, payload)
 
+    def test_windows_rename_retry_publishes_the_same_completed_receipt(self):
+        original = Path.rename
+        calls = []
+        def locked_once(stage, destination):
+            calls.append((stage, destination))
+            if len(calls) == 1:
+                error = PermissionError("temporary denial")
+                error.winerror = 5
+                raise error
+            return original(stage, destination)
+        with patch.object(Path, "rename", locked_once), patch("trading.archive.time.sleep") as wait:
+            capture = self.capture(body(ROW))
+        self.assertEqual(calls, [calls[0], calls[0]])
+        wait.assert_called_once()
+        folder = self.root / capture["capture_id"]
+        self.assertEqual(list(self.root.iterdir()), [folder])
+        self.assertEqual((folder / "response.bin").read_bytes(), body(ROW))
+        self.assertEqual(coverage(self.root)["sessions"][0]["quality"], "observed")
+
+    def test_persistent_rename_failure_preserves_staged_bytes(self):
+        for code, expected_calls in [(32, 4), (33, 4), (None, 1)]:
+            error = PermissionError("rename denied")
+            error.winerror = code
+            with self.subTest(code=code), patch.object(Path, "rename", side_effect=error) as rename, \
+                    patch("trading.archive.time.sleep") as wait, self.assertRaises(PermissionError):
+                self.capture(body(ROW))
+            self.assertEqual(rename.call_count, expected_calls)
+            self.assertEqual(wait.call_count, expected_calls-1)
+        pending = list(self.root.iterdir())
+        self.assertEqual(len(pending), 3)
+        for folder in pending:
+            self.assertTrue(folder.name.startswith(".pending-"))
+            self.assertEqual((folder / "response.bin").read_bytes(), body(ROW))
+            self.assertTrue((folder / "manifest.json").is_file())
+
     def test_parallel_retries_preserve_receipts_and_count_once(self):
         with ThreadPoolExecutor(max_workers=3) as pool:
             results = list(pool.map(self.capture, [body(ROW)] * 3))
