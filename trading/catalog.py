@@ -248,14 +248,56 @@ def record_strategy_experiment(report, *, attempt_id=None):
     )
 
 
+def _research_inventory(specifications, reports, attempts):
+    """Count recorded specifications independently of retries and repeated result digests."""
+    results = defaultdict(list)
+    states = {key: dict(started=0, failed=0, completed=0) for key in specifications}
+    completions = defaultdict(list)
+    for report, key in reports.items():
+        results[key].append(report)
+    for attempt in attempts:
+        key = attempt["specification_sha256"]
+        states[key][attempt["state"]] += 1
+        if attempt["state"] == "completed":
+            completions[key].append(attempt["experiment_sha256"])
+
+    by_rows = defaultdict(list)
+    shared_replays = defaultdict(list)
+    for key, spec in sorted(specifications.items()):
+        rows_key = spec.get("research_rows_sha256")
+        if not isinstance(rows_key, str) or not re.fullmatch(r"[0-9a-f]{64}", rows_key):
+            rows_key = None
+        by_rows[rows_key].append(dict(candidate=spec["experiment"], specification_sha256=key,
+                                      recorded_attempts=states[key], report_digests=sorted(results[key]),
+                                      repeated_completions=len(completions[key]) - len(set(completions[key]))))
+        sessions = spec.get("sessions")
+        if not isinstance(sessions, dict):
+            continue
+        for day, replay in sessions.items():
+            if isinstance(replay, str) and re.fullmatch(r"[0-9a-f]{64}", replay):
+                shared_replays[day, replay].append(key)
+
+    return dict(by_research_rows=[dict(research_rows_sha256=key, distinct_specifications=len(variants), versions=variants)
+                                  for key, variants in sorted(by_rows.items(), key=lambda item: item[0] or "")],
+                shared_session_replays=[dict(session=day, replay_id=pin, specifications=keys)
+                                        for (day, pin), keys in sorted(shared_replays.items()) if len(keys) > 1])
+
+
 def experiment_attempt_history():
     with database() as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         _schema(conn, install=False)
         version, = conn.execute("SELECT max(version) FROM trading_audit.migration").fetchone()
-        reports = set()
+        reports, specifications = {}, {}
         if version >= 4:
-            reports = {key for key, in conn.execute("SELECT experiment_sha256 FROM trading_audit.strategy_experiment")}
+            for key, report in conn.execute("SELECT experiment_sha256,report FROM trading_audit.strategy_experiment"):
+                if json_digest(report) != key:
+                    raise ValueError("Stored experiment digest mismatch")
+                _validate_strategy_experiment(report)
+                spec_key = report["specification_sha256"]
+                specifications[spec_key] = report["specification"]
+                reports[key] = spec_key
+        unlinked = set(reports)
         attempts = []
         if version >= 7:
             for attempt, spec_key, spec, started, finished, outcome, phase, report in conn.execute("""
@@ -263,11 +305,16 @@ def experiment_attempt_history():
                            failure_phase,experiment_sha256 FROM trading_audit.experiment_attempt ORDER BY attempt_id"""):
                 if json_digest(spec) != spec_key:
                     raise ValueError("Recorded attempt specification digest mismatch")
+                if report is not None and reports.get(report) != spec_key:
+                    raise ValueError("Completed attempt refers to a different specification")
+                specifications[spec_key] = spec
                 attempts.append(dict(attempt_id=attempt, candidate=spec["experiment"], specification_sha256=spec_key,
                                      started_at=started.isoformat(), finished_at=finished.isoformat() if finished else None,
                                      state=outcome or "started", failure_phase=phase, experiment_sha256=report))
-                reports.discard(report)
-    return dict(attempts=attempts, reports_without_linked_attempt=sorted(reports), decision="NO TRADE", entries_enabled=False)
+                unlinked.discard(report)
+    return dict(attempts=attempts, reports_without_linked_attempt=sorted(unlinked),
+                research_inventory=_research_inventory(specifications, reports, attempts),
+                decision="NO TRADE", entries_enabled=False)
 
 
 def read_strategy_experiment(experiment_sha256):

@@ -229,6 +229,43 @@ class PostgresCatalogTests(unittest.TestCase):
                 catalog.start_experiment_attempt(dict(spec, sessions={day: "b" * 64}))
             self.assertEqual(len(catalog.experiment_attempt_history()["attempts"]), 1)
 
+    def test_inventory_includes_legacy_failed_and_repeated_versions_and_shared_replays(self):
+        _, report = self.holdout_fixture()
+        spec = report["specification"]
+        original = report["specification_sha256"]
+        for _ in range(2):
+            attempt = catalog.start_experiment_attempt(spec)
+            catalog.record_strategy_experiment(report, attempt_id=attempt)
+        legacy_plan, legacy = self.holdout_fixture("legacy_variant")
+        changed = dict(spec, experiment="uncompleted_variant", research_rows_sha256="3"*64)
+        failed = catalog.start_experiment_attempt(changed)
+        catalog.fail_experiment_attempt(failed, "evaluation")
+        unknown = dict(spec, experiment="untagged_attempt")
+        del unknown["research_rows_sha256"]
+        catalog.start_experiment_attempt(unknown)
+        history = self.command("experiment-attempts")
+        self.assertEqual(history["reports_without_linked_attempt"], legacy_plan["experiments"])
+        inventory = history["research_inventory"]
+        missing, same, different = inventory["by_research_rows"]
+        self.assertIsNone(missing["research_rows_sha256"])
+        self.assertEqual(missing["versions"][0]["recorded_attempts"]["started"], 1)
+        self.assertEqual((same["research_rows_sha256"], same["distinct_specifications"]), ("2"*64, 2))
+        versions = {v["specification_sha256"]: v for v in same["versions"]}
+        self.assertEqual(versions[original]["repeated_completions"], 1)
+        self.assertEqual(versions[original]["report_digests"], [json_digest(report)])
+        self.assertEqual(versions[original]["recorded_attempts"], dict(started=0, failed=0, completed=2))
+        self.assertEqual(versions[legacy["specification_sha256"]]["recorded_attempts"], dict(started=0, failed=0, completed=0))
+        self.assertEqual(different["versions"][0]["recorded_attempts"]["failed"], 1)
+        self.assertEqual(different["versions"][0]["report_digests"], [])
+        shared, = inventory["shared_session_replays"]
+        self.assertEqual(shared["specifications"], sorted([original, legacy["specification_sha256"],
+                                                          json_digest(changed), json_digest(unknown)]))
+        with catalog.database() as conn:
+            conn.execute("UPDATE trading_audit.experiment_attempt SET experiment_sha256=%s WHERE attempt_id=%s",
+                         (legacy_plan["experiments"][0], attempt))
+        with self.assertRaisesRegex(ValueError, "different specification"):
+            catalog.experiment_attempt_history()
+
     def test_failed_holdout_and_interrupted_reader_are_consumed(self):
         for index, failure in enumerate((ValueError, KeyboardInterrupt, ValueError)):
             plan, _ = self.holdout_fixture("failure_" + str(index))

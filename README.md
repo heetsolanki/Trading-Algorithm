@@ -377,6 +377,8 @@ On a writable local connection, `index-experiment --record` saves the exact spec
 
 Use `experiment-attempts` on a read-only connection to see the recorded history and reports without a linked attempt. Earlier reports retain their original identity. Runs without `--record` are read-only reproductions and do not enter this inventory. Attempt counts alone cannot establish the number of independent hypotheses tested.
 
+The `research_inventory` section groups candidate versions by their declared research-row digest. Each version lists started, failed and completed attempts, distinct report digests, and the number of completed attempts that reproduced an already linked result. Missing row digests appear in a separate group. The shared-session list shows which specifications cite the same dated replay, including versions that derive different rows from that replay. These counts describe recorded research exposure. Unrecorded trials, statistical independence and the effective number of tests require separate evidence.
+
 ### Reproduce the parameter-sensitivity fixture
 
 Run `index-sensitivity-fixture --plan` to inspect the frozen thresholds and fixture digest. Run `index-sensitivity-fixture` to score the full family offline. Both are subcommands of `.\.venv\Scripts\python.exe -m trading`. The scorer reads the versioned software fixture in `tests/fixtures`. It requires no archive or database connection.

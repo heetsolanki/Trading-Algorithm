@@ -1,6 +1,16 @@
 # Development status
 
-**11 December 2026 · Stage 1 development · Parameter sensitivity and volatility-regime scoring verified on software fixtures · Entries disabled**
+**11 December 2026 · Stage 1 development · Research exposure inventory verified · Entries disabled**
+
+### Candidate versions and research exposure, 11 December 2026
+
+The read-only `experiment-attempts` inventory groups recorded candidate versions by declared research-row digest and identifies shared dated replay IDs across versions. It lists failed and unfinished attempts, reports with no attempt, and completions that reproduced the same report. A missing row digest is visible as unknown. The inventory checks report integrity and that each completed attempt links to its own specification.
+
+The owner catalog contains one recorded version of `index_return_sign_v1` on the March research rows and one report predating attempt tracking. It has zero recorded attempts and zero final holdout declarations. The sensitivity and regime fixtures did not add market experiments. Recorded versions alone cannot establish how many independent hypotheses were tried or whether unrecorded trials occurred.
+
+During verification, Windows again denied a directory rename in a temporary index-capture test. Index capture now retries only publication of the same finished receipt for Windows access-denied and sharing/lock errors, with at most three waits totaling 350 milliseconds. Continued denial leaves the staged bytes and manifest intact and raises the error. The identity of the process responsible for the observed denial is unknown.
+
+All 157 distinct tests passed across 143 standard/PostgreSQL tests and 14 read-only March archive checks. The 19 history tests also passed separately, including temporary denial, persistent denial and unrelated permission errors. The environment passed `pip check`.
 
 ### Forecast errors by anchor-time volatility, 11 December 2026
 
@@ -150,7 +160,7 @@ The 8 December directive gives priority to an integrated offline decision workfl
 | 1–2 · Data capabilities and offline decisions | The registered index research candidate now runs against completed bars and produces a timestamped decision with field restrictions, model and replay versions, risk outcome and an optional PostgreSQL receipt. |
 | 3 · Central risk and portfolio | Transactional reconciliation, whole-lot risk checks, reservations, loss stops and March session-close exposure review are software-tested. The installed ledger has no account evidence. Actual exit scheduling/execution, broker cutoffs, operator recovery and strategy suspension remain open. |
 | 4 · MegaBull feasibility | Read-only order/position capture and offline verification are software-tested. The first authenticated receipt is outstanding. Verify it offline and check identity, completeness, allocation, prices and costs before populating the ledger. Zero verified paper executions. |
-| 5–6 · Discovery, qualification and analytics | Chronological scoring, attempt accounting, parameter sensitivity and volatility-regime evaluation are fixture-tested. Next, account for distinct candidate versions tested on the same development evidence, including failed attempts and reproducible reruns, as required for multiple-testing and selection-bias controls. Genuine holdout allocation and statistical qualification remain deferred. |
+| 5–6 · Discovery, qualification and analytics | Parameter sensitivity and volatility-regime evaluation are fixture-tested. The read-only inventory now accounts for distinct recorded specifications, shared replays and retries. Next, bind a predeclared comparison protocol to a candidate family and test it on fixtures. Keep indices observed on the same session together, retain both reference comparisons and surface insufficient independent evidence. Genuine holdout allocation and statistical qualification remain deferred. |
 | 7–9 · Integration, operations and acceptance | Scheduling, execution isolation, dashboard, Windows launch/recovery and full Stage 1 integration and acceptance remain open. |
 
 **Deferred evidence**
