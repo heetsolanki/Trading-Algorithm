@@ -5,15 +5,17 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
+from statistics import stdev
 from unittest.mock import patch
 
 from trading.__main__ import main
 from trading.archive import json_digest
 from trading.catalog import _validate_strategy_experiment
 from trading.history import IST
-from trading.index_sensitivity import FIXTURE_PATH, score_sensitivity_fixture, sensitivity_plan
+from trading.index_sensitivity import FIXTURE_PATH, _fixture_timeline, _volatility_at_anchors, score_sensitivity_fixture, sensitivity_plan
 
 
 class SensitivityTests(unittest.TestCase):
@@ -97,3 +99,67 @@ class SensitivityTests(unittest.TestCase):
                         actual.append({k: str(v) for k, v in row.items()})
         with FIXTURE_PATH.with_name("index_sensitivity_scores_v1.csv").open(newline="", encoding="utf-8") as f:
             self.assertEqual(actual, list(csv.DictReader(f)))
+
+    def test_regime_labels_use_only_completed_same_session_closes(self):
+        timeline = _fixture_timeline(sensitivity_plan())
+        actual = _volatility_at_anchors(timeline, 15)
+        closes = json.loads(FIXTURE_PATH.read_bytes())["closes"]
+        for day, indices in closes.items():
+            opening = datetime.fromisoformat(day + "T09:15:00").replace(tzinfo=IST).astimezone(timezone.utc)
+            for symbol, prices in indices.items():
+                returns = [round(Decimal(b-a)/a, 12) for a, b in zip(prices, prices[1:])]
+                for j in range(len(prices)):
+                    key = (day, symbol, (opening + timedelta(minutes=j+1)).isoformat())
+                    expected = "INSUFFICIENT DATA"
+                    if j >= 30:
+                        before = round(stdev(returns[j-30:j-15]), 12)
+                        after = round(stdev(returns[j-15:j]), 12)
+                        expected = "expanding" if after > before else "contracting" if after < before else "unchanged"
+                    self.assertEqual(actual[key], expected)
+        prefix = dict(timeline, events=timeline["events"][:-124])
+        visible = _volatility_at_anchors(prefix, 15)
+        self.assertEqual(visible, {k: v for k, v in actual.items() if k[2] <= prefix["events"][-1]["available_at_utc"]})
+
+    def test_regime_report_reconciles_to_original_forecasts_and_sampling(self):
+        parent = score_sensitivity_fixture()
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(main(["index-sensitivity-fixture", "--by-regime"]), 0)
+        report = json.loads(out.getvalue())
+        self.assertEqual(report.pop("report_sha256"), json_digest(report))
+        self.assertEqual(report["family_report_sha256"], parent["report_sha256"])
+        self.assertFalse(report["entries_enabled"])
+        closes = json.loads(FIXTURE_PATH.read_bytes())["closes"]
+        labels = _volatility_at_anchors(_fixture_timeline(sensitivity_plan()), 15)
+        rows = {(v["minimum_group_rows"], f["evaluation"], s, mode): scoring for v in parent["variants"]
+                for f in v["folds"] for s, scoring in f["symbols"].items() for mode in ("all_rows", "non_overlapping")}
+        for comparison in report["comparisons"]:
+            key = tuple(comparison[k] for k in ("minimum_group_rows", "session", "symbol", "sampling"))
+            _, day, symbol, sampling = key
+            fitted = rows.pop(key)
+            original = fitted[sampling]
+            regimes = comparison["regimes"]
+            self.assertEqual(set(regimes), {"expanding", "contracting", "unchanged", "INSUFFICIENT DATA"})
+            buckets = {name: [] for name in regimes}
+            prices = closes[day][symbol]
+            opening = datetime.fromisoformat(day + "T09:15:00").replace(tzinfo=IST).astimezone(timezone.utc)
+            for j in range(15, len(prices)-60, 1 if sampling == "all_rows" else 60):
+                anchor = opening + timedelta(minutes=j+1)
+                sign = "positive" if prices[j] > prices[j-1] else "negative" if prices[j] < prices[j-1] else "zero"
+                forecast = fitted["groups"][sign]["forecast"]
+                buckets[labels[day, symbol, anchor.isoformat()]].append(
+                    [anchor.isoformat(), (anchor + timedelta(minutes=60)).isoformat(), forecast])
+            for name, predictions in buckets.items():
+                self.assertEqual(regimes[name]["predictions_sha256"], json_digest(predictions))
+            expected_warmup = min(15, original["scored_rows"]) if key[-1] == "all_rows" else 1
+            self.assertEqual(regimes["INSUFFICIENT DATA"]["scored_rows"], expected_warmup)
+            for field in ("scored_rows", "fallback_rows"):
+                self.assertEqual(sum(group[field] for group in regimes.values()), original[field])
+            for metric in ("feature_mae", "zero_mae", "prior_mean_mae"):
+                total = Decimal(0)
+                for score in regimes.values():
+                    if score["scored_rows"]:
+                        total += score["scored_rows"] * Decimal(score[metric])
+                    else:
+                        self.assertIsNone(score[metric])
+                self.assertLessEqual(abs(total / original["scored_rows"] - Decimal(original[metric])), Decimal("1e-12"))
+        self.assertFalse(rows)

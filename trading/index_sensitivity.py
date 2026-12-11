@@ -1,15 +1,20 @@
 """Parameter sensitivity for a predeclared family on a pinned software fixture."""
 
 import json
+from collections import defaultdict, deque
 from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal, localcontext
+from itertools import groupby
 from pathlib import Path
 
 from .archive import json_digest
 from .calendar import Session
 from .history import SYMBOLS, _unique_keys
-from .index_baseline import index_baseline
-from .index_experiment import experiment_plan, score_sign_folds
+from .index_baseline import index_baseline, non_overlapping_rows, reference_errors
+from .index_experiment import _score, experiment_plan, score_sign_folds
+from .index_features import CALCULATION, index_relationships, index_returns
 from .index_outcomes import index_research_rows
+from .offline_decision import market_regime
 
 
 PLAN_PATH = Path(__file__).with_name("data") / "index_sign_sensitivity_fixture_v1.json"
@@ -52,7 +57,70 @@ def _fixture_timeline(plan):
                 bar_minutes=1, as_of_utc=events[-1]["available_at_utc"], availability="modeled candle close")
 
 
-def score_sensitivity_fixture():
+def _volatility_at_anchors(timeline, window):
+    returns = index_returns(timeline)
+    relationships = index_relationships(returns, window)["rows"]
+    bars_by_close = groupby(returns["rows"], key=lambda row: row["available_at_utc"])
+    fields = {symbol: name.lower() + "_return_sd" for name, symbol in SYMBOLS.items()}
+    bars = {symbol: deque(maxlen=2 * window + 1) for symbol in fields}
+    pairs = deque(maxlen=window + 1)
+    previous_day = None
+    labels = {}
+    for (anchor, closed_bars), pair in zip(bars_by_close, relationships, strict=True):
+        if pair["available_at_utc"] != anchor:
+            raise ValueError("Regime observations disagree with the feature anchor")
+        day = pair["session"]
+        if day != previous_day:
+            pairs.clear()
+            for history in bars.values():
+                history.clear()
+            previous_day = day
+        pairs.append(pair)
+        for bar in closed_bars:
+            symbol = bar["symbol"]
+            bars[symbol].append(bar)
+            regime = market_regime(bars[symbol], pairs, fields[symbol], window)
+            labels[day, symbol, anchor] = regime.get("volatility", regime["status"])
+    return labels
+
+
+def _regime_scores(sample, labels, groups, mean, threshold):
+    buckets = {name: [] for name in ("expanding", "contracting", "unchanged", "INSUFFICIENT DATA")}
+    for row in sample:
+        label = labels[row["session"], row["symbol"], row["anchor_available_at_utc"]]
+        buckets[label].append(row)
+    scores = {}
+    for name, members in buckets.items():
+        errors = reference_errors([Decimal(r["realized_return"]) for r in members], mean)
+        scores[name] = _score(members, groups, errors, minimum_group_rows=threshold)
+    return scores
+
+
+def _regime_report(report, research, timeline, window):
+    labels = _volatility_at_anchors(timeline, window)
+    rows_by_series = defaultdict(list)
+    for row in research["rows"]:
+        rows_by_series[row["session"], row["symbol"]].append(row)
+    comparisons = []
+    with localcontext(CALCULATION):
+        for variant in report["variants"]:
+            threshold = variant["minimum_group_rows"]
+            for fold, ref in zip(variant["folds"], report["references"][1:], strict=True):
+                day = fold["evaluation"]
+                for symbol, fit in fold["symbols"].items():
+                    rows = rows_by_series[day, symbol]
+                    mean = ref["symbols"][symbol]["mean_forecast"]
+                    for sampling, sample in (("all_rows", rows), ("non_overlapping", non_overlapping_rows(rows))):
+                        scores = _regime_scores(sample, labels, fit["groups"], mean, threshold)
+                        comparisons.append(dict(minimum_group_rows=threshold, session=day, symbol=symbol,
+                                                sampling=sampling, regimes=scores))
+    result = dict(family_report_sha256=json_digest(report), method="adjacent completed same-session volatility windows",
+                  window_bars=window, comparisons=comparisons, evidence="SOFTWARE FIXTURE", decision="NO TRADE",
+                  entries_enabled=False)
+    return dict(result, report_sha256=json_digest(result))
+
+
+def score_sensitivity_fixture(*, by_regime=False):
     plan = sensitivity_plan()
     parent = experiment_plan()
     if parent["specification_sha256"] != plan["parent_specification_sha256"]:
@@ -71,4 +139,6 @@ def score_sensitivity_fixture():
     report = dict(plan=plan, plan_sha256=PLAN_SHA256, research_rows_sha256=research["rows_sha256"],
                   references=primary["folds"], non_overlapping_references=disjoint["folds"], variants=variants,
                   evidence="SOFTWARE FIXTURE", decision="NO TRADE", entries_enabled=False)
+    if by_regime:
+        return _regime_report(report, research, timeline, spec["window_bars"])
     return dict(report, report_sha256=json_digest(report))

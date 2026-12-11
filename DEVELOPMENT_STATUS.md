@@ -1,6 +1,16 @@
 # Development status
 
-**11 December 2026 · Stage 1 development · Parameter sensitivity verified on a predeclared software fixture · Entries disabled**
+**11 December 2026 · Stage 1 development · Parameter sensitivity and volatility-regime scoring verified on software fixtures · Entries disabled**
+
+### Forecast errors by anchor-time volatility, 11 December 2026
+
+The offline decision rule labels each fixture anchor using adjacent windows of 15 completed returns for the same index. The regime report keeps the original fitted forecasts, both references and both sampling schedules. Each of the 24 comparisons retains all four groups, including empty groups with null errors. Prefix replay reproduced every label visible at the cutoff. The independent checks also reproduced the prediction digests in each group and reconciled their errors with the family report.
+
+All eight eligible anchors per index in the first evaluation session lacked the 31 closes required to classify volatility. In the second, NIFTY had 35 expanding, 13 contracting and 15 warmup anchors. BANKNIFTY had 24 expanding, 24 contracting and 15 warmup anchors. Both had zero unchanged anchors. These are software-fixture counts. The regime report digest is `7482c7dac243de89fcc925e847d34c8a1f839040f553cebf273c96cc06aa3ab7`.
+
+The owner's read-only catalog showed zero holdout declarations. The ₹50,000 capital policy and `NO TRADE` decision still apply. FYERS volume and OI discrepancies, execution-quality evidence, and authenticated MegaBull reconciliation remain open.
+
+Verification passed all 154 distinct tests across 140 standard/PostgreSQL checks and 14 read-only archive regressions. The dependency check passed.
 
 ### Index return-sign parameter sensitivity, 11 December 2026
 
@@ -140,7 +150,7 @@ The 8 December directive gives priority to an integrated offline decision workfl
 | 1–2 · Data capabilities and offline decisions | The registered index research candidate now runs against completed bars and produces a timestamped decision with field restrictions, model and replay versions, risk outcome and an optional PostgreSQL receipt. |
 | 3 · Central risk and portfolio | Transactional reconciliation, whole-lot risk checks, reservations, loss stops and March session-close exposure review are software-tested. The installed ledger has no account evidence. Actual exit scheduling/execution, broker cutoffs, operator recovery and strategy suspension remain open. |
 | 4 · MegaBull feasibility | Read-only order/position capture and offline verification are software-tested. The first authenticated receipt is outstanding. Verify it offline and check identity, completeness, allocation, prices and costs before populating the ledger. Zero verified paper executions. |
-| 5–6 · Discovery, qualification and analytics | Chronological scoring, attempt accounting and bounded parameter sensitivity are fixture-tested. Next, evaluate the same frozen forecasts by the existing as-of volatility regime, preserving warmup rows and empty groups. Genuine holdout allocation remains deferred. |
+| 5–6 · Discovery, qualification and analytics | Chronological scoring, attempt accounting, parameter sensitivity and volatility-regime evaluation are fixture-tested. Next, account for distinct candidate versions tested on the same development evidence, including failed attempts and reproducible reruns, as required for multiple-testing and selection-bias controls. Genuine holdout allocation and statistical qualification remain deferred. |
 | 7–9 · Integration, operations and acceptance | Scheduling, execution isolation, dashboard, Windows launch/recovery and full Stage 1 integration and acceptance remain open. |
 
 **Deferred evidence**

@@ -383,6 +383,8 @@ Run `index-sensitivity-fixture --plan` to inspect the frozen thresholds and fixt
 
 The threshold is the number of earlier-session outcomes required for a return sign to use its own mean. Below it, the forecast uses that index's earlier-session mean. Threshold 1 reproduces the registered rule. Thresholds 3 and 5 vary only the sample requirement. The report retains every forecast group, fallback count, prediction digest and error against both references. The regression compares all 24 index, fold, threshold and sampling combinations to `tests/fixtures/index_sensitivity_scores_v1.csv`.
 
+Use `index-sensitivity-fixture --by-regime` to inspect those forecasts by the volatility visible at each anchor. The offline decision rule compares two adjacent 15-return windows for the same index and session. Groups are expanding, contracting, unchanged and insufficient history. Disjoint anchors are selected before grouping, so their original schedule is preserved. A group with zero outcomes has null errors. The result includes the digest of the original family report.
+
 ## Offline research decisions
 
 ### Inspect a candidate's qualification evidence
