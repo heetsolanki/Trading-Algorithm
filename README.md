@@ -387,6 +387,8 @@ The threshold is the number of earlier-session outcomes required for a return si
 
 Use `index-sensitivity-fixture --by-regime` to inspect those forecasts by the volatility visible at each anchor. The offline decision rule compares two adjacent 15-return windows for the same index and session. Groups are expanding, contracting, unchanged and insufficient history. Disjoint anchors are selected before grouping, so their original schedule is preserved. A group with zero outcomes has null errors. The result includes the digest of the original family report.
 
+Use `index-sensitivity-fixture --comparison-plan` to inspect the paired-session protocol without reading fixture closes. Use `--compare-sessions` to reproduce its comparisons. Each date pairs the two index errors with equal weight. Dates also receive equal weight. Negative candidate-minus-reference error favors the candidate on that comparison. The report keeps both references and sampling rules separate and labels the evidence insufficient for statistical qualification.
+
 ## Offline research decisions
 
 ### Inspect a candidate's qualification evidence

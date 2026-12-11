@@ -1,6 +1,27 @@
 # Development status
 
-**11 December 2026 · Stage 1 development · Research exposure inventory verified · Entries disabled**
+**11 December 2026 · Stage 1 development · Paired-session comparison verified on software fixtures · Entries disabled**
+
+### Overall progress estimate, 11 December 2026
+
+Estimated implementation and verification progress across the full project is **about 33%**, with **about 67% remaining**. This planning estimate gives equal weight to the 13 final acceptance criteria in section 29 of `PROJECT_REQUIREMENTS.md` and assigns partial credit for demonstrated work. The master plan provides no effort weights. The percentage measures coverage of deliverables and does not predict calendar time or trading performance.
+
+| Partial credit per criterion | Criteria and evidence |
+|---|---|
+| 75% each (2) | Historical data integration and risk-control testing. Pinned sessions reproduce from the archive and the risk ledger has regression coverage. Executable option data, broker reconciliation and verified exits remain open. |
+| 50% each (4) | Module implementation, integration/testing, backup/recovery and documentation. The offline workflow is integrated and documented, and replay receipts have a restore path. Full-system integration, recovery drills and handover remain open. |
+| 25% each (3) | MegaBull paper execution, backtesting and qualification. The read-only adapter, chronological scorer and qualification checks work on their supported inputs. Verified executions, cost-aware option backtests and independent strategy evidence remain open. |
+| 0% each (4) | Windows launcher, local dashboard, controlled market-session testing and independent operation. Their acceptance demonstrations are outstanding. |
+
+The partial credits total 4.25 out of 13. None of the six deployment stages has completed acceptance. The system remains in Stage 1 with the ₹50,000 baseline and trading entries disabled.
+
+### Paired-session candidate-family comparison
+
+Commit `2a115ff` fixed the protocol before running the new comparison on an already inspected software fixture. The protocol binds the family and its existing report digests. It preserves all three variants and both sampling rules. Each evaluation date contributes one paired NIFTY/BANKNIFTY difference against each reference. Both indices receive equal weight within a session, and the two sessions receive equal weight across dates regardless of row count. Missing or altered source results fail the digest check.
+
+The report digest is `1ae5fe966b4a61229bbae94d659ac9c82e0cb4b0d2dc79e34b49897939abf018`. The two fixture dates provide no independent market evidence. The report records an unknown independent-session count and `INSUFFICIENT INDEPENDENT EVIDENCE`. No candidate was selected.
+
+Verification passed 160 distinct tests across 146 standard/PostgreSQL checks and 14 read-only March archive regressions. Fraction arithmetic reproduced every session contrast and family mean from the retained scores. The dependency check passed, and the read-only catalog showed zero holdout declarations.
 
 ### Candidate versions and research exposure, 11 December 2026
 
@@ -160,7 +181,7 @@ The 8 December directive gives priority to an integrated offline decision workfl
 | 1–2 · Data capabilities and offline decisions | The registered index research candidate now runs against completed bars and produces a timestamped decision with field restrictions, model and replay versions, risk outcome and an optional PostgreSQL receipt. |
 | 3 · Central risk and portfolio | Transactional reconciliation, whole-lot risk checks, reservations, loss stops and March session-close exposure review are software-tested. The installed ledger has no account evidence. Actual exit scheduling/execution, broker cutoffs, operator recovery and strategy suspension remain open. |
 | 4 · MegaBull feasibility | Read-only order/position capture and offline verification are software-tested. The first authenticated receipt is outstanding. Verify it offline and check identity, completeness, allocation, prices and costs before populating the ledger. Zero verified paper executions. |
-| 5–6 · Discovery, qualification and analytics | Parameter sensitivity and volatility-regime evaluation are fixture-tested. The read-only inventory now accounts for distinct recorded specifications, shared replays and retries. Next, bind a predeclared comparison protocol to a candidate family and test it on fixtures. Keep indices observed on the same session together, retain both reference comparisons and surface insufficient independent evidence. Genuine holdout allocation and statistical qualification remain deferred. |
+| 5–6 · Discovery, qualification and analytics | Sensitivity, volatility-regime evaluation and paired-session comparison are fixture-tested. The next independent task under the cost-aware backtesting requirement is to connect dated contract and execution-cost evidence to the offline one-lot risk check. Exercise missing or future-dated quotes and charges before computing any option result. Genuine statistical qualification and holdout allocation remain deferred. |
 | 7–9 · Integration, operations and acceptance | Scheduling, execution isolation, dashboard, Windows launch/recovery and full Stage 1 integration and acceptance remain open. |
 
 **Deferred evidence**

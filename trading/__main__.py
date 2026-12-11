@@ -37,6 +37,8 @@ def main(argv=None):
     family_view = family.add_mutually_exclusive_group()
     family_view.add_argument("--plan", action="store_true", help="Show the frozen family without reading fixture closes")
     family_view.add_argument("--by-regime", action="store_true", help="Break down fixture errors by anchor-time volatility")
+    family_view.add_argument("--comparison-plan", action="store_true", help="Show the paired-session protocol without scoring")
+    family_view.add_argument("--compare-sessions", action="store_true", help="Compare all fixture candidates and references by session")
     commands.add_parser("experiment-attempts", help="List recorded development attempts and unlinked reports")
     commands.add_parser("holdout-status", help="Inspect final holdout declarations and use without accessing market data")
     declaration = commands.add_parser("declare-holdout", help="Register a frozen final holdout metadata manifest")
@@ -171,8 +173,14 @@ def main(argv=None):
             from .index_experiment import experiment_plan
             result = experiment_plan()
         elif args.command == "index-sensitivity-fixture":
+            from .index_comparison import compare_family_fixture, comparison_protocol
             from .index_sensitivity import score_sensitivity_fixture, sensitivity_plan
-            result = sensitivity_plan() if args.plan else score_sensitivity_fixture(by_regime=args.by_regime)
+            if args.comparison_plan:
+                result = comparison_protocol()
+            elif args.compare_sessions:
+                result = compare_family_fixture()
+            else:
+                result = sensitivity_plan() if args.plan else score_sensitivity_fixture(by_regime=args.by_regime)
 
         elif args.command == "index-experiment":
             from .index_experiment import run_experiment, run_recorded_experiment
