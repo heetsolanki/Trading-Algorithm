@@ -1,6 +1,16 @@
 # Development status
 
-**10 December 2026 · Stage 1 development · Registered candidate assessed · Entries disabled**
+**10 December 2026 · Stage 1 development · Final holdout controls tested with isolated fixtures · Entries disabled**
+
+### Final holdout isolation and access, 10 December 2026
+
+Migration 006 and the metadata-only declaration command freeze the candidate versions, their completed development experiments, one inclusive date interval, a sealed dataset digest, the metric, reference and acceptance rule. A group of candidates shares one declaration and one evaluation. The same candidate version cannot receive another final holdout. Development registration rejects reserved dates, and declarations reject inspected March dates, intersecting registered development dates and overlapping holdout intervals.
+
+The evaluator interface commits the access record before calling the loader, verifies the sealed bytes against the declaration, and stores the result only when every candidate is represented. An ordinary error leaves a failed record. Interruption can leave a started record. Both prevent another attempt. These checks govern the application workflow. Unrecorded inspection outside the application, completeness of a genuine dataset and the statistical adequacy of the proposed rule require separate evidence.
+
+The owner's read-only `holdout-status` returned zero declarations. Tests used metadata and sealed software fixtures in disposable databases. No genuine final holdout was selected, opened or scored. The existing candidate remains ineligible for paper entry.
+
+All 141 distinct tests passed across 127 standard/PostgreSQL tests and 14 protected development-archive checks. Tests covered both directions of date conflicts, concurrent claims, partial results, a changed dataset, interruption and a modified candidate report. The last case prevented the data loader from running. The environment passed `pip check`.
 
 ### Qualification evidence review, 10 December 2026
 
@@ -104,7 +114,7 @@ The 8 December directive gives priority to an integrated offline decision workfl
 | 1–2 · Data capabilities and offline decisions | The registered index research candidate now runs against completed bars and produces a timestamped decision with field restrictions, model and replay versions, risk outcome and an optional PostgreSQL receipt. |
 | 3 · Central risk and portfolio | Transactional reconciliation, whole-lot risk checks, reservations, loss stops and March session-close exposure review are software-tested. The installed ledger has no account evidence. Actual exit scheduling/execution, broker cutoffs, operator recovery and strategy suspension remain open. |
 | 4 · MegaBull feasibility | Read-only order/position capture and offline verification are software-tested. The first authenticated receipt is outstanding. Verify it offline and check identity, completeness, allocation, prices and costs before populating the ledger. Zero verified paper executions. |
-| 5–6 · Discovery, qualification and analytics | The registered return-sign candidate has a reproducible qualification assessment and persistent history. **Next independent task:** implement a predeclared holdout manifest that rejects overlap with inspected development sessions and records holdout use by candidate version. Verify isolation and repeat-use restrictions with test fixtures before assigning or opening any genuine holdout. |
+| 5–6 · Discovery, qualification and analytics | Holdout declarations and single-use access are fixture-tested. **Next independent task:** connect the frozen candidate and reference forecasts to a chronological fixture scorer. Verify instrument identity, session coverage, training cutoff and label maturity against the sealed input before recording the candidate and reference scores. Genuine holdout allocation remains deferred. |
 | 7–9 · Integration, operations and acceptance | Scheduling, execution isolation, dashboard, Windows launch/recovery and full Stage 1 integration and acceptance remain open. |
 
 **Deferred evidence**

@@ -387,6 +387,24 @@ The report checks the experiment and input digests, compares both sampling rules
 
 Add `--record` on a writable local connection to preserve the full assessment against the source experiment. Repeated recording of the same assessment reuses its digest. Add `--history` on a read-only connection to retrieve the saved assessments in recording order, with their timestamps and unmet gates. An empty history means no assessment has been saved for that experiment.
 
+### Final holdout declarations
+
+Run `.\.venv\Scripts\python.exe -m trading holdout-status` with the local catalog settings to list declarations, candidate versions and access history. It works on a read-only connection and on catalogs that predate migration 006. No genuine holdout has been assigned.
+
+When an untouched dataset and evaluation protocol have been selected, `declare-holdout <manifest.json>` registers their metadata on a writable connection. Version 1 accepts these JSON fields:
+
+| Field | Meaning |
+|---|---|
+| `format_version` | Integer 1 |
+| `first_session`, `last_session` | Inclusive ISO dates bounding the entire holdout period |
+| `dataset_sha256` | SHA-256 of the exact sealed input bytes, obtained without research inspection |
+| `experiments` | Nonempty list of registered experiment digests, one per frozen candidate version |
+| `protocol` | Object with nonempty text fields `metric`, `reference` and `acceptance_rule` |
+
+Declare all candidates that will share the period together. The registry rejects overlapping declarations, duplicate datasets, reuse of a candidate version and overlap with recorded development dates. The internal evaluation interface commits one access for the entire cohort before loading any bytes. Digest failures, evaluator errors and interrupted processes consume that access. Only a complete result covering every declared version can finish the run. Completion records the evaluation and its digest. Qualification and entry authorization remain separate.
+
+Keep the sealed input outside all development archive roots. The registry can check cataloged dates and known dataset identifiers. Prior inspection outside the application requires independent provenance. The evaluator interface has been exercised with isolated fixtures. A genuine-data scorer and an independently reviewed statistical acceptance rule are still outstanding.
+
 ### Replay an offline decision
 
 With the existing catalog running and the archive owner's PostgreSQL settings, run:

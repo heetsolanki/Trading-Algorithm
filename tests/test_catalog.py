@@ -9,7 +9,7 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import psycopg
@@ -20,6 +20,7 @@ from trading import recovery
 from trading.__main__ import main
 from trading.archive import save_capture, json_digest
 from trading.history import HistoryRequest, IST, SYMBOLS
+from trading.holdout import declare_holdout, evaluate_holdout_once, holdout_status
 from trading.policy import LongLot
 from trading.portfolio import PortfolioLedger, PortfolioSnapshot, portfolio_status
 
@@ -56,6 +57,118 @@ class PostgresCatalogTests(unittest.TestCase):
         for name in SYMBOLS:
             self.capture(name)
 
+
+    def holdout_fixture(self, name="test_candidate", session="2026-03-09"):
+        # Only identifiers and metadata in a disposable database; no market observations.
+        spec = dict(experiment=name, sessions={session: "1"*64}, research_rows_sha256="2"*64)
+        folds = [dict(evaluation=session)]
+        report = dict(experiment=name, specification=spec, specification_sha256=json_digest(spec),
+                      research_rows_sha256=spec["research_rows_sha256"], evidence="DEVELOPMENT ONLY",
+                      decision="NO TRADE", entries_enabled=False)
+        for field in ("folds", "reference_folds", "non_overlapping_reference_folds"):
+            report[field], report[field + "_sha256"] = folds, json_digest(folds)
+        candidate = catalog.record_strategy_experiment(report)["experiment_sha256"]
+        plan = dict(format_version=1, first_session="2026-03-16", last_session="2026-03-20",
+                    dataset_sha256=catalog.digest(b"sealed software fixture"), experiments=[candidate],
+                    protocol=dict(metric="fixture metric", reference="fixture reference", acceptance_rule="fixture rule"))
+        return plan, report
+
+    def test_holdout_declaration_is_metadata_only_and_blocks_overlapping_development(self):
+        plan, _ = self.holdout_fixture()
+        self.assertEqual(self.command("holdout-status")["plans"], [])
+        with self.assertRaisesRegex(ValueError, "inspected development"):
+            declare_holdout(dict(plan, first_session="2026-03-12"))
+        with self.assertRaisesRegex(ValueError, "development data"):
+            declare_holdout(dict(plan, dataset_sha256="1"*64))
+        manifest = self.temp / "fixture.json"
+        manifest.write_text(json.dumps(plan), encoding="utf-8")
+        key = self.command("declare-holdout", str(manifest))["plan_sha256"]
+        self.assertEqual(declare_holdout(plan), key)
+        self.assertEqual(self.command("holdout-status")["plans"][0]["state"], "declared")
+        with self.assertRaisesRegex(ValueError, "already reserved"):
+            declare_holdout(dict(plan, first_session=plan["last_session"], dataset_sha256="4"*64))
+        with self.assertRaisesRegex(ValueError, "Candidate version"):
+            declare_holdout(dict(plan, first_session="2026-04-01", last_session="2026-04-02", dataset_sha256="4"*64))
+        with patch("trading.catalog.replay_index_prices") as prices, self.assertRaisesRegex(ValueError, "final holdout"):
+            catalog.catalog_replay(self.root, date(2026, 3, 16), self.cutoff, 1)
+        prices.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "final holdout"):
+            self.holdout_fixture("new_development", "2026-03-20")
+        with catalog.database() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM trading_audit.strategy_experiment").fetchone(), (1,))
+
+    def test_holdout_rejects_dates_already_registered_in_development(self):
+        plan, _ = self.holdout_fixture()
+        self.holdout_fixture("later_experiment", plan["last_session"])
+        with self.assertRaisesRegex(ValueError, "registered development experiment"):
+            declare_holdout(plan)
+        with catalog.database() as conn:
+            catalog._schema(conn, install=True)
+            values = ("FYERS", SYMBOLS["NIFTY"], date(2026, 3, 18), "a"*64, "b"*64)
+            catalog._catalog_capture(conn, "c"*64, values, insert=True)
+        with self.assertRaisesRegex(ValueError, "cataloged development captures"):
+            declare_holdout(dict(plan, last_session="2026-03-19"))
+        self.assertEqual(holdout_status()["plans"], [])
+
+    def test_single_holdout_consumption_for_a_frozen_cohort(self):
+        plan, _ = self.holdout_fixture()
+        other, _ = self.holdout_fixture("another_candidate")
+        plan["experiments"] += other["experiments"]
+        key = declare_holdout(plan)
+        self.assertEqual(declare_holdout(dict(plan, experiments=list(reversed(plan["experiments"])))), key)
+        observed = []
+        def load(_):
+            observed.append(holdout_status()["plans"][0]["state"])
+            return b"sealed software fixture"
+        def evaluator(frozen, data):
+            self.assertEqual(data, b"sealed software fixture")
+            return {k: {"status": "insufficient evidence"} for k in frozen["experiments"]}
+        def attempt(_):
+            try:
+                return evaluate_holdout_once(key, load, evaluator)
+            except ValueError as exc:
+                self.assertIn("already used", str(exc))
+                return None
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(attempt, range(2)))
+        self.assertEqual(observed, ["started"])
+        completed, = [r for r in results if r]
+        saved, = self.command("holdout-status")["plans"]
+        self.assertEqual(set(saved["candidate_versions"]), set(plan["experiments"]))
+        self.assertEqual((saved["state"], saved["result_sha256"]), ("completed", json_digest(completed)))
+        self.assertEqual(declare_holdout(plan), key)
+        self.assertIsNone(attempt(0))
+
+    def test_holdout_rechecks_frozen_candidate_before_loading_bytes(self):
+        plan, _ = self.holdout_fixture()
+        key = declare_holdout(plan)
+        with catalog.database() as conn:
+            conn.execute("""UPDATE trading_audit.strategy_experiment SET report=report || '{"changed":true}'::jsonb
+                            WHERE experiment_sha256=%s""", (plan["experiments"][0],))
+        load = Mock()
+        with self.assertRaisesRegex(ValueError, "frozen cohort"):
+            evaluate_holdout_once(key, load, self.fail)
+        load.assert_not_called()
+        with catalog.database() as conn:
+            self.assertEqual(conn.execute("SELECT started_at FROM trading_audit.holdout_plan").fetchone(), (None,))
+
+    def test_failed_holdout_and_interrupted_reader_are_consumed(self):
+        for index, failure in enumerate((ValueError, KeyboardInterrupt, ValueError)):
+            plan, _ = self.holdout_fixture("failure_" + str(index))
+            day = "2026-03-" + str(16 + index)
+            sealed = bytes([index])
+            key = declare_holdout(dict(plan, first_session=day, last_session=day, dataset_sha256=catalog.digest(sealed)))
+            def reader(_):
+                if failure is KeyboardInterrupt:
+                    raise KeyboardInterrupt
+                return sealed if index == 0 else b"changed"
+            scorer = Mock(return_value={})
+            with self.assertRaises(failure):
+                evaluate_holdout_once(key, reader, scorer)
+            self.assertEqual(scorer.call_count, int(index == 0))
+            with self.assertRaisesRegex(ValueError, "already used"):
+                evaluate_holdout_once(key, reader, self.fail)
+        self.assertEqual([r["state"] for r in holdout_status()["plans"]], ["failed", "started", "failed"])
 
     def test_strategy_experiment_persistence(self):
         metrics = dict(feature_mae="0.002", zero_mae="0.001", prior_mean_mae="0.003", scored_rows=1)

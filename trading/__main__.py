@@ -33,6 +33,9 @@ def main(argv=None):
     paper = commands.add_parser("megabull-readonly", help="Inspect the paper account's orders and positions")
     paper.add_argument("--verify", metavar="RECEIPT", help="Verify an existing read receipt offline")
     commands.add_parser("index-experiment-plan", help="Show the registered development experiment and session splits")
+    commands.add_parser("holdout-status", help="Inspect final holdout declarations and use without accessing market data")
+    declaration = commands.add_parser("declare-holdout", help="Register a frozen final holdout metadata manifest")
+    declaration.add_argument("manifest", type=Path, help="UTF-8 JSON manifest")
 
     experiment = commands.add_parser(
         "index-experiment",
@@ -151,6 +154,14 @@ def main(argv=None):
             if args.record:
                 from .catalog import record_offline_decision
                 record_offline_decision(result)
+        elif args.command == "holdout-status":
+            from .holdout import holdout_status
+            result = holdout_status()
+        elif args.command == "declare-holdout":
+            from .history import _unique_keys
+            from .holdout import declare_holdout
+            manifest = json.loads(args.manifest.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
+            result = dict(plan_sha256=declare_holdout(manifest), decision="NO TRADE", entries_enabled=False)
         elif args.command == "index-experiment-plan":
             from .index_experiment import experiment_plan
             result = experiment_plan()

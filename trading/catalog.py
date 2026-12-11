@@ -21,6 +21,7 @@ DECISION_MIGRATION = MIGRATION.with_name("002_offline_decision.sql")
 PORTFOLIO_MIGRATION = MIGRATION.with_name("003_portfolio_risk.sql")
 EXPERIMENT_MIGRATION = MIGRATION.with_name("004_strategy_experiments.sql")
 QUALIFICATION_MIGRATION = MIGRATION.with_name("005_qualification_assessments.sql")
+HOLDOUT_MIGRATION = MIGRATION.with_name("006_holdout_plans.sql")
 INDEX_ORDER = (SYMBOLS["NIFTY"], SYMBOLS["BANKNIFTY"])
 
 
@@ -39,7 +40,7 @@ def database():
 
 
 
-def _schema(conn, *, install, decisions=False, portfolio=False, experiments=False, qualifications=False):
+def _schema(conn, *, install, decisions=False, portfolio=False, experiments=False, qualifications=False, holdouts=False):
     scripts = [
         p.read_text(encoding="utf-8")
         for p in (
@@ -48,6 +49,7 @@ def _schema(conn, *, install, decisions=False, portfolio=False, experiments=Fals
             PORTFOLIO_MIGRATION,
             EXPERIMENT_MIGRATION,
             QUALIFICATION_MIGRATION,
+            HOLDOUT_MIGRATION,
         )
     ]
     expected = [
@@ -81,7 +83,9 @@ def _schema(conn, *, install, decisions=False, portfolio=False, experiments=Fals
         )
 
     if install:
-        if qualifications:
+        if holdouts:
+            target = 6
+        elif qualifications:
             target = 5
         elif experiments:
             target = 4
@@ -167,6 +171,15 @@ def _validate_strategy_experiment(payload):
         raise ValueError("Experiment research rows digest mismatch")
 
 
+def _exclude_holdout_dates(conn, days):
+    if not days:
+        return
+    installed, = conn.execute("SELECT EXISTS(SELECT 1 FROM trading_audit.migration WHERE version=6)").fetchone()
+    if installed and conn.execute("""SELECT 1 FROM trading_audit.holdout_plan p, unnest(%s::date[]) d
+                                    WHERE d BETWEEN p.first_session AND p.last_session LIMIT 1""", (list(days),)).fetchone():
+        raise ValueError("Development date belongs to a declared final holdout")
+
+
 def record_strategy_experiment(report):
     """Persist a completed development experiment idempotently."""
     payload = dict(report)
@@ -175,6 +188,7 @@ def record_strategy_experiment(report):
 
     with database() as conn:
         _schema(conn, install=True, experiments=True)
+        _exclude_holdout_dates(conn, payload["specification"].get("sessions", {}))
 
         cursor = conn.execute(
             """INSERT INTO trading_audit.strategy_experiment
@@ -274,6 +288,7 @@ def _read(conn, replay_id):
 def _catalog_capture(conn, capture_id, values, *, insert):
     created = False
     if insert:
+        _exclude_holdout_dates(conn, [values[2]])
         cursor = conn.execute("""INSERT INTO trading_audit.index_capture
                                  (capture_id, provider, symbol, session_date, raw_sha256, parquet_sha256)
                                  VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT (capture_id) DO NOTHING""",
@@ -304,9 +319,10 @@ def _reconcile(conn, replay, *, insert):
 
 
 def catalog_replay(root, day, cutoff, bar_minutes):
-    replay = replay_index_prices(root, day, cutoff, bar_minutes)
     with database() as conn:
         _schema(conn, install=True)
+        _exclude_holdout_dates(conn, [day])
+        replay = replay_index_prices(root, day, cutoff, bar_minutes)
         return _reconcile(conn, replay, insert=True)
 
 
