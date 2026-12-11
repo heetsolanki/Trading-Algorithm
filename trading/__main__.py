@@ -139,6 +139,34 @@ def main(argv=None):
     fetch = commands.add_parser("fetch-history", help="Capture one prior date of index minute bars")
     fetch.add_argument("underlying", choices=SYMBOLS)
     fetch.add_argument("day", type=date.fromisoformat, help="Indian civil date YYYY-MM-DD")
+    doctor_cmd = commands.add_parser("doctor", help="Check Python, dependencies, archives, PostgreSQL, and credentials")
+    doctor_cmd.add_argument("--no-db", action="store_true", help="Skip PostgreSQL connectivity check")
+    dash_cmd = commands.add_parser("dashboard", help="Launch the local browser dashboard")
+    dash_cmd.add_argument("--host", default="127.0.0.1")
+    dash_cmd.add_argument("--port", type=int, default=8765)
+    dash_cmd.add_argument("--no-browser", action="store_true")
+    disc_cmd = commands.add_parser("discover-strategies", help="Discover and rank candidate strategies on archived sessions")
+    disc_cmd.add_argument("--allow-bsm-proxy", action="store_true", help="Use disclosed BSM option proxy when option quotes are absent")
+    bt_cmd = commands.add_parser("backtest-strategy", help="Backtest a built-in strategy on archived sessions")
+    bt_cmd.add_argument("strategy_id")
+    bt_cmd.add_argument("--allow-bsm-proxy", action="store_true")
+    qual_cmd = commands.add_parser("qualify-strategy", help="Run Stage A qualification checks on a strategy")
+    qual_cmd.add_argument("strategy_id")
+    qual_cmd.add_argument("--allow-bsm-proxy", action="store_true")
+    intel_cmd = commands.add_parser("market-intelligence", help="Compute multi-timeframe Market Intelligence on archived sessions")
+    intel_cmd.add_argument("--as-of", required=True, type=datetime.fromisoformat)
+    bk_sys = commands.add_parser("backup-system", help="Back up market archives and PostgreSQL audit state")
+    bk_sys.add_argument("destination", type=Path)
+    rs_sys = commands.add_parser("restore-system", help="Verify and restore a full system backup")
+    rs_sys.add_argument("backup", type=Path)
+    rs_sys.add_argument("backup_sha256")
+    rs_sys.add_argument("destination", type=Path)
+    run_cmd = commands.add_parser("run-session", help="Run an autonomous shadow or paper session replay/check")
+    run_cmd.add_argument("--mode", choices=("shadow", "paper"), default="shadow")
+    run_cmd.add_argument("--day", type=date.fromisoformat, help="Optional archived session date to replay in shadow mode")
+    run_cmd.add_argument("--live", action="store_true", help="Poll live FYERS quotes/option-chain during market session")
+    run_cmd.add_argument("--ticks", type=int, default=1, help="Number of live polling ticks (with --live)")
+    run_cmd.add_argument("--interval-seconds", type=int, default=60, help="Seconds between live polling ticks")
     args = parser.parse_args(argv)
     if args.listing_archive is None:
         args.listing_archive = Path("var/listings" if args.command == "storage-report" else "var/listings/2026-03-09")
@@ -310,6 +338,91 @@ def main(argv=None):
                 s["minute_check"]["status"] == "complete" for s in audit["sessions"])
             result = dict(decision="NO TRADE", entries_enabled=False, both_indices_complete=complete, **audit)
             code = int(not complete)
+        elif args.command == "doctor":
+            from .doctor import run_diagnostics
+            result = run_diagnostics(archive_root=args.archive, check_db=not args.no_db)
+            code = int(not result["healthy"])
+        elif args.command == "dashboard":
+            from .dashboard import serve_dashboard
+            serve_dashboard(host=args.host, port=args.port, open_browser=not args.no_browser, archive_root=args.archive)
+            return 0
+        elif args.command in ("discover-strategies", "backtest-strategy", "qualify-strategy"):
+            from datetime import time as dt_time
+            from .backtester import run_backtest
+            from .discovery import discover_candidates
+            from .history import IST
+            from .indicators import parse_bars
+            from .strategies import default_strategies
+            from .validation import qualify_strategy_stage_a
+
+            audit = coverage(args.archive)
+            complete_days = sorted({s["day_ist"] for s in audit["sessions"] if s["minute_check"]["status"] == "complete"})
+            n_bars, b_bars = [], []
+            for d_str in complete_days:
+                d_obj = date.fromisoformat(d_str)
+                rep = replay_index_prices(args.archive, d_obj, datetime.combine(d_obj, dt_time(15, 30), IST), 1)
+                n_bars.extend(parse_bars(rep["events"], SYMBOLS["NIFTY"]))
+                b_bars.extend(parse_bars(rep["events"], SYMBOLS["BANKNIFTY"]))
+            if args.command == "discover-strategies":
+                disc = discover_candidates(n_bars, b_bars, allow_bsm_proxy=args.allow_bsm_proxy)
+                result = {k: v for k, v in disc.items() if k != "runs"}
+            else:
+                strat_map = {s.strategy_id: s for s in default_strategies()}
+                if args.strategy_id not in strat_map:
+                    raise ValueError(f"Unknown strategy ID: {args.strategy_id}")
+                strat = strat_map[args.strategy_id]
+                if args.command == "backtest-strategy":
+                    result = run_backtest(strat, n_bars, b_bars, allow_bsm_proxy=args.allow_bsm_proxy)
+                else:
+                    result = qualify_strategy_stage_a(strat, n_bars, b_bars, allow_bsm_proxy=args.allow_bsm_proxy, trials_tested=len(strat_map))
+        elif args.command == "market-intelligence":
+            from .history import IST
+            from .indicators import build_market_intelligence, parse_bars
+            day_ist = args.as_of.astimezone(IST).date()
+            rep = replay_index_prices(args.archive, day_ist, args.as_of, 1)
+            n_bars = parse_bars(rep["events"], SYMBOLS["NIFTY"])
+            b_bars = parse_bars(rep["events"], SYMBOLS["BANKNIFTY"])
+            result = build_market_intelligence(n_bars, b_bars, args.as_of)
+        elif args.command == "backup-system":
+            from .backup import backup_full_system
+            from . import catalog
+            import os
+            factory = catalog.database if os.environ.get("PGDATABASE") else None
+            result = backup_full_system(Path("var"), args.destination, db_conn_factory=factory)
+        elif args.command == "restore-system":
+            from .backup import verify_and_restore_backup
+            result = verify_and_restore_backup(args.backup, args.backup_sha256, args.destination)
+        elif args.command == "run-session":
+            import time as py_time
+            from .history import IST
+            from .indicators import parse_bars
+            from .live_data import FyersLiveClient
+            from .runtime import TradingRuntime
+
+            fyers = FyersLiveClient(snapshot_dir=Path("var/live")) if args.live else None
+            exec_mgr = None
+            if args.mode == "paper" and args.live:
+                from .execution import MegaBullClient, PaperExecutionManager
+                exec_mgr = PaperExecutionManager(MegaBullClient())
+            rt = TradingRuntime(mode=args.mode, fyers_client=fyers, execution_manager=exec_mgr)
+            if args.day is not None:
+                from datetime import time as dt_time
+                rep = replay_index_prices(args.archive, args.day, datetime.combine(args.day, dt_time(15, 30), IST), 1)
+                n_map = {b.available_at_utc: b for b in parse_bars(rep["events"], SYMBOLS["NIFTY"])}
+                b_map = {b.available_at_utc: b for b in parse_bars(rep["events"], SYMBOLS["BANKNIFTY"])}
+                for ts in sorted(n_map.keys() & b_map.keys()):
+                    rt.step_market_tick(at=ts, nifty_bar=n_map[ts], banknifty_bar=b_map[ts])
+                result = rt.run_post_market(at=datetime.combine(args.day, dt_time(15, 31), IST), create_backup=False)
+            elif args.live:
+                pre = rt.run_pre_market()
+                ticks_out = []
+                for idx in range(max(1, args.ticks)):
+                    ticks_out.append(rt.poll_live_tick())
+                    if idx + 1 < args.ticks:
+                        py_time.sleep(max(1, args.interval_seconds))
+                result = {"pre_market": pre, "ticks": ticks_out, "state": rt.state.to_dict()}
+            else:
+                result = rt.run_pre_market()
         else:
             result = dict(stage="development", decision="NO TRADE", entries_enabled=False,
                           policy=asdict(APPROVED_POLICY), coverage=coverage(args.archive),

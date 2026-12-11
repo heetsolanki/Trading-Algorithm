@@ -458,3 +458,24 @@ $env:MEGABULL_API_KEY = [System.Net.NetworkCredential]::new('', $paperKey).Passw
 ```
 
 The probe reads today's orders and the position list using two sequential requests. Original successful responses are private account records under the ignored `var/megabull` tree. Keep that directory in the archive owner's restricted workspace. The summary prints the receipt ID, timestamps and counts. Run `.\.venv\Scripts\python.exe -m trading megabull-readonly --verify RECEIPT` to recheck the saved evidence without a key. An HTTP 401 indicates an authentication problem. A 402 indicates an account access restriction and stops the probe. Even two valid replies leave costs, marks, trade attribution and the fixed ₹50,000 portfolio reconciliation outstanding. [MegaBull API documentation](https://megabull.in/paper-trading-api-india.html)
+
+## Autonomous Operation, Dashboard & Windows Launcher
+
+See [Architecture Overview](docs/ARCHITECTURE.md) and [Operations & Handover Guide](docs/OPERATIONS_GUIDE.md) for complete setup, daily operation, credential rotation, backup/restore, and troubleshooting instructions.
+
+Quick commands:
+
+```powershell
+# Automated installation and diagnostic check
+.\scripts\Install-TradingApp.ps1
+.\.venv\Scripts\python.exe -m trading doctor
+
+# One-click local dashboard (http://127.0.0.1:8765/)
+.\scripts\Start-TradingApp.ps1
+
+# Research, Market Intelligence & Shadow Session Replay on archived data
+.\.venv\Scripts\python.exe -m trading market-intelligence --as-of 2026-03-09T12:00:00+05:30
+.\.venv\Scripts\python.exe -m trading discover-strategies --allow-bsm-proxy
+.\.venv\Scripts\python.exe -m trading qualify-strategy mtf_momentum_v1 --allow-bsm-proxy
+.\.venv\Scripts\python.exe -m trading run-session --mode shadow --day 2026-03-09
+```

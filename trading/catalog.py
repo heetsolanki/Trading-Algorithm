@@ -23,6 +23,7 @@ EXPERIMENT_MIGRATION = MIGRATION.with_name("004_strategy_experiments.sql")
 QUALIFICATION_MIGRATION = MIGRATION.with_name("005_qualification_assessments.sql")
 HOLDOUT_MIGRATION = MIGRATION.with_name("006_holdout_plans.sql")
 ATTEMPT_MIGRATION = MIGRATION.with_name("007_experiment_attempts.sql")
+AUTONOMOUS_MIGRATION = MIGRATION.with_name("008_autonomous_platform.sql")
 INDEX_ORDER = (SYMBOLS["NIFTY"], SYMBOLS["BANKNIFTY"])
 
 
@@ -42,7 +43,7 @@ def database():
 
 
 def _schema(conn, *, install, decisions=False, portfolio=False, experiments=False, qualifications=False, holdouts=False,
-            attempts=False):
+            attempts=False, autonomous=False):
     scripts = [
         p.read_text(encoding="utf-8")
         for p in (
@@ -53,6 +54,7 @@ def _schema(conn, *, install, decisions=False, portfolio=False, experiments=Fals
             QUALIFICATION_MIGRATION,
             HOLDOUT_MIGRATION,
             ATTEMPT_MIGRATION,
+            AUTONOMOUS_MIGRATION,
         )
     ]
     expected = [
@@ -86,7 +88,9 @@ def _schema(conn, *, install, decisions=False, portfolio=False, experiments=Fals
         )
 
     if install:
-        if attempts:
+        if autonomous:
+            target = 8
+        elif attempts:
             target = 7
         elif holdouts:
             target = 6

@@ -1,8 +1,72 @@
 # Development status
 
-**11 December 2026 · Stage 1 development · As-of one-lot evidence inspection verified · Entries disabled**
+**11 December 2026 · Stage 1 software complete · Transitioning to Stage 2/3 practical validation · Paper entries gated on Stage A qualification**
 
-### Dated one-lot risk evidence, 11 December 2026
+### End-to-End Integration & Safety Review, 11 December 2026
+
+Completed a full audit of the codebase against [PROJECT_REQUIREMENTS.md](PROJECT_REQUIREMENTS.md) and Codex's existing foundation:
+
+- **Completed Software Development (Stage 1 Delivered)**: All 20 logical architecture components are implemented and integrated: FYERS historical/live read-only adapters (`history.py`, `live_data.py`), NSE calendar & schedule validation (`calendar.py`, `schedule.py`), Parquet/DuckDB/PostgreSQL storage (`archive.py`, `replay.py`, `catalog.py`, migrations 001–008), Market Intelligence & BSM Options Analytics (`indicators.py`, `options_analytics.py`), NSE statutory cost model (`costs.py`), long-option strategies & chronological ML challenger (`strategies.py`, `discovery.py`), chronological backtester & Stage A/B validation (`backtester.py`, `validation.py`, `holdout.py`, `qualification.py`), opportunity scoring & decision explainability (`opportunity.py`), ₹50,000/₹500 risk policy & ledger (`policy.py`, `portfolio.py`), isolated MegaBull paper execution & reconciliation (`megabull.py`, `execution.py`), autonomous session controller (`runtime.py`), full backup/restore & diagnostics (`backup.py`, `recovery.py`, `doctor.py`), 9-section local browser dashboard (`dashboard.py`, `static/index.html`), Windows installation/launch/rollback scripts (`scripts/`), and handover documentation (`docs/`).
+- **Safeguards Verified & Hardened**:
+  - `TradingRuntime(mode="paper")` strictly blocks all paper orders (`no_stage_a_eligible_strategies`) unless a strategy has an explicit `stage_a_eligible=True` report backed by `observed_option_data=True` (`register_qualified_strategy` rejects `DISCLOSED_BSM_ESTIMATE_NOT_OBSERVED` and proxy option chains).
+  - `backtester.py` never silently substitutes BSM prices when an observed `option_series` has missing bars, and `opportunity.py` rejects `is_proxy=True` option chains.
+  - `execution.py` checks `filledQty` before marking fills `COMPLETE`, enforces idempotent `intent_id` duplicate-order prevention, prohibits short positions, and routes strictly to `api.megabull.in` (no live brokerage endpoints exist).
+- **Distinction Between Software Readiness and Trading Qualification**:
+  - **Software complete**: Every module, CLI command, dashboard route, risk check, and PostgreSQL migration runs and passes automated tests.
+  - **Strategy qualification & live trading readiness**: All strategies currently remain `candidate` (`stage_a_eligible: false`, `INSUFFICIENT DATA`). The 7 archived March 2026 index sessions provide index prices only; historical executable bid/ask option depth is unavailable in the archive, and zero live MegaBull executions have been recorded.
+
+### Remaining Blockers & Exact User Steps to Begin Practical Validation
+
+The system is ready to transition from software development to **Stage 2/3 Practical Validation (Live Shadow Mode & Option-Chain Data Collection)**. Because FYERS and MegaBull credentials and live market sessions are external to this environment, your action is required for the following steps:
+
+1. **Authenticate FYERS (Read-Only Market Data) in PowerShell**:
+   ```powershell
+   .\scripts\Connect-Fyers.ps1
+   ```
+   Sign in via browser with your existing FYERS Non-Trading App and paste the redirected URL at the masked prompt to set `FYERS_APP_ID` and `FYERS_ACCESS_TOKEN`.
+2. **Set MegaBull Paper API Key (Read-Only Check First, Then Paper Execution)**:
+   ```powershell
+   $paperKey = Read-Host 'MegaBull paper API key' -AsSecureString
+   $env:MEGABULL_API_KEY = [System.Net.NetworkCredential]::new('', $paperKey).Password
+   .\.venv\Scripts\python.exe -m trading megabull-readonly
+   ```
+3. **Verify System Health & Launch Local Dashboard**:
+   ```powershell
+   .\scripts\Start-TradingApp.ps1
+   ```
+   Confirm `python -m trading doctor` passes with PostgreSQL running (`127.0.0.1:55439`, `PGDATABASE=trading_catalog`) and inspect the dashboard at `http://127.0.0.1:8765/`.
+4. **Run Stage 3 Controlled Shadow Sessions (Zero Orders Placed)**:
+   During live NSE hours (`09:15–15:30 IST`), run shadow-mode polling to verify live FYERS quotes, option-chain snapshots, freshness, shock gating, and explainable signals without submitting orders:
+   ```powershell
+   .\.venv\Scripts\python.exe -m trading run-session --mode shadow --live --ticks 30 --interval-seconds 60
+   ```
+   Archived snapshots in `var/live/` and `var/history/` accumulate genuine observed option chains and index sessions needed for genuine **Stage A** backtesting and statistical qualification.
+5. **Advance to Stage 4 Controlled Paper Only After Genuine Stage A Pass**:
+   Once sufficient observed option-chain sessions are archived and a strategy passes `qualify-strategy` with `stage_a_eligible: true` (real observed option data, walk-forward + holdout pass), register it and run `run-session --mode paper --live` to verify MegaBull fills, costs, exits, and daily reconciliation.
+
+---
+
+### Autonomous Platform Completion, 11 December 2026
+
+Completed the remaining core software architecture, quantitative engines, paper execution pipeline, local dashboard, Windows deployment tooling, and documentation:
+
+- **Schedule & Calendar (`trading/schedule.py`)**: General NSE F&O session schedule, 2025/2026 holiday calendar, special-session support, intraday entry cutoff (`15:00 IST`), and mandatory square-off window (`15:15 IST`), preserving `trading/calendar.py` pinned digests untouched.
+- **Market Intelligence Engine (`trading/indicators.py`)**: Multi-timeframe aggregation (`1, 3, 5, 15, 30` min), EMA/SMA/RSI/ATR/Bollinger/realized volatility, market regime classifier (`trending_up`, `trending_down`, `range_bound`, `high_volatility`, `low_volatility`, `unstable_transitional`), NIFTY/BANKNIFTY cross-index correlation & divergence, timeframe agreement/uncertainty scoring, and shock/staleness/spread gating.
+- **Options Analytics Engine (`trading/options_analytics.py`)**: Pure-Python Black-Scholes-Merton pricing, safeguarded implied-volatility inversion, analytical Greeks (`delta`, `gamma`, `theta`, `vega`), provider-vs-internal residual comparison, and full option-chain analytics (ATM straddle, implied move, PCR, OI change, IV skew, spread/depth liquidity screening).
+- **Cost Model, Strategies, Backtester & Discovery (`trading/costs.py`, `trading/strategies.py`, `trading/backtester.py`, `trading/discovery.py`)**: Realistic NSE F&O statutory charges (brokerage, STT, exchange txn, SEBI, IPFT, stamp duty, 18% GST) + half-spread/conservative slippage; approved long-option strategies (`mtf_momentum_v1`, `vol_expansion_v1`, `mean_reversion_v1`, `cross_index_div_v1`, and chronological L2 `ml_logistic_v1` challenger); chronological event-driven backtester enforcing ₹50,000 capital, ₹500 planned risk, 1:2+ net R:R, max 1 position, max 3 trades/day, daily loss stop, baseline drawdown halt, and mandatory intraday square-off; strategy diversity matrix.
+- **Statistical Validation & Qualification (`trading/validation.py`)**: Chronological walk-forward splits, untouched holdout gate, parameter sensitivity, multiple-testing t-stat adjustment, and honest Stage A / Stage B qualification (`INSUFFICIENT DATA` / `REJECTED` whenever observed option quotes or OOS sample sizes are lacking). Running `discover-strategies --allow-bsm-proxy` and `qualify-strategy mtf_momentum_v1 --allow-bsm-proxy` on the 7 March 2026 sessions demonstrated full pipeline execution while honestly retaining `stage_a_eligible: false` (`INSUFFICIENT DATA`) because historical executable option quotes are absent and OOS trade count (6) is below the predeclared minimum (20).
+- **Opportunity Scoring & MegaBull Paper Execution (`trading/opportunity.py`, `trading/execution.py`)**: Cross-index opportunity scoring, risk-budgeted strike selection, full Section 20 decision explainability logs, isolated `api.megabull.in` REST client (`POST /api/order/buysell`, `PUT /api/order/buysell/{id}`, `PUT /api/order/bulk/cancel`, `GET /api/order/my`, `GET /api/position/my`, `GET /api/user/my`), idempotent `intent_id` duplicate-order prevention, exit manager, and post-trade review.
+- **Live Data, Autonomous Runtime, Migration 008 & Backup/Recovery (`trading/live_data.py`, `trading/runtime.py`, `trading/migrations/008_autonomous_platform.sql`, `trading/backup.py`, `trading/doctor.py`)**: Read-only FYERS v3 live quotes/depth/option-chain client with 4/s & 45/min & 4500/day rate-limit guards, `TradingRuntime` pre-market/market-hours/post-market controller with crash-uncertainty detection, full archive + PostgreSQL backup/restore with SHA-256 verification, and `python -m trading doctor`.
+- **Local Browser Dashboard, Windows Launcher & Handover Docs (`trading/dashboard.py`, `trading/static/index.html`, `scripts/Install-TradingApp.ps1`, `scripts/Start-TradingApp.ps1`, `scripts/Launch-TradingApp.bat`, `scripts/Update-Rollback.ps1`, `.env.example`, `docs/ARCHITECTURE.md`, `docs/OPERATIONS_GUIDE.md`)**: 9-section local web UI on `127.0.0.1:8765`, one-click Windows startup, update/rollback tooling, and full handover documentation.
+
+### Remaining External Acceptance Gates (Requires User Credentials & Live Market Hours)
+
+- Live FYERS credentials (`.\scripts\Connect-Fyers.ps1`) and MegaBull paper API key (`$env:MEGABULL_API_KEY`) are external user-supplied secrets unavailable to the offline agent environment.
+- Advancing from Stage 1/2 software completion through **Stage 3 (Shadow)**, **Stage 4 (Controlled Paper)**, **Stage 5 (Full Paper)**, and **Stage 6 (Final Evaluation)** requires running live market sessions with authenticated FYERS & MegaBull sessions and collecting sufficient verified option-chain / paper-trade evidence to pass Stage A and Stage B qualification gates.
+
+---
+
+### Previous Milestone · Dated one-lot risk evidence, 11 December 2026
 
 `offline-decision --inspect-lot` now links the two reviewed March 9 calls to their pinned March 6 NSE contract terms. It reports the earlier lot size and instrument identity separately from decision-time evidence. Ordinary index replays retain their version 1 output. Selecting a lot produces a version 2 decision that includes the evidence result in its digest.
 

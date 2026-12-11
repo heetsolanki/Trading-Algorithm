@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Trading Algorithm — Autonomous Control & Analytics</title>
+<style>
+  :root {
+    --bg: #0b111a; --panel: #131c2a; --border: #233044;
+    --text: #e6edf5; --muted: #8b9bb4; --accent: #3b82f6;
+    --good: #10b981; --warn: #f59e0b; --bad: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; justify-content: space-between; align-items: center; padding: 14px 24px; background: var(--panel); border-bottom: 1px solid var(--border); }
+  header h1 { margin: 0; font-size: 18px; font-weight: 600; }
+  .badge { padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #1e293b; border: 1px solid var(--border); }
+  .badge.good { color: var(--good); border-color: var(--good); }
+  .badge.warn { color: var(--warn); border-color: var(--warn); }
+  .badge.bad { color: var(--bad); border-color: var(--bad); }
+  nav { display: flex; gap: 8px; flex-wrap: wrap; padding: 10px 24px; background: #0f1724; border-bottom: 1px solid var(--border); }
+  nav button { background: transparent; color: var(--muted); border: 1px solid transparent; padding: 7px 12px; border-radius: 6px; cursor: pointer; font-size: 13px; }
+  nav button.active { color: var(--text); background: var(--panel); border-color: var(--border); }
+  main { padding: 20px 24px; max-width: 1400px; margin: 0 auto; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; margin-bottom: 20px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+  .card h3 { margin: 0 0 10px 0; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+  .metric { font-size: 24px; font-weight: 700; }
+  .controls-bar { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+  .btn { padding: 8px 14px; border-radius: 6px; border: 1px solid var(--border); background: #1e293b; color: var(--text); cursor: pointer; font-weight: 600; font-size: 13px; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); }
+  .btn.danger { background: #7f1d1d; border-color: var(--bad); }
+  .btn.good { background: #064e3b; border-color: var(--good); }
+  pre { background: #080d14; border: 1px solid var(--border); padding: 12px; border-radius: 8px; overflow: auto; font-size: 12px; max-height: 460px; }
+  .section { display: none; }
+  .section.active { display: block; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; }
+</style>
+</head>
+<body>
+<header>
+  <h1>NIFTY &amp; BANKNIFTY Options — Quantitative Paper Trading System</h1>
+  <div>
+    <span id="hdr-mode" class="badge">MODE: ...</span>
+    <span id="hdr-status" class="badge">STATUS: ...</span>
+  </div>
+</header>
+<nav id="tabs">
+  <button class="active" data-tab="overview">1. System Overview</button>
+  <button data-tab="intelligence">2. Market Intelligence</button>
+  <button data-tab="strategies">3. Strategy Laboratory</button>
+  <button data-tab="paper">4. Paper Trading</button>
+  <button data-tab="portfolio">5. Portfolio &amp; Risk</button>
+  <button data-tab="research">6. Research Analytics</button>
+  <button data-tab="data">7. Data Centre</button>
+  <button data-tab="audit">8. Audit &amp; Logs</button>
+  <button data-tab="controls">9. Controls</button>
+</nav>
+<main>
+  <section id="sec-overview" class="section active">
+    <div class="grid">
+      <div class="card"><h3>Operating Mode</h3><div class="metric" id="ov-mode">-</div></div>
+      <div class="card"><h3>FYERS Connection</h3><div class="metric" id="ov-fyers">-</div></div>
+      <div class="card"><h3>MegaBull Connection</h3><div class="metric" id="ov-mb">-</div></div>
+      <div class="card"><h3>Capital Baseline</h3><div class="metric" id="ov-cap">₹50,000</div></div>
+    </div>
+    <div class="card"><h3>Approved Risk Policy &amp; Runtime Status</h3><pre id="ov-json">Loading...</pre></div>
+  </section>
+
+  <section id="sec-intelligence" class="section">
+    <div class="card"><h3>NIFTY &amp; BANKNIFTY Multi-Timeframe Intelligence &amp; Regimes</h3><pre id="int-json">Loading...</pre></div>
+  </section>
+
+  <section id="sec-strategies" class="section">
+    <div class="card"><h3>Registered Strategies &amp; Two-Stage Qualification</h3><pre id="str-json">Loading...</pre></div>
+  </section>
+
+  <section id="sec-paper" class="section">
+    <div class="card"><h3>MegaBull Paper Position, Orders &amp; Trade History</h3><pre id="pap-json">Loading...</pre></div>
+  </section>
+
+  <section id="sec-portfolio" class="section">
+    <div class="grid">
+      <div class="card"><h3>Current Equity</h3><div class="metric" id="pf-eq">-</div></div>
+      <div class="card"><h3>Realized PnL Today</h3><div class="metric" id="pf-day">-</div></div>
+      <div class="card"><h3>Baseline Drawdown</h3><div class="metric" id="pf-dd">-</div></div>
+      <div class="card"><h3>Trades Today</h3><div class="metric" id="pf-cnt">-</div></div>
+    </div>
+    <div class="card"><h3>Portfolio Risk State</h3><pre id="pf-json">Loading...</pre></div>
+  </section>
+
+  <section id="sec-research" class="section">
+    <div class="card">
+      <h3>Discovery, Backtests &amp; Walk-Forward Results</h3>
+      <div class="controls-bar" style="margin-bottom:12px;">
+        <button class="btn primary" onclick="sendControl('run_research', {allow_bsm_proxy: true})">Run Offline Discovery &amp; Qualification (Archived Sessions)</button>
+      </div>
+      <pre id="res-json">Click above to evaluate archived sessions.</pre>
+    </div>
+  </section>
+
+  <section id="sec-data" class="section">
+    <div class="card"><h3>Archive Coverage, Disk Health &amp; Provider Connectivity</h3><pre id="dat-json">Loading...</pre></div>
+  </section>
+
+  <section id="sec-audit" class="section">
+    <div class="card"><h3>Explainable Decisions, Rejections &amp; Daily Reports</h3><pre id="aud-json">Loading...</pre></div>
+  </section>
+
+  <section id="sec-controls" class="section">
+    <div class="card">
+      <h3>Operational &amp; Safety Controls</h3>
+      <div class="controls-bar">
+        <button class="btn" onclick="sendControl('set_mode', {mode:'shadow'})">Set Shadow Mode</button>
+        <button class="btn primary" onclick="sendControl('set_mode', {mode:'paper'})">Set Paper Mode</button>
+        <button class="btn" onclick="sendControl('pause', {})">Pause Entries</button>
+        <button class="btn good" onclick="sendControl('resume', {})">Resume</button>
+        <button class="btn" onclick="sendControl('clear_intervention', {note:'operator_approved'})">Clear Crash/Intervention Latch</button>
+        <button class="btn danger" onclick="sendControl('emergency_stop', {})">EMERGENCY SHUTDOWN</button>
+      </div>
+      <pre id="ctl-json" style="margin-top:14px;">Ready.</pre>
+    </div>
+  </section>
+</main>
+<script>
+const tabButtons = document.querySelectorAll('#tabs button');
+const sections = document.querySelectorAll('.section');
+tabButtons.forEach(btn => btn.addEventListener('click', () => {
+  tabButtons.forEach(b => b.classList.remove('active'));
+  sections.forEach(s => s.classList.remove('active'));
+  btn.classList.add('active');
+  document.getElementById('sec-' + btn.dataset.tab).classList.add('active');
+}));
+
+async function getJson(url) {
+  const r = await fetch(url);
+  return await r.json();
+}
+
+async function sendControl(action, payload) {
+  const r = await fetch('/api/controls', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({action, ...payload})
+  });
+  const data = await r.json();
+  document.getElementById('ctl-json').textContent = JSON.stringify(data, null, 2);
+  if (action === 'run_research') {
+    document.getElementById('res-json').textContent = JSON.stringify(data, null, 2);
+  }
+  await refreshAll();
+}
+
+async function refreshAll() {
+  try {
+    const [ov, intel, str, pap, pf, res, dat, aud] = await Promise.all([
+      getJson('/api/overview'), getJson('/api/intelligence'), getJson('/api/strategies'),
+      getJson('/api/paper-trading'), getJson('/api/portfolio'), getJson('/api/research'),
+      getJson('/api/data-centre'), getJson('/api/audit')
+    ]);
+    document.getElementById('hdr-mode').textContent = 'MODE: ' + (ov.mode || 'unknown').toUpperCase();
+    const st = ov.emergency_stop ? 'EMERGENCY STOP' : ov.crash_uncertain ? 'UNCERTAIN' : ov.paused ? 'PAUSED' : 'ACTIVE';
+    document.getElementById('hdr-status').textContent = 'STATUS: ' + st;
+    document.getElementById('ov-mode').textContent = (ov.mode || '-').toUpperCase();
+    document.getElementById('ov-fyers').textContent = ov.connectivity?.fyers?.connected ? 'CONNECTED' : 'OFFLINE';
+    document.getElementById('ov-mb').textContent = ov.connectivity?.megabull?.connected ? 'CONNECTED' : 'OFFLINE';
+    document.getElementById('ov-json').textContent = JSON.stringify(ov, null, 2);
+    document.getElementById('int-json').textContent = JSON.stringify(intel, null, 2);
+    document.getElementById('str-json').textContent = JSON.stringify(str, null, 2);
+    document.getElementById('pap-json').textContent = JSON.stringify(pap, null, 2);
+    document.getElementById('pf-eq').textContent = '₹' + pf.current_equity_inr;
+    document.getElementById('pf-day').textContent = '₹' + pf.realized_pnl_today_inr;
+    document.getElementById('pf-dd').textContent = '₹' + pf.drawdown_from_baseline_inr;
+    document.getElementById('pf-cnt').textContent = pf.completed_today + ' / ' + pf.max_trades_per_day;
+    document.getElementById('pf-json').textContent = JSON.stringify(pf, null, 2);
+    if (res.discovery) document.getElementById('res-json').textContent = JSON.stringify(res, null, 2);
+    document.getElementById('dat-json').textContent = JSON.stringify(dat, null, 2);
+    document.getElementById('aud-json').textContent = JSON.stringify(aud, null, 2);
+  } catch (e) { console.error(e); }
+}
+refreshAll();
+setInterval(refreshAll, 10000);
+</script>
+</body>
+</html>
