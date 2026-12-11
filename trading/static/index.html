@@ -3,54 +3,233 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Trading Algorithm — Autonomous Control & Analytics</title>
+<title>Trading Algorithm — Quantitative Paper Terminal</title>
 <style>
   :root {
-    --bg: #0b111a; --panel: #131c2a; --border: #233044;
-    --text: #e6edf5; --muted: #8b9bb4; --accent: #3b82f6;
-    --good: #10b981; --warn: #f59e0b; --bad: #ef4444;
+    --bg: #070b12;
+    --bg-elevated: #0d1420;
+    --panel: #111a29;
+    --panel-hover: #162235;
+    --border: #1e2d44;
+    --border-strong: #2c4060;
+    --text: #eef3fa;
+    --text-dim: #9db0ca;
+    --muted: #6c819e;
+    --accent: #3b82f6;
+    --accent-soft: rgba(59, 130, 246, 0.14);
+    --good: #10b981;
+    --good-soft: rgba(16, 185, 129, 0.14);
+    --warn: #f59e0b;
+    --warn-soft: rgba(245, 158, 11, 0.14);
+    --bad: #ef4444;
+    --bad-soft: rgba(239, 68, 68, 0.14);
+    --mono: ui-monospace, 'Cascadia Mono', 'Segoe UI Mono', Consolas, monospace;
+    --sans: 'Segoe UI Variable', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif;
+    --radius: 12px;
+    --shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
   }
+
   * { box-sizing: border-box; }
-  body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--text); }
-  header { display: flex; justify-content: space-between; align-items: center; padding: 14px 24px; background: var(--panel); border-bottom: 1px solid var(--border); }
-  header h1 { margin: 0; font-size: 18px; font-weight: 600; }
-  .badge { padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #1e293b; border: 1px solid var(--border); }
-  .badge.good { color: var(--good); border-color: var(--good); }
-  .badge.warn { color: var(--warn); border-color: var(--warn); }
-  .badge.bad { color: var(--bad); border-color: var(--bad); }
-  nav { display: flex; gap: 8px; flex-wrap: wrap; padding: 10px 24px; background: #0f1724; border-bottom: 1px solid var(--border); }
-  nav button { background: transparent; color: var(--muted); border: 1px solid transparent; padding: 7px 12px; border-radius: 6px; cursor: pointer; font-size: 13px; }
-  nav button.active { color: var(--text); background: var(--panel); border-color: var(--border); }
-  main { padding: 20px 24px; max-width: 1400px; margin: 0 auto; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; margin-bottom: 20px; }
-  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
-  .card h3 { margin: 0 0 10px 0; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
-  .metric { font-size: 24px; font-weight: 700; }
-  .controls-bar { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
-  .btn { padding: 8px 14px; border-radius: 6px; border: 1px solid var(--border); background: #1e293b; color: var(--text); cursor: pointer; font-weight: 600; font-size: 13px; }
-  .btn.primary { background: var(--accent); border-color: var(--accent); }
-  .btn.danger { background: #7f1d1d; border-color: var(--bad); }
-  .btn.good { background: #064e3b; border-color: var(--good); }
-  pre { background: #080d14; border: 1px solid var(--border); padding: 12px; border-radius: 8px; overflow: auto; font-size: 12px; max-height: 460px; }
-  .section { display: none; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    font-family: var(--sans);
+    background:
+      radial-gradient(1200px 600px at 15% -10%, rgba(59, 130, 246, 0.08), transparent 60%),
+      radial-gradient(900px 500px at 90% 0%, rgba(16, 185, 129, 0.05), transparent 55%),
+      var(--bg);
+    color: var(--text);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Top Header */
+  header {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    backdrop-filter: blur(12px);
+    background: rgba(11, 17, 28, 0.88);
+    border-bottom: 1px solid var(--border);
+    padding: 12px 24px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .logo-mark {
+    width: 34px; height: 34px; border-radius: 9px;
+    background: linear-gradient(135deg, #2563eb, #10b981);
+    display: grid; place-items: center;
+    font-weight: 800; font-size: 14px; letter-spacing: 0.04em; color: #fff;
+    box-shadow: 0 4px 14px rgba(37, 99, 235, 0.35);
+  }
+  .brand h1 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
+  .brand .sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+  .hdr-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .clock-pill {
+    font-family: var(--mono); font-size: 11px; color: var(--text-dim);
+    padding: 5px 10px; border-radius: 8px;
+    background: var(--bg-elevated); border: 1px solid var(--border);
+  }
+
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 5px 11px; border-radius: 999px;
+    font-size: 11px; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase;
+    background: var(--panel); border: 1px solid var(--border-strong); color: var(--text-dim);
+  }
+  .badge .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+  .badge.good { color: var(--good); background: var(--good-soft); border-color: rgba(16, 185, 129, 0.45); }
+  .badge.warn { color: var(--warn); background: var(--warn-soft); border-color: rgba(245, 158, 11, 0.45); }
+  .badge.bad  { color: var(--bad);  background: var(--bad-soft);  border-color: rgba(239, 68, 68, 0.45); }
+  .badge.info { color: #60a5fa; background: var(--accent-soft); border-color: rgba(59, 130, 246, 0.45); }
+
+  /* Navigation Tabs */
+  nav {
+    display: flex; gap: 6px; flex-wrap: wrap;
+    padding: 10px 24px;
+    background: rgba(13, 20, 32, 0.72);
+    border-bottom: 1px solid var(--border);
+  }
+  nav button {
+    font-family: var(--sans);
+    background: transparent; color: var(--text-dim);
+    border: 1px solid transparent; padding: 7px 13px; border-radius: 8px;
+    cursor: pointer; font-size: 12.5px; font-weight: 500;
+    transition: all 0.15s ease;
+  }
+  nav button:hover { color: var(--text); background: rgba(255, 255, 255, 0.04); }
+  nav button.active {
+    color: #fff; background: var(--panel); border-color: var(--border-strong);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+  }
+
+  /* Layout */
+  main { padding: 22px 24px 48px; max-width: 1440px; margin: 0 auto; }
+  .section { display: none; animation: fadeIn 0.18s ease-out; }
   .section.active { display: block; }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
-  th { color: var(--muted); font-weight: 600; }
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 16px; margin-bottom: 18px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; margin-bottom: 18px; }
+
+  .card {
+    background: linear-gradient(180deg, rgba(22, 34, 53, 0.45), rgba(17, 26, 41, 0.92));
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px;
+    box-shadow: var(--shadow);
+  }
+  .card-header {
+    display: flex; justify-content: space-between; align-items: center;
+    margin-bottom: 12px; gap: 10px; flex-wrap: wrap;
+  }
+  .card h3 {
+    margin: 0 0 10px 0; font-size: 11.5px; font-weight: 700;
+    color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em;
+  }
+  .card-header h3 { margin-bottom: 0; }
+
+  .metric {
+    font-size: 24px; font-weight: 700; letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums; line-height: 1.15;
+  }
+  .subtext { font-size: 12px; color: var(--text-dim); margin-top: 7px; line-height: 1.45; }
+
+  /* Progress Bars */
+  .progress-wrap { margin-top: 10px; }
+  .progress-meta { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-bottom: 5px; font-family: var(--mono); }
+  .progress-track { height: 7px; border-radius: 999px; background: #0a1019; border: 1px solid var(--border); overflow: hidden; }
+  .progress-fill { height: 100%; border-radius: 999px; background: var(--good); transition: width 0.3s ease; }
+  .progress-fill.warn { background: var(--warn); }
+  .progress-fill.bad { background: var(--bad); }
+
+  /* Buttons */
+  .controls-bar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .btn {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 8px 14px; border-radius: 8px;
+    border: 1px solid var(--border-strong); background: #182438; color: var(--text);
+    cursor: pointer; font-weight: 600; font-size: 12.5px;
+    transition: all 0.15s ease;
+  }
+  .btn:hover { background: #20304a; border-color: #3d567c; transform: translateY(-1px); }
+  .btn:active { transform: translateY(0); }
+  .btn.primary { background: linear-gradient(180deg, #3b82f6, #2563eb); border-color: #3b82f6; color: #fff; }
+  .btn.primary:hover { background: linear-gradient(180deg, #4f8ff8, #2e6cf0); }
+  .btn.good { background: linear-gradient(180deg, #10b981, #059669); border-color: #10b981; color: #fff; }
+  .btn.danger { background: linear-gradient(180deg, #dc2626, #991b1b); border-color: #ef4444; color: #fff; }
+  .btn.ghost { background: transparent; border-color: var(--border); color: var(--text-dim); font-size: 11.5px; padding: 5px 10px; }
+
+  /* Tables */
+  .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 9px; background: #0b111b; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid rgba(30, 45, 68, 0.7); }
+  th { color: var(--muted); font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; background: rgba(17, 26, 41, 0.8); }
+  tr:last-child td { border-bottom: none; }
+  tbody tr:hover { background: rgba(59, 130, 246, 0.05); }
+  .mono { font-family: var(--mono); }
+  .num-good { color: var(--good); font-weight: 600; }
+  .num-bad { color: var(--bad); font-weight: 600; }
+
+  /* Key-Value Grids */
+  .kv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
+  .kv-item { background: #0a1019; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+  .kv-item .k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+  .kv-item .v { font-family: var(--mono); font-size: 14px; font-weight: 600; margin-top: 4px; color: var(--text); }
+
+  /* Raw JSON collapsible */
+  details.raw-toggle { margin-top: 14px; }
+  details.raw-toggle summary {
+    cursor: pointer; font-size: 12px; color: var(--muted); user-select: none;
+    padding: 6px 0; font-weight: 600;
+  }
+  details.raw-toggle summary:hover { color: var(--text-dim); }
+  pre {
+    background: #060a10; border: 1px solid var(--border);
+    padding: 14px; border-radius: 9px; overflow: auto;
+    font-family: var(--mono); font-size: 11.5px; line-height: 1.5;
+    max-height: 420px; color: #c7d5e8; margin: 8px 0 0;
+  }
+
+  .empty-state {
+    text-align: center; padding: 28px 16px; color: var(--muted); font-size: 13px;
+    border: 1px dashed var(--border); border-radius: 9px; background: rgba(10, 16, 25, 0.5);
+  }
+  .toast {
+    position: fixed; right: 20px; bottom: 20px; z-index: 50;
+    padding: 10px 16px; border-radius: 9px; font-size: 12.5px; font-weight: 600;
+    background: var(--panel); border: 1px solid var(--border-strong); color: var(--text);
+    box-shadow: var(--shadow); opacity: 0; transform: translateY(10px);
+    transition: all 0.2s ease; pointer-events: none;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
 </style>
 </head>
 <body>
+
 <header>
-  <h1>NIFTY &amp; BANKNIFTY Options — Quantitative Paper Trading System</h1>
-  <div>
-    <span id="hdr-mode" class="badge">MODE: ...</span>
-    <span id="hdr-status" class="badge">STATUS: ...</span>
+  <div class="brand">
+    <div class="logo-mark">NB</div>
+    <div>
+      <h1>NIFTY &amp; BANKNIFTY Options — Quantitative Terminal</h1>
+      <div class="sub">Autonomous Paper Trading · Long Options Only · ₹50,000 Fixed Risk Baseline</div>
+    </div>
+  </div>
+  <div class="hdr-right">
+    <span class="clock-pill" id="hdr-updated">Updated: --:--:--</span>
+    <span id="hdr-mode" class="badge info"><span class="dot"></span>MODE: ...</span>
+    <span id="hdr-status" class="badge"><span class="dot"></span>STATUS: ...</span>
   </div>
 </header>
+
 <nav id="tabs">
-  <button class="active" data-tab="overview">1. System Overview</button>
+  <button class="active" data-tab="overview">1. Overview</button>
   <button data-tab="intelligence">2. Market Intelligence</button>
-  <button data-tab="strategies">3. Strategy Laboratory</button>
+  <button data-tab="strategies">3. Strategy Lab</button>
   <button data-tab="paper">4. Paper Trading</button>
   <button data-tab="portfolio">5. Portfolio &amp; Risk</button>
   <button data-tab="research">6. Research Analytics</button>
@@ -58,75 +237,213 @@
   <button data-tab="audit">8. Audit &amp; Logs</button>
   <button data-tab="controls">9. Controls</button>
 </nav>
+
 <main>
+  <!-- 1. SYSTEM OVERVIEW -->
   <section id="sec-overview" class="section active">
     <div class="grid">
-      <div class="card"><h3>Operating Mode &amp; Session</h3><div class="metric" id="ov-mode">-</div><div id="ov-session" style="color:var(--muted);font-size:12px;margin-top:6px;">-</div></div>
-      <div class="card"><h3>FYERS Market Data API</h3><div class="metric" id="ov-fyers">-</div><div id="ov-fyers-detail" style="color:var(--muted);font-size:12px;margin-top:6px;">-</div></div>
-      <div class="card"><h3>MegaBull Paper API</h3><div class="metric" id="ov-mb">-</div><div id="ov-mb-detail" style="color:var(--muted);font-size:12px;margin-top:6px;">-</div></div>
-      <div class="card"><h3>Market Status &amp; Capital</h3><div class="metric" id="ov-market">-</div><div id="ov-cap" style="color:var(--muted);font-size:12px;margin-top:6px;">Capital Baseline: ₹50,000</div></div>
+      <div class="card">
+        <h3>Operating Mode &amp; Session</h3>
+        <div class="metric" id="ov-mode">-</div>
+        <div class="subtext" id="ov-session">-</div>
+      </div>
+      <div class="card">
+        <h3>FYERS Market Data API</h3>
+        <div class="metric" id="ov-fyers">-</div>
+        <div class="subtext" id="ov-fyers-detail">-</div>
+      </div>
+      <div class="card">
+        <h3>MegaBull Paper API</h3>
+        <div class="metric" id="ov-mb">-</div>
+        <div class="subtext" id="ov-mb-detail">-</div>
+      </div>
+      <div class="card">
+        <h3>Market Status &amp; Baseline</h3>
+        <div class="metric" id="ov-market">-</div>
+        <div class="subtext" id="ov-cap">Capital Baseline: ₹50,000</div>
+      </div>
     </div>
-    <div class="controls-bar" style="margin-bottom:14px;">
-      <button class="btn primary" onclick="sendControl('refresh_connectivity', {})">Re-check Provider Connectivity</button>
+
+    <div class="card" style="margin-bottom:18px;">
+      <div class="card-header">
+        <h3>Approved Risk Policy &amp; Safety Guardrails</h3>
+        <button class="btn primary" onclick="sendControl('refresh_connectivity', {})">Re-check Provider Connectivity</button>
+      </div>
+      <div class="kv-grid" id="ov-policy-grid"></div>
+      <div id="ov-warnings-box" style="margin-top:12px;"></div>
+      <details class="raw-toggle">
+        <summary>View Raw Overview JSON</summary>
+        <pre id="ov-json">Loading...</pre>
+      </details>
     </div>
-    <div class="card"><h3>Approved Risk Policy &amp; Runtime Status</h3><pre id="ov-json">Loading...</pre></div>
   </section>
 
+  <!-- 2. MARKET INTELLIGENCE -->
   <section id="sec-intelligence" class="section">
-    <div class="card"><h3>NIFTY &amp; BANKNIFTY Multi-Timeframe Intelligence &amp; Regimes</h3><pre id="int-json">Loading...</pre></div>
+    <div class="card" style="margin-bottom:18px;">
+      <div class="card-header">
+        <h3>Cross-Index &amp; Live Signal Summary</h3>
+        <span class="badge" id="int-halt-badge">AWAITING TICKS</span>
+      </div>
+      <div id="int-summary-grid" class="kv-grid">
+        <div class="empty-state">No market intelligence ticks processed yet. Run a live or replayed shadow session to populate multi-timeframe analytics.</div>
+      </div>
+    </div>
+    <div id="int-indices-wrap" class="grid-2"></div>
+    <div class="card">
+      <details class="raw-toggle" open>
+        <summary>Market Intelligence Payload</summary>
+        <pre id="int-json">Loading...</pre>
+      </details>
+    </div>
   </section>
 
+  <!-- 3. STRATEGY LABORATORY -->
   <section id="sec-strategies" class="section">
-    <div class="card"><h3>Registered Strategies &amp; Two-Stage Qualification</h3><pre id="str-json">Loading...</pre></div>
+    <div class="card">
+      <div class="card-header">
+        <h3>Registered Strategies &amp; Two-Stage Qualification</h3>
+        <button class="btn ghost" onclick="refreshAll()">Refresh</button>
+      </div>
+      <div id="str-table-wrap"></div>
+      <details class="raw-toggle">
+        <summary>View Raw Strategy JSON</summary>
+        <pre id="str-json">Loading...</pre>
+      </details>
+    </div>
   </section>
 
+  <!-- 4. PAPER TRADING -->
   <section id="sec-paper" class="section">
-    <div class="card"><h3>MegaBull Paper Position, Orders &amp; Trade History</h3><pre id="pap-json">Loading...</pre></div>
+    <div class="grid-2">
+      <div class="card">
+        <h3>Active Paper Position</h3>
+        <div id="pap-active-box"><div class="empty-state">Flat — no active paper position.</div></div>
+      </div>
+      <div class="card">
+        <h3>Submitted Order Intents</h3>
+        <div id="pap-intents-box"><div class="empty-state">No submitted order intents in current session.</div></div>
+      </div>
+    </div>
+    <div class="card">
+      <h3>Completed Paper Trades</h3>
+      <div id="pap-trades-box"></div>
+      <details class="raw-toggle">
+        <summary>View Raw Paper Trading JSON</summary>
+        <pre id="pap-json">Loading...</pre>
+      </details>
+    </div>
   </section>
 
+  <!-- 5. PORTFOLIO & RISK -->
   <section id="sec-portfolio" class="section">
     <div class="grid">
-      <div class="card"><h3>Current Equity</h3><div class="metric" id="pf-eq">-</div></div>
-      <div class="card"><h3>Realized PnL Today</h3><div class="metric" id="pf-day">-</div></div>
-      <div class="card"><h3>Baseline Drawdown</h3><div class="metric" id="pf-dd">-</div></div>
-      <div class="card"><h3>Trades Today</h3><div class="metric" id="pf-cnt">-</div></div>
+      <div class="card">
+        <h3>Current Equity</h3>
+        <div class="metric" id="pf-eq">-</div>
+        <div class="subtext">Baseline ₹50,000 fixed capital</div>
+      </div>
+      <div class="card">
+        <h3>Realized PnL Today</h3>
+        <div class="metric" id="pf-day">-</div>
+        <div class="progress-wrap">
+          <div class="progress-meta"><span>Daily Loss Limit</span><span id="pf-day-limit">₹1,000</span></div>
+          <div class="progress-track"><div class="progress-fill" id="pf-day-bar" style="width:0%"></div></div>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Baseline Drawdown</h3>
+        <div class="metric" id="pf-dd">-</div>
+        <div class="progress-wrap">
+          <div class="progress-meta"><span>Max Drawdown</span><span id="pf-dd-limit">₹5,000</span></div>
+          <div class="progress-track"><div class="progress-fill" id="pf-dd-bar" style="width:0%"></div></div>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Trades Today</h3>
+        <div class="metric" id="pf-cnt">-</div>
+        <div class="progress-wrap">
+          <div class="progress-meta"><span>Daily Trade Cap</span><span>Max 3</span></div>
+          <div class="progress-track"><div class="progress-fill" id="pf-cnt-bar" style="width:0%"></div></div>
+        </div>
+      </div>
     </div>
-    <div class="card"><h3>Portfolio Risk State</h3><pre id="pf-json">Loading...</pre></div>
+    <div class="card">
+      <h3>Risk Latches &amp; Ledger Details</h3>
+      <div id="pf-latches" class="kv-grid"></div>
+      <details class="raw-toggle">
+        <summary>View Raw Portfolio JSON</summary>
+        <pre id="pf-json">Loading...</pre>
+      </details>
+    </div>
   </section>
 
+  <!-- 6. RESEARCH ANALYTICS -->
   <section id="sec-research" class="section">
     <div class="card">
-      <h3>Discovery, Backtests &amp; Walk-Forward Results</h3>
-      <div class="controls-bar" style="margin-bottom:12px;">
+      <div class="card-header">
+        <h3>Discovery, Cost-Aware Backtests &amp; Stage A Qualification</h3>
         <button class="btn primary" onclick="sendControl('run_research', {allow_bsm_proxy: true})">Run Offline Discovery &amp; Qualification (Archived Sessions)</button>
       </div>
-      <pre id="res-json">Click above to evaluate archived sessions.</pre>
+      <div id="res-table-wrap"><div class="empty-state">Click "Run Offline Discovery &amp; Qualification" to evaluate the 7 archived March 2026 sessions.</div></div>
+      <details class="raw-toggle">
+        <summary>View Raw Research JSON</summary>
+        <pre id="res-json">Click above to evaluate archived sessions.</pre>
+      </details>
     </div>
   </section>
 
+  <!-- 7. DATA CENTRE -->
   <section id="sec-data" class="section">
-    <div class="card"><h3>Archive Coverage, Disk Health &amp; Provider Connectivity</h3><pre id="dat-json">Loading...</pre></div>
+    <div class="grid" id="dat-summary-grid"></div>
+    <div class="card">
+      <h3>Verified Historical Index Archive Coverage</h3>
+      <div id="dat-sessions-wrap"></div>
+      <details class="raw-toggle">
+        <summary>View Raw Data Centre JSON</summary>
+        <pre id="dat-json">Loading...</pre>
+      </details>
+    </div>
   </section>
 
+  <!-- 8. AUDIT & LOGS -->
   <section id="sec-audit" class="section">
-    <div class="card"><h3>Explainable Decisions, Rejections &amp; Daily Reports</h3><pre id="aud-json">Loading...</pre></div>
+    <div class="card">
+      <h3>Explainable Decisions, Rejections &amp; System Errors</h3>
+      <div id="aud-table-wrap"></div>
+      <details class="raw-toggle">
+        <summary>View Raw Audit JSON</summary>
+        <pre id="aud-json">Loading...</pre>
+      </details>
+    </div>
   </section>
 
+  <!-- 9. CONTROLS -->
   <section id="sec-controls" class="section">
     <div class="card">
       <h3>Operational &amp; Safety Controls</h3>
+      <p class="subtext" style="margin-bottom:14px;">
+        Paper mode remains strictly locked to Stage-A qualified strategies with observed option evidence. Shadow mode evaluates live or archived signals without placing orders.
+      </p>
       <div class="controls-bar">
         <button class="btn" onclick="sendControl('set_mode', {mode:'shadow'})">Set Shadow Mode</button>
         <button class="btn primary" onclick="sendControl('set_mode', {mode:'paper'})">Set Paper Mode</button>
         <button class="btn" onclick="sendControl('pause', {})">Pause Entries</button>
         <button class="btn good" onclick="sendControl('resume', {})">Resume</button>
         <button class="btn" onclick="sendControl('clear_intervention', {note:'operator_approved'})">Clear Crash/Intervention Latch</button>
+        <button class="btn primary" onclick="sendControl('refresh_connectivity', {})">Refresh Connectivity</button>
         <button class="btn danger" onclick="sendControl('emergency_stop', {})">EMERGENCY SHUTDOWN</button>
       </div>
-      <pre id="ctl-json" style="margin-top:14px;">Ready.</pre>
+      <details class="raw-toggle" open>
+        <summary>Last Control Response</summary>
+        <pre id="ctl-json">Ready.</pre>
+      </details>
     </div>
   </section>
 </main>
+
+<div id="toast" class="toast"></div>
+
 <script>
 const tabButtons = document.querySelectorAll('#tabs button');
 const sections = document.querySelectorAll('.section');
@@ -137,12 +454,24 @@ tabButtons.forEach(btn => btn.addEventListener('click', () => {
   document.getElementById('sec-' + btn.dataset.tab).classList.add('active');
 }));
 
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  setTimeout(() => el.classList.remove('show'), 2600);
+}
+
 async function getJson(url) {
   const r = await fetch(url);
   return await r.json();
 }
 
 async function sendControl(action, payload) {
+  showToast('Executing ' + action + '...');
   const r = await fetch('/api/controls', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
@@ -153,7 +482,138 @@ async function sendControl(action, payload) {
   if (action === 'run_research') {
     document.getElementById('res-json').textContent = JSON.stringify(data, null, 2);
   }
+  showToast(data.error ? ('Error: ' + data.error) : ('Completed: ' + action));
   await refreshAll();
+}
+
+function renderBadge(label, cls) {
+  return '<span class="badge ' + cls + '"><span class="dot"></span>' + esc(label) + '</span>';
+}
+
+function renderPolicy(policy) {
+  if (!policy) return '';
+  const items = [
+    ['Starting Capital', '₹' + Number(policy.starting_capital_inr).toLocaleString('en-IN')],
+    ['Max Risk / Trade', '₹' + policy.planned_trade_risk_inr],
+    ['Daily Loss Limit', '₹' + policy.daily_loss_limit_inr],
+    ['Max Drawdown', '₹' + policy.baseline_drawdown_limit_inr],
+    ['Max Open Positions', policy.max_open_positions],
+    ['Max Trades / Day', policy.max_completed_trades_per_day],
+    ['Min Net R:R', '1 : ' + policy.initial_min_net_reward_per_risk],
+    ['Permitted Scope', (policy.permitted_entries || []).join(', ') + ' (Intraday)'],
+  ];
+  return items.map(([k, v]) => '<div class="kv-item"><div class="k">' + esc(k) + '</div><div class="v">' + esc(v) + '</div></div>').join('');
+}
+
+function renderIntelligence(intel) {
+  const badge = document.getElementById('int-halt-badge');
+  const sumGrid = document.getElementById('int-summary-grid');
+  const wrap = document.getElementById('int-indices-wrap');
+  if (!intel || intel.status === 'INSUFFICIENT DATA') {
+    badge.className = 'badge warn';
+    badge.textContent = 'AWAITING MARKET TICKS';
+    wrap.innerHTML = '';
+    return;
+  }
+  badge.className = intel.halt_entries ? 'badge bad' : 'badge good';
+  badge.textContent = intel.halt_entries ? 'SHOCK HALT ACTIVE' : 'NORMAL FLOW';
+  const cross = intel.cross_index || {};
+  sumGrid.innerHTML = [
+    ['As Of (UTC)', intel.as_of_utc || '-'],
+    ['Cross-Index Corr (15m)', cross.correlation ?? '-'],
+    ['Divergence State', cross.divergence || '-'],
+    ['Rel Strength (BN - N)', cross.relative_strength_diff != null ? (cross.relative_strength_diff * 100).toFixed(3) + '%' : '-'],
+  ].map(([k, v]) => '<div class="kv-item"><div class="k">' + esc(k) + '</div><div class="v">' + esc(v) + '</div></div>').join('');
+
+  const indices = intel.indices || {};
+  wrap.innerHTML = Object.entries(indices).map(([sym, view]) => {
+    const tfs = view.timeframes || {};
+    const rows = ['1','3','5','15','30'].map(tf => {
+      const d = tfs[tf] || {};
+      const dirCls = d.direction === 'bullish' ? 'num-good' : d.direction === 'bearish' ? 'num-bad' : '';
+      return '<tr><td class="mono">' + tf + 'm</td><td>' + esc(d.status || '-') + '</td><td class="' + dirCls + '">' + esc(d.direction || '-') + '</td><td class="mono">' + (d.score ?? '-') + '</td><td class="mono">' + (d.rsi_14 ?? '-') + '</td></tr>';
+    }).join('');
+    return '<div class="card"><div class="card-header"><h3>' + esc(sym) + '</h3>' + renderBadge(view.regime?.primary_regime || 'unknown', 'info') + '</div>'
+      + '<div class="kv-grid" style="margin-bottom:12px;">'
+      + '<div class="kv-item"><div class="k">Latest Close</div><div class="v">' + esc(view.latest_close ?? '-') + '</div></div>'
+      + '<div class="kv-item"><div class="k">Composite Score</div><div class="v">' + esc(view.composite_score ?? '-') + '</div></div>'
+      + '<div class="kv-item"><div class="k">Uncertainty</div><div class="v">' + esc(view.uncertainty ?? '-') + '</div></div>'
+      + '</div><div class="table-wrap"><table><thead><tr><th>TF</th><th>Status</th><th>Bias</th><th>Score</th><th>RSI(14)</th></tr></thead><tbody>' + rows + '</tbody></table></div></div>';
+  }).join('');
+}
+
+function renderStrategies(str) {
+  const list = str.strategies || [];
+  if (!list.length) {
+    document.getElementById('str-table-wrap').innerHTML = '<div class="empty-state">No strategies registered.</div>';
+    return;
+  }
+  const rows = list.map(s => {
+    const q = s.qualification;
+    const stageA = q?.stage_a_eligible ? renderBadge('STAGE A ELIGIBLE', 'good') : renderBadge(q?.status || 'CANDIDATE', 'warn');
+    return '<tr><td class="mono">' + esc(s.strategy_id) + '</td><td class="mono">' + esc(s.version) + '</td><td>' + stageA + '</td><td>' + esc(s.description) + '</td><td class="mono">' + esc(JSON.stringify(s.parameters)) + '</td></tr>';
+  }).join('');
+  document.getElementById('str-table-wrap').innerHTML = '<div class="table-wrap"><table><thead><tr><th>Strategy ID</th><th>Version</th><th>Qualification</th><th>Description</th><th>Parameters</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+}
+
+function renderPaper(pap) {
+  const act = pap.active_position;
+  document.getElementById('pap-active-box').innerHTML = act
+    ? '<div class="kv-grid">' + Object.entries(act).map(([k, v]) => '<div class="kv-item"><div class="k">' + esc(k) + '</div><div class="v">' + esc(v) + '</div></div>').join('') + '</div>'
+    : '<div class="empty-state">Flat — no active paper position.</div>';
+
+  const intents = pap.submitted_intents || [];
+  document.getElementById('pap-intents-box').innerHTML = intents.length
+    ? '<div class="table-wrap"><table><thead><tr><th>Intent</th><th>Order ID</th><th>Units</th><th>Price</th><th>Status</th></tr></thead><tbody>'
+      + intents.map(i => '<tr><td class="mono">' + esc((i.intent_id || '').slice(0,8)) + '</td><td class="mono">' + esc(i.order_id) + '</td><td class="mono">' + esc(i.units) + '</td><td class="mono">₹' + esc(i.price) + '</td><td>' + esc(i.status) + '</td></tr>').join('') + '</tbody></table></div>'
+    : '<div class="empty-state">No submitted order intents.</div>';
+
+  const trades = pap.completed_trades || [];
+  document.getElementById('pap-trades-box').innerHTML = trades.length
+    ? '<div class="table-wrap"><table><thead><tr><th>Symbol</th><th>Strategy</th><th>Entry</th><th>Exit</th><th>Net PnL</th><th>Reason</th></tr></thead><tbody>'
+      + trades.map(t => {
+        const cls = Number(t.net_pnl_inr) >= 0 ? 'num-good' : 'num-bad';
+        return '<tr><td class="mono">' + esc(t.option_symbol) + '</td><td class="mono">' + esc(t.strategy_id) + '</td><td class="mono">' + esc(t.entry_price) + '</td><td class="mono">' + esc(t.exit_price) + '</td><td class="mono ' + cls + '">₹' + esc(t.net_pnl_inr) + '</td><td>' + esc(t.exit_reason) + '</td></tr>';
+      }).join('') + '</tbody></table></div>'
+    : '<div class="empty-state">No completed paper trades yet.</div>';
+}
+
+function renderResearch(res) {
+  const disc = res.discovery;
+  if (!disc || !disc.candidates) return;
+  const rows = disc.candidates.map(c => {
+    const m = c.metrics || {};
+    const pnl = Number(m.net_pnl_inr || 0);
+    const cls = pnl > 0 ? 'num-good' : pnl < 0 ? 'num-bad' : '';
+    const q = (res.qualifications || {})[c.strategy_id];
+    const st = q ? renderBadge(q.status, q.stage_a_eligible ? 'good' : 'warn') : renderBadge('CANDIDATE', 'warn');
+    return '<tr><td class="mono">' + esc(c.strategy_id) + '@' + esc(c.strategy_version) + '</td><td>' + st + '</td><td class="mono">' + esc(c.trade_count) + '</td><td class="mono">' + ((m.win_rate || 0) * 100).toFixed(1) + '%</td><td class="mono ' + cls + '">₹' + esc(m.net_pnl_inr || '0.00') + '</td><td class="mono">' + esc(m.profit_factor ?? 0) + '</td><td class="mono">' + esc(m.max_drawdown_inr || '0.00') + '</td><td class="mono">' + esc(c.data_fidelity) + '</td></tr>';
+  }).join('');
+  document.getElementById('res-table-wrap').innerHTML = '<div class="table-wrap"><table><thead><tr><th>Candidate</th><th>Stage A</th><th>Trades</th><th>Win %</th><th>Net PnL</th><th>Profit Factor</th><th>Max DD</th><th>Data Fidelity</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+}
+
+function renderData(dat) {
+  const disk = dat.disk || {};
+  document.getElementById('dat-summary-grid').innerHTML = [
+    ['Disk Free Space', (disk.free_gb ?? '-') + ' GB', disk.healthy ? 'Healthy' : 'Low Space'],
+    ['Verified Index Series', dat.sessions_count ?? 0, (dat.archive_issues || []).length ? 'Archive Issues Found' : '0 Archive Issues'],
+    ['FYERS Live Feed', dat.connectivity?.fyers?.connected ? 'ONLINE' : (dat.connectivity?.fyers?.status || 'OFFLINE').toUpperCase(), dat.connectivity?.fyers?.error || 'Read-only verified'],
+    ['MegaBull Paper API', dat.connectivity?.megabull?.connected ? 'ONLINE' : (dat.connectivity?.megabull?.status || 'OFFLINE').toUpperCase(), dat.connectivity?.megabull?.error || 'Read-only verified'],
+  ].map(([t, m, s]) => '<div class="card"><h3>' + esc(t) + '</h3><div class="metric">' + esc(m) + '</div><div class="subtext">' + esc(s) + '</div></div>').join('');
+
+  const sessions = dat.sessions || [];
+  document.getElementById('dat-sessions-wrap').innerHTML = sessions.length
+    ? '<div class="table-wrap"><table><thead><tr><th>Symbol</th><th>IST Date</th><th>Quality</th><th>Minutes</th><th>Rows</th><th>Raw=Parquet</th></tr></thead><tbody>'
+      + sessions.map(s => '<tr><td class="mono">' + esc(s.symbol) + '</td><td class="mono">' + esc(s.day_ist) + '</td><td>' + renderBadge(s.quality, s.quality === 'observed' ? 'good' : 'warn') + '</td><td>' + esc(s.minute_check?.status) + '</td><td class="mono">' + esc(s.rows ?? '-') + '</td><td>' + (s.raw_parquet_match ? 'Yes' : 'No') + '</td></tr>').join('') + '</tbody></table></div>'
+    : '<div class="empty-state">No archived sessions scanned.</div>';
+}
+
+function renderAudit(aud) {
+  const decs = aud.decisions || [];
+  document.getElementById('aud-table-wrap').innerHTML = decs.length
+    ? '<div class="table-wrap"><table><thead><tr><th>Timestamp (UTC)</th><th>Mode</th><th>Decision</th><th>Blockers / Rationale</th><th>Execution</th></tr></thead><tbody>'
+      + decs.slice(0, 30).map(d => '<tr><td class="mono">' + esc(d.as_of_utc) + '</td><td>' + esc(d.mode) + '</td><td>' + renderBadge(d.decision, d.decision === 'TRADE CANDIDATE' ? 'good' : 'info') + '</td><td class="mono">' + esc((d.blockers || []).join(', ') || d.selected_opportunity?.rationale || '-') + '</td><td class="mono">' + esc(d.execution?.status || '-') + '</td></tr>').join('') + '</tbody></table></div>'
+    : '<div class="empty-state">No decision audit entries recorded in this runtime yet.</div>';
 }
 
 async function refreshAll() {
@@ -163,9 +623,17 @@ async function refreshAll() {
       getJson('/api/paper-trading'), getJson('/api/portfolio'), getJson('/api/research'),
       getJson('/api/data-centre'), getJson('/api/audit')
     ]);
-    document.getElementById('hdr-mode').textContent = 'MODE: ' + (ov.mode || 'unknown').toUpperCase();
+
+    document.getElementById('hdr-updated').textContent = 'Updated: ' + new Date().toLocaleTimeString();
+    const hdrMode = document.getElementById('hdr-mode');
+    hdrMode.className = 'badge ' + (ov.mode === 'paper' ? 'good' : 'info');
+    hdrMode.innerHTML = '<span class="dot"></span>MODE: ' + esc((ov.mode || 'unknown').toUpperCase());
+
     const st = ov.emergency_stop ? 'EMERGENCY STOP' : ov.crash_uncertain ? 'UNCERTAIN' : ov.paused ? 'PAUSED' : (ov.session_active ? 'SESSION ACTIVE' : 'IDLE / STANDBY');
-    document.getElementById('hdr-status').textContent = 'STATUS: ' + st;
+    const hdrSt = document.getElementById('hdr-status');
+    hdrSt.className = 'badge ' + ((ov.emergency_stop || ov.crash_uncertain) ? 'bad' : ov.paused ? 'warn' : ov.session_active ? 'good' : 'info');
+    hdrSt.innerHTML = '<span class="dot"></span>STATUS: ' + esc(st);
+
     document.getElementById('ov-mode').textContent = (ov.mode || '-').toUpperCase();
     document.getElementById('ov-session').textContent = ov.session_active ? 'Trading session active' : 'Trading session inactive (phase: ' + (ov.last_phase || 'idle') + ')';
 
@@ -174,32 +642,69 @@ async function refreshAll() {
     const fyEl = document.getElementById('ov-fyers');
     fyEl.textContent = fy.connected ? 'CONNECTED' : (fyLabels[fy.status] || 'OFFLINE');
     fyEl.style.color = fy.connected ? 'var(--good)' : (fy.token_expired ? 'var(--warn)' : 'var(--bad)');
-    document.getElementById('ov-fyers-detail').textContent = fy.connected ? ('Verified via ' + (fy.verified_via || 'quotes') + ' (' + (fy.symbol || 'NIFTY') + ')') : (fy.error || 'Not verified');
+    document.getElementById('ov-fyers-detail').textContent = fy.connected ? ('Verified via ' + (fy.verified_via || 'quotes') + ' (' + (fy.symbol || 'NIFTY') + (fy.ltp ? ' · ' + fy.ltp : '') + ')') : (fy.error || 'Not verified');
 
     const mb = ov.connectivity?.megabull || {};
     const mbLabels = {connected: 'CONNECTED', auth_failed: 'AUTH FAILED', missing_credentials: 'NO CREDENTIALS', unreachable: 'UNREACHABLE'};
     const mbEl = document.getElementById('ov-mb');
     mbEl.textContent = mb.connected ? 'CONNECTED' : (mbLabels[mb.status] || 'OFFLINE');
     mbEl.style.color = mb.connected ? 'var(--good)' : 'var(--bad)';
-    document.getElementById('ov-mb-detail').textContent = mb.connected ? ('Verified via ' + (mb.verified_via || 'read-only API')) : (mb.error || 'Not verified');
+    document.getElementById('ov-mb-detail').textContent = mb.connected ? ('Verified via ' + (mb.verified_via || 'read-only API') + ' (Open: ' + (mb.open_orders ?? 0) + ', Pos: ' + (mb.positions ?? 0) + ')') : (mb.error || 'Not verified');
 
     const mkt = ov.market_status || {};
     document.getElementById('ov-market').textContent = (mkt.phase || 'unknown').replace(/_/g, ' ').toUpperCase();
-    document.getElementById('ov-cap').textContent = (mkt.reason || '') + ' · Capital ₹' + (ov.policy?.starting_capital_inr || 50000);
+    document.getElementById('ov-cap').textContent = (mkt.reason || '') + ' · Capital ₹' + Number(ov.policy?.starting_capital_inr || 50000).toLocaleString('en-IN');
+
+    document.getElementById('ov-policy-grid').innerHTML = renderPolicy(ov.policy);
+    document.getElementById('ov-warnings-box').innerHTML = (ov.warnings && ov.warnings.length)
+      ? '<div class="badge bad">' + esc(ov.warnings[ov.warnings.length - 1]) + '</div>' : '';
+
     document.getElementById('ov-json').textContent = JSON.stringify(ov, null, 2);
     document.getElementById('int-json').textContent = JSON.stringify(intel, null, 2);
     document.getElementById('str-json').textContent = JSON.stringify(str, null, 2);
     document.getElementById('pap-json').textContent = JSON.stringify(pap, null, 2);
-    document.getElementById('pf-eq').textContent = '₹' + pf.current_equity_inr;
-    document.getElementById('pf-day').textContent = '₹' + pf.realized_pnl_today_inr;
-    document.getElementById('pf-dd').textContent = '₹' + pf.drawdown_from_baseline_inr;
-    document.getElementById('pf-cnt').textContent = pf.completed_today + ' / ' + pf.max_trades_per_day;
     document.getElementById('pf-json').textContent = JSON.stringify(pf, null, 2);
     if (res.discovery) document.getElementById('res-json').textContent = JSON.stringify(res, null, 2);
     document.getElementById('dat-json').textContent = JSON.stringify(dat, null, 2);
     document.getElementById('aud-json').textContent = JSON.stringify(aud, null, 2);
+
+    document.getElementById('pf-eq').textContent = '₹' + Number(pf.current_equity_inr || 0).toLocaleString('en-IN');
+    const dayPnl = Number(pf.realized_pnl_today_inr || 0);
+    const dayEl = document.getElementById('pf-day');
+    dayEl.textContent = (dayPnl >= 0 ? '+₹' : '-₹') + Math.abs(dayPnl).toFixed(2);
+    dayEl.style.color = dayPnl > 0 ? 'var(--good)' : dayPnl < 0 ? 'var(--bad)' : 'var(--text)';
+    const dayLossPct = Math.min(100, Math.max(0, (-dayPnl / (pf.daily_loss_limit_inr || 1000)) * 100));
+    const dayBar = document.getElementById('pf-day-bar');
+    dayBar.style.width = dayLossPct + '%';
+    dayBar.className = 'progress-fill ' + (dayLossPct >= 80 ? 'bad' : dayLossPct >= 40 ? 'warn' : '');
+
+    const dd = Number(pf.drawdown_from_baseline_inr || 0);
+    document.getElementById('pf-dd').textContent = '₹' + dd.toFixed(2);
+    const ddPct = Math.min(100, Math.max(0, (dd / (pf.max_drawdown_limit_inr || 5000)) * 100));
+    const ddBar = document.getElementById('pf-dd-bar');
+    ddBar.style.width = ddPct + '%';
+    ddBar.className = 'progress-fill ' + (ddPct >= 80 ? 'bad' : ddPct >= 40 ? 'warn' : '');
+
+    document.getElementById('pf-cnt').textContent = (pf.completed_today ?? 0) + ' / ' + (pf.max_trades_per_day ?? 3);
+    const cntPct = Math.min(100, ((pf.completed_today || 0) / (pf.max_trades_per_day || 3)) * 100);
+    document.getElementById('pf-cnt-bar').style.width = cntPct + '%';
+
+    document.getElementById('pf-latches').innerHTML = [
+      ['Daily Stop Latched', pf.daily_stop ? 'YES — ENTRIES HALTED' : 'No'],
+      ['Drawdown Intervention', pf.intervention_required ? 'REQUIRED' : 'No'],
+      ['Uncertain State', pf.uncertain ? 'YES — RECONCILE' : 'No'],
+      ['Total Realized PnL', '₹' + (pf.total_realized_pnl_inr ?? '0.00')],
+    ].map(([k, v]) => '<div class="kv-item"><div class="k">' + esc(k) + '</div><div class="v">' + esc(v) + '</div></div>').join('');
+
+    renderIntelligence(intel);
+    renderStrategies(str);
+    renderPaper(pap);
+    renderResearch(res);
+    renderData(dat);
+    renderAudit(aud);
   } catch (e) { console.error(e); }
 }
+
 refreshAll();
 setInterval(refreshAll, 10000);
 </script>
