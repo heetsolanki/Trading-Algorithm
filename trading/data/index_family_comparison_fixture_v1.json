@@ -1,0 +1,14 @@
+{
+  "protocol": "index_family_paired_sessions_fixture_v1",
+  "evidence": "SOFTWARE FIXTURE",
+  "family_plan_sha256": "1e6e7713bc450f92b657be8473cef4eda08a6ec0f0ab52a40e3e413c42a2435d",
+  "family_report_sha256": "2cf3a3202ccff10e8353e0326fba472d8fd78ca520e5a7696f1e75238e253e1e",
+  "indices": ["NSE:NIFTY50-INDEX", "NSE:NIFTYBANK-INDEX"],
+  "sampling": ["all_rows", "non_overlapping"],
+  "reference_mae_fields": ["prior_mean_mae", "zero_mae"],
+  "unit": "One evaluation session containing both indices, with equal index weights.",
+  "contrast": "Candidate MAE minus each reference MAE in fractional index return. Use the retained per-index MAEs. Negative favors the candidate.",
+  "aggregation": "Average within each session, then equally across sessions, separately by variant, sampling rule and reference. Round displayed contrasts half-even to 12 decimal places only after averaging.",
+  "selection": "Keep all family members in declared order. Keep the two sampling rules separate.",
+  "inference": "Descriptive fixture verification only. Session independence is unverified. No significance test, winner selection or qualification."
+}
