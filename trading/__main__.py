@@ -33,6 +33,7 @@ def main(argv=None):
     paper = commands.add_parser("megabull-readonly", help="Inspect the paper account's orders and positions")
     paper.add_argument("--verify", metavar="RECEIPT", help="Verify an existing read receipt offline")
     commands.add_parser("index-experiment-plan", help="Show the registered development experiment and session splits")
+    commands.add_parser("experiment-attempts", help="List recorded development attempts and unlinked reports")
     commands.add_parser("holdout-status", help="Inspect final holdout declarations and use without accessing market data")
     declaration = commands.add_parser("declare-holdout", help="Register a frozen final holdout metadata manifest")
     declaration.add_argument("manifest", type=Path, help="UTF-8 JSON manifest")
@@ -44,7 +45,7 @@ def main(argv=None):
     experiment.add_argument(
         "--record",
         action="store_true",
-        help="Save the completed experiment in the local audit catalog",
+        help="Record the attempt before evaluation and save its outcome in the local audit catalog",
     )
 
     qualification = commands.add_parser(
@@ -167,15 +168,13 @@ def main(argv=None):
             result = experiment_plan()
 
         elif args.command == "index-experiment":
-            from .index_experiment import run_experiment
+            from .index_experiment import run_experiment, run_recorded_experiment
 
-            result = run_experiment(args.archive)
+            result = run_recorded_experiment(args.archive) if args.record else run_experiment(args.archive)
+        elif args.command == "experiment-attempts":
+            from .catalog import experiment_attempt_history
 
-            if args.record:
-                from .catalog import record_strategy_experiment
-
-                receipt = record_strategy_experiment(result)
-                result["persistence"] = receipt
+            result = experiment_attempt_history()
 
         elif args.command == "strategy-qualification":
             from .qualification import assess_registered_experiment, qualification_history

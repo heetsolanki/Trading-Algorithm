@@ -373,6 +373,10 @@ Run `.\.venv\Scripts\python.exe -m trading index-experiment-plan` offline to see
 
 With the archive owner's read-only catalog settings, run `.\.venv\Scripts\python.exe -m trading index-experiment`. For each index and evaluation date, the report gives the earlier dates used for training, the number of rows and fitted forecast per sign, the count of fallback predictions, and the mean absolute errors of all three forecasts. Each sampling rule has a digest of the ordered anchor times, maturity times and predictions. Errors and forecasts are fractional index returns. Multiply by 10,000 for basis points.
 
+On a writable local connection, `index-experiment --record` saves the exact specification before the evaluation reads development data. A successful run links the attempt and completed report in one transaction. Each retry has a distinct attempt ID. Reproducing the same result reuses its report digest. A failure records its phase. An interrupted process can leave an attempt in the started state.
+
+Use `experiment-attempts` on a read-only connection to see the recorded history and reports without a linked attempt. Earlier reports retain their original identity. Runs without `--record` are read-only reproductions and do not enter this inventory. Attempt counts alone cannot establish the number of independent hypotheses tested.
+
 ## Offline research decisions
 
 ### Inspect a candidate's qualification evidence

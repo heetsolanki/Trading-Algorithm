@@ -7,7 +7,7 @@ from decimal import Decimal, localcontext
 from pathlib import Path
 
 from .archive import json_digest
-from .catalog import replay_catalog_sessions
+from .catalog import fail_experiment_attempt, record_strategy_experiment, replay_catalog_sessions, start_experiment_attempt
 from .history import SYMBOLS
 from .index_baseline import index_baseline, non_overlapping_rows
 from .index_features import CALCULATION, fraction_text
@@ -118,3 +118,16 @@ def run_experiment(root):
         decision="NO TRADE",
         entries_enabled=False,
     )
+
+
+def run_recorded_experiment(root):
+    attempt = start_experiment_attempt(experiment_plan()["specification"])
+    phase = "evaluation"
+    try:
+        result = run_experiment(root)
+        phase = "recording"
+        receipt = record_strategy_experiment(result, attempt_id=attempt)
+    except Exception:
+        fail_experiment_attempt(attempt, phase)
+        raise
+    return dict(result, persistence=dict(receipt, attempt_id=attempt))

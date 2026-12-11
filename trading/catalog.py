@@ -22,6 +22,7 @@ PORTFOLIO_MIGRATION = MIGRATION.with_name("003_portfolio_risk.sql")
 EXPERIMENT_MIGRATION = MIGRATION.with_name("004_strategy_experiments.sql")
 QUALIFICATION_MIGRATION = MIGRATION.with_name("005_qualification_assessments.sql")
 HOLDOUT_MIGRATION = MIGRATION.with_name("006_holdout_plans.sql")
+ATTEMPT_MIGRATION = MIGRATION.with_name("007_experiment_attempts.sql")
 INDEX_ORDER = (SYMBOLS["NIFTY"], SYMBOLS["BANKNIFTY"])
 
 
@@ -40,7 +41,8 @@ def database():
 
 
 
-def _schema(conn, *, install, decisions=False, portfolio=False, experiments=False, qualifications=False, holdouts=False):
+def _schema(conn, *, install, decisions=False, portfolio=False, experiments=False, qualifications=False, holdouts=False,
+            attempts=False):
     scripts = [
         p.read_text(encoding="utf-8")
         for p in (
@@ -50,6 +52,7 @@ def _schema(conn, *, install, decisions=False, portfolio=False, experiments=Fals
             EXPERIMENT_MIGRATION,
             QUALIFICATION_MIGRATION,
             HOLDOUT_MIGRATION,
+            ATTEMPT_MIGRATION,
         )
     ]
     expected = [
@@ -83,7 +86,9 @@ def _schema(conn, *, install, decisions=False, portfolio=False, experiments=Fals
         )
 
     if install:
-        if holdouts:
+        if attempts:
+            target = 7
+        elif holdouts:
             target = 6
         elif qualifications:
             target = 5
@@ -180,7 +185,23 @@ def _exclude_holdout_dates(conn, days):
         raise ValueError("Development date belongs to a declared final holdout")
 
 
-def record_strategy_experiment(report):
+def start_experiment_attempt(specification):
+    with database() as conn:
+        _schema(conn, install=True, attempts=True)
+        _exclude_holdout_dates(conn, specification["sessions"])
+        attempt, = conn.execute("""INSERT INTO trading_audit.experiment_attempt (specification_sha256,specification)
+                                   VALUES (%s,%s) RETURNING attempt_id""",
+                                (json_digest(specification), Jsonb(specification))).fetchone()
+    return attempt
+
+
+def fail_experiment_attempt(attempt, phase):
+    with database() as conn:
+        conn.execute("""UPDATE trading_audit.experiment_attempt SET outcome='failed', failure_phase=%s,
+                        finished_at=clock_timestamp() WHERE attempt_id=%s AND outcome IS NULL""", (phase, attempt))
+
+
+def record_strategy_experiment(report, *, attempt_id=None):
     """Persist a completed development experiment idempotently."""
     payload = dict(report)
     _validate_strategy_experiment(payload)
@@ -211,6 +232,13 @@ def record_strategy_experiment(report):
             raise ValueError(
                 "Stored experiment disagrees with the supplied report"
             )
+        if attempt_id is not None:
+            updated = conn.execute("""UPDATE trading_audit.experiment_attempt SET outcome='completed',
+                                      finished_at=clock_timestamp(), experiment_sha256=%s WHERE attempt_id=%s
+                                      AND specification_sha256=%s AND specification=%s AND outcome IS NULL""",
+                                   (key, attempt_id, payload["specification_sha256"], Jsonb(payload["specification"])))
+            if updated.rowcount != 1:
+                raise ValueError("Experiment result differs from the open recorded attempt")
 
     return dict(
         experiment_sha256=key,
@@ -218,6 +246,28 @@ def record_strategy_experiment(report):
         decision="NO TRADE",
         entries_enabled=False,
     )
+
+
+def experiment_attempt_history():
+    with database() as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        _schema(conn, install=False)
+        version, = conn.execute("SELECT max(version) FROM trading_audit.migration").fetchone()
+        reports = set()
+        if version >= 4:
+            reports = {key for key, in conn.execute("SELECT experiment_sha256 FROM trading_audit.strategy_experiment")}
+        attempts = []
+        if version >= 7:
+            for attempt, spec_key, spec, started, finished, outcome, phase, report in conn.execute("""
+                    SELECT attempt_id,specification_sha256,specification,started_at,finished_at,outcome,
+                           failure_phase,experiment_sha256 FROM trading_audit.experiment_attempt ORDER BY attempt_id"""):
+                if json_digest(spec) != spec_key:
+                    raise ValueError("Recorded attempt specification digest mismatch")
+                attempts.append(dict(attempt_id=attempt, candidate=spec["experiment"], specification_sha256=spec_key,
+                                     started_at=started.isoformat(), finished_at=finished.isoformat() if finished else None,
+                                     state=outcome or "started", failure_phase=phase, experiment_sha256=report))
+                reports.discard(report)
+    return dict(attempts=attempts, reports_without_linked_attempt=sorted(reports), decision="NO TRADE", entries_enabled=False)
 
 
 def read_strategy_experiment(experiment_sha256):

@@ -1,6 +1,14 @@
 # Development status
 
-**11 December 2026 · Stage 1 development · Chronological holdout scoring verified with software fixtures · Entries disabled**
+**11 December 2026 · Stage 1 development · Recorded research attempts and chronological fixture scoring · Entries disabled**
+
+### Recorded development attempts, 11 December 2026
+
+`index-experiment --record` commits the specification and attempt ID before evaluation can read the development archive. Migration 007 links a completed attempt and its report in one transaction. An unsuccessful run retains its phase and a retry receives a new ID. An interruption can leave the original attempt open. The holdout registry and the attempt registry check for overlapping dates in both directions, including dates from failed attempts.
+
+The owner's read-only `experiment-attempts` check found one existing March report and zero linked attempts. Its original digest is preserved. Earlier or unrecorded research activity cannot be reconstructed from this inventory. Fixtures in disposable databases exercise completion, duplicate results, evaluation and recording failures, interruption, report rollback and holdout date conflicts.
+
+The final verification passed 149 distinct tests, comprising 135 standard/PostgreSQL tests and 14 read-only checks against the inspected development archive. A previous test run hit Windows access denied while renaming a temporary alignment fixture. The full rerun passed without code changes. The dependency check passed.
 
 ### Chronological index holdout scorer, 11 December 2026
 
@@ -124,7 +132,7 @@ The 8 December directive gives priority to an integrated offline decision workfl
 | 1–2 · Data capabilities and offline decisions | The registered index research candidate now runs against completed bars and produces a timestamped decision with field restrictions, model and replay versions, risk outcome and an optional PostgreSQL receipt. |
 | 3 · Central risk and portfolio | Transactional reconciliation, whole-lot risk checks, reservations, loss stops and March session-close exposure review are software-tested. The installed ledger has no account evidence. Actual exit scheduling/execution, broker cutoffs, operator recovery and strategy suspension remain open. |
 | 4 · MegaBull feasibility | Read-only order/position capture and offline verification are software-tested. The first authenticated receipt is outstanding. Verify it offline and check identity, completeness, allocation, prices and costs before populating the ledger. Zero verified paper executions. |
-| 5–6 · Discovery, qualification and analytics | Single-use chronological index scoring is fixture-tested. The next independent task is to register recorded development attempts before evaluation and retain failed or interrupted attempts alongside completed reports for selection-bias accounting. Genuine holdout allocation remains deferred. |
+| 5–6 · Discovery, qualification and analytics | Chronological scoring and attempt accounting are fixture-tested. Next, exercise a bounded, predeclared family of candidate parameter settings on development fixtures. Retain every variant and its reference comparison so selection and sensitivity can be audited before any new market observations are inspected. Genuine holdout allocation remains deferred. |
 | 7–9 · Integration, operations and acceptance | Scheduling, execution isolation, dashboard, Windows launch/recovery and full Stage 1 integration and acceptance remain open. |
 
 **Deferred evidence**

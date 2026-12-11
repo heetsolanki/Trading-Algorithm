@@ -174,6 +174,61 @@ class PostgresCatalogTests(unittest.TestCase):
         self.assertEqual(score["evidence"], "SOFTWARE FIXTURE")
         self.assertEqual(score["scores"]["2026-03-16"][SYMBOLS["NIFTY"]]["all_rows"]["feature_mae"], "0.100000000000")
 
+    def test_recorded_experiment_attempts_survive_failures_interruptions_and_retries(self):
+        from tests.test_index_holdout import frozen_fixture_report
+        from trading.index_experiment import run_recorded_experiment
+
+        plan, _ = self.holdout_fixture()
+        legacy, = plan["experiments"]
+        initial = self.command("experiment-attempts")
+        self.assertEqual(initial["reports_without_linked_attempt"], [legacy])
+        self.assertEqual(initial["attempts"], [])
+        with frozen_fixture_report() as report:
+            def fail_before_result(root):
+                self.assertEqual(self.command("experiment-attempts")["attempts"][-1]["state"], "started")
+                raise ValueError("private test diagnostic")
+
+            with patch("trading.index_experiment.run_experiment", side_effect=fail_before_result), \
+                    self.assertRaisesRegex(ValueError, "private test diagnostic"):
+                run_recorded_experiment(self.root)
+            with patch("trading.index_experiment.run_experiment", side_effect=KeyboardInterrupt), \
+                    self.assertRaises(KeyboardInterrupt):
+                run_recorded_experiment(self.root)
+            with patch("trading.index_experiment.run_experiment", return_value=dict(report, entries_enabled=True)), \
+                    self.assertRaisesRegex(ValueError, "development only"):
+                run_recorded_experiment(self.root)
+            first = self.command("index-experiment", "--record")["persistence"]
+            second = self.command("index-experiment", "--record")["persistence"]
+        self.assertEqual((first["created"], second["created"]), (True, False))
+        self.assertNotEqual(first["attempt_id"], second["attempt_id"])
+        history = self.command("experiment-attempts")
+        self.assertNotIn("private test diagnostic", json.dumps(history))
+        self.assertEqual(history["reports_without_linked_attempt"], [legacy])
+        attempts = history["attempts"]
+        self.assertEqual([a["state"] for a in attempts], ["failed", "started", "failed", "completed", "completed"])
+        self.assertEqual([a["failure_phase"] for a in attempts], ["evaluation", None, "recording", None, None])
+        self.assertEqual([a["experiment_sha256"] for a in attempts], [None] * 3 + [json_digest(report)] * 2)
+
+    def test_attempt_specification_and_holdout_reservations_are_checked_both_ways(self):
+        from tests.test_index_holdout import frozen_fixture_report
+
+        plan, _ = self.holdout_fixture()
+        with frozen_fixture_report() as report:
+            spec = dict(report["specification"], sessions={plan["first_session"]: "a" * 64})
+            attempt = catalog.start_experiment_attempt(spec)
+            with self.assertRaisesRegex(ValueError, "open recorded attempt"):
+                catalog.record_strategy_experiment(report, attempt_id=attempt)
+            with self.assertRaisesRegex(ValueError, "absent"):
+                catalog.read_strategy_experiment(json_digest(report))
+            catalog.fail_experiment_attempt(attempt, "recording")
+            with self.assertRaisesRegex(ValueError, "overlaps a recorded development attempt"):
+                declare_holdout(plan)
+            day = "2026-04-01"
+            declare_holdout(dict(plan, first_session=day, last_session=day))
+            with self.assertRaisesRegex(ValueError, "final holdout"):
+                catalog.start_experiment_attempt(dict(spec, sessions={day: "b" * 64}))
+            self.assertEqual(len(catalog.experiment_attempt_history()["attempts"]), 1)
+
     def test_failed_holdout_and_interrupted_reader_are_consumed(self):
         for index, failure in enumerate((ValueError, KeyboardInterrupt, ValueError)):
             plan, _ = self.holdout_fixture("failure_" + str(index))

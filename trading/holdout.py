@@ -79,6 +79,11 @@ def declare_holdout(manifest):
                            jsonb_object_keys(e.report->'specification'->'sessions') d
                            WHERE d::date BETWEEN %s AND %s LIMIT 1""", (first, last)).fetchone():
             raise ValueError("Holdout overlaps a registered development experiment")
+        version, = conn.execute("SELECT max(version) FROM trading_audit.migration").fetchone()
+        if version >= 7 and conn.execute("""SELECT 1 FROM trading_audit.experiment_attempt a,
+                            jsonb_object_keys(a.specification->'sessions') d
+                            WHERE d::date BETWEEN %s AND %s LIMIT 1""", (first, last)).fetchone():
+            raise ValueError("Holdout overlaps a recorded development attempt")
         if conn.execute("""SELECT 1 FROM trading_audit.holdout_plan WHERE dataset_sha256=%s OR
                            (first_session <= %s AND last_session >= %s) LIMIT 1""",
                         (manifest["dataset_sha256"], last, first)).fetchone():
