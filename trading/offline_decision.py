@@ -28,7 +28,7 @@ def market_regime(bars, relationships, sd_field, window):
                 volatility="expanding" if new > old else "contracting" if new < old else "unchanged")
 
 
-def offline_decision(root, as_of):
+def offline_decision(root, as_of, *, lot_symbol=None, listing_root=None):
     if as_of.utcoffset() is None:
         raise ValueError("Decision cutoff must include a UTC offset")
     plan = experiment_plan()
@@ -37,6 +37,12 @@ def offline_decision(root, as_of):
     session = day.isoformat()
     if session not in spec["sessions"]:
         raise ValueError("Select an inspected development session in the registered experiment")
+    lot_risk = assess_minimum_lot(None)
+    if lot_symbol is not None:
+        from .lot_evidence import archived_one_lot
+        if listing_root is None:
+            raise ValueError("One-lot inspection requires the dated listing archive")
+        lot_risk = archived_one_lot(listing_root, lot_symbol, as_of)
     pins = {d: pin for d, pin in sorted(spec["sessions"].items()) if d <= session}
     timeline = replay_catalog_sessions(root, list(pins.values()), as_of,
                                        inventory_sha256=spec["archive_inventory_sha256"])
@@ -80,7 +86,7 @@ def offline_decision(root, as_of):
         views[symbol] = dict(anchor_available_at_utc=anchor, regime=regime, forecast=forecast, reason=reason,
                              training_rows=len(sample),
                              training_through_utc=sample[-1]["outcome_available_at_utc"] if sample else None)
-    report = dict(format_version=1, session=session, as_of_utc=timeline["as_of_utc"],
+    report = dict(format_version=2 if lot_symbol is not None else 1, session=session, as_of_utc=timeline["as_of_utc"],
                   evidence="DEVELOPMENT ONLY", availability=timeline["availability"], candidate=spec["experiment"],
                   specification_sha256=plan["specification_sha256"], horizon_minutes=horizon,
                   calendar_sha256=calendar_version, sessions=timeline["sessions"],
@@ -92,7 +98,7 @@ def offline_decision(root, as_of):
                       executable_option_quotes="missing", execution_eligible_inputs=False),
                   opportunity=dict(status="INSUFFICIENT DATA", expected_net_option_reward_inr=None,
                                    reason="executable option quotes, costs and slippage unavailable"),
-                  minimum_lot_risk=assess_minimum_lot(None), qualification="candidate",
+                  minimum_lot_risk=lot_risk, qualification="candidate",
                   entry_blockers=["Stage 1 development", "candidate lacks Stage A qualification",
                                   "option execution costs and quotes unavailable", "no reconciled paper portfolio"],
                   decision="NO TRADE", entries_enabled=False)

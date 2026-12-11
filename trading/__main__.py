@@ -67,6 +67,7 @@ def main(argv=None):
     qualification_action.add_argument("--history", action="store_true", help="Read the assessments saved for this experiment")
     decision = commands.add_parser("offline-decision", help="Assess the registered research candidate at a completed index bar")
     decision.add_argument("--as-of", required=True, type=datetime.fromisoformat, help="Development-session cutoff with UTC offset")
+    decision.add_argument("--inspect-lot", metavar="NSE_SYMBOL", help="Inspect dated one-lot evidence for a reviewed March 9 call")
     decision.add_argument("--record", action="store_true", help="Save the reproducible decision in the local audit catalog")
     commands.add_parser("storage-report", help="Measure market archive file sizes and available volume space")
     commands.add_parser("fetch-contracts", help="Archive the public FYERS NSE F&O symbol master")
@@ -157,7 +158,7 @@ def main(argv=None):
             result = portfolio_status(initialize=args.initialize)
         elif args.command == "offline-decision":
             from .offline_decision import offline_decision
-            result = offline_decision(args.archive, args.as_of)
+            result = offline_decision(args.archive, args.as_of, lot_symbol=args.inspect_lot, listing_root=args.listing_archive)
             if args.record:
                 from .catalog import record_offline_decision
                 record_offline_decision(result)

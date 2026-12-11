@@ -85,6 +85,33 @@ class ObservedFeaturesTests(unittest.TestCase):
         self.assertEqual(cut["decision"], "NO TRADE")
         self.assertFalse(cut["entries_enabled"])
 
+    def test_one_lot_inspection_reproduces_prior_terms_and_blocks_execution(self):
+        from trading.archive import json_digest
+        from trading.listings import SAMPLES
+        from trading.option_daily import PRIOR_BHAV, PRIOR_DAY, PRIOR_SHA256
+
+        file = Path("var/listings/2026-03-09") / PRIOR_BHAV
+        self.assertEqual(hashlib.sha256(file.read_bytes()).hexdigest(), PRIOR_SHA256)
+        with zipfile.ZipFile(file) as bundle, bundle.open(PRIOR_BHAV.removesuffix(".zip")) as raw:
+            rows = {r["FinInstrmNm"]: r for r in csv.DictReader(io.TextIOWrapper(raw, encoding="utf-8-sig"))
+                    if r["FinInstrmNm"] in SAMPLES.values()}
+        args = ["offline-decision", "--as-of", "2026-03-09T12:00:00+05:30"]
+        base = self.command(*args)
+        for ticker in SAMPLES.values():
+            result = self.command(*args, "--inspect-lot", "NSE:" + ticker)
+            self.assertEqual(result.pop("decision_sha256"), json_digest(result))
+            self.assertEqual((base["format_version"], result["format_version"]), (1, 2))
+            self.assertEqual(result["indices"], base["indices"])
+            risk = result["minimum_lot_risk"]
+            self.assertEqual(risk["prior_session_terms"], dict(session=PRIOR_DAY, source_sha256=PRIOR_SHA256,
+                             instrument_id=rows[ticker]["FinInstrmId"], lot_size=int(rows[ticker]["NewBrdLotQty"]),
+                             side=rows[ticker]["OptnTp"], expiry=rows[ticker]["FininstrmActlXpryDt"]))
+            self.assertEqual(risk["status"], "INSUFFICIENT DATA")
+            self.assertEqual(risk["source_receipts"], {})
+            self.assertNotIn("net_reward_inr", risk)
+            self.assertIsNone(result["opportunity"]["expected_net_option_reward_inr"])
+            self.assertEqual((result["decision"], result["entries_enabled"]), ("NO TRADE", False))
+
     def test_three_sessions_at_each_open_and_close(self):
         expected = []
         dates = ("2026-03-05", "2026-03-06", "2026-03-09")

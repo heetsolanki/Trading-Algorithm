@@ -1,6 +1,16 @@
 # Development status
 
-**11 December 2026 · Stage 1 development · Paired-session comparison verified on software fixtures · Entries disabled**
+**11 December 2026 · Stage 1 development · As-of one-lot evidence inspection verified · Entries disabled**
+
+### Dated one-lot risk evidence, 11 December 2026
+
+`offline-decision --inspect-lot` now links the two reviewed March 9 calls to their pinned March 6 NSE contract terms. It reports the earlier lot size and instrument identity separately from decision-time evidence. Ordinary index replays retain their version 1 output. Selecting a lot produces a version 2 decision that includes the evidence result in its digest.
+
+The internal adapter accepts same-session contract terms, an executable ask with sufficient displayed quantity, planned stop and target bids, and whole-lot charges and incremental slippage for each leg. The quote, plan, contract and quantity must agree. Quotes must be observed at the cutoff because an executable lifetime has yet to be verified. Each cost receipt must apply to the session and be available by the time of the plan. Only complete evidence reaches the existing one-lot policy calculation. Fixtures exercised the ₹500 planned-loss boundary, the 2:1 net reward/risk minimum, missing and late costs, crossed or stale quotes, inadequate depth, contract expiry and session restrictions.
+
+Both genuine noon inspections returned `INSUFFICIENT DATA` and `NO TRADE`. Their prior terms reproduced from the original March 6 file. The available archive establishes no decision-time executable option book, priced exit plan or supported leg costs. The positive sizing path has software-fixture evidence only. The ₹50,000 baseline remains in force.
+
+All 166 distinct tests passed across 151 standard/PostgreSQL checks and 15 protected development-archive checks. The NIFTY noon decision digest was `c0c80b5cc490f048b0cbadf8fbe39062e1859d4ea3022738971169b9804082c3`. The dependency check passed.
 
 ### Overall progress estimate, 11 December 2026
 
@@ -181,7 +191,7 @@ The 8 December directive gives priority to an integrated offline decision workfl
 | 1–2 · Data capabilities and offline decisions | The registered index research candidate now runs against completed bars and produces a timestamped decision with field restrictions, model and replay versions, risk outcome and an optional PostgreSQL receipt. |
 | 3 · Central risk and portfolio | Transactional reconciliation, whole-lot risk checks, reservations, loss stops and March session-close exposure review are software-tested. The installed ledger has no account evidence. Actual exit scheduling/execution, broker cutoffs, operator recovery and strategy suspension remain open. |
 | 4 · MegaBull feasibility | Read-only order/position capture and offline verification are software-tested. The first authenticated receipt is outstanding. Verify it offline and check identity, completeness, allocation, prices and costs before populating the ledger. Zero verified paper executions. |
-| 5–6 · Discovery, qualification and analytics | Sensitivity, volatility-regime evaluation and paired-session comparison are fixture-tested. The next independent task under the cost-aware backtesting requirement is to connect dated contract and execution-cost evidence to the offline one-lot risk check. Exercise missing or future-dated quotes and charges before computing any option result. Genuine statistical qualification and holdout allocation remain deferred. |
+| 5–6 · Discovery, qualification and analytics | The offline one-lot risk screen now checks dated contract, quote and leg-cost evidence. Both reviewed calls remain unpriced for execution. The next execution-data task is to establish a verifiable source for timestamped option bid, ask and available quantity and its historical availability. Pending that evidence, the next independent operations task is to extend the existing replay backup/restore drill to include its recorded offline decisions and verify their digests on restore. Genuine statistical qualification and holdout allocation remain deferred. |
 | 7–9 · Integration, operations and acceptance | Scheduling, execution isolation, dashboard, Windows launch/recovery and full Stage 1 integration and acceptance remain open. |
 
 **Deferred evidence**
