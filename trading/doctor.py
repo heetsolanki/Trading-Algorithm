@@ -13,6 +13,7 @@ from .backup import disk_health
 from .live_data import FyersLiveClient, check_connectivity
 from .megabull import HOST as MEGABULL_HOST
 from .policy import APPROVED_POLICY
+from .telegram import TelegramConfig
 
 
 REQUIRED_MODULES = ("duckdb", "pyarrow", "psycopg", "fyers_apiv3", "requests")
@@ -78,11 +79,16 @@ def run_diagnostics(
 
     fyers = FyersLiveClient()
     mb_configured = bool(os.environ.get("MEGABULL_API_KEY"))
+    tg_cfg = TelegramConfig.from_env()
     checks["credentials"] = {
         "ok": True,
         "fyers_env_present": fyers.has_credentials,
         "megabull_env_present": mb_configured,
         "megabull_host": MEGABULL_HOST,
+    }
+    checks["telegram"] = {
+        "ok": (not tg_cfg.enabled) or tg_cfg.valid,
+        **tg_cfg.safe_summary(),
     }
 
     checks["policy"] = {

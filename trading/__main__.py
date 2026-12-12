@@ -167,6 +167,9 @@ def main(argv=None):
     run_cmd.add_argument("--live", action="store_true", help="Poll live FYERS quotes/option-chain during market session")
     run_cmd.add_argument("--ticks", type=int, default=1, help="Number of live polling ticks (with --live)")
     run_cmd.add_argument("--interval-seconds", type=int, default=60, help="Seconds between live polling ticks")
+    tg_setup = commands.add_parser("telegram-setup", help="Discover your private Telegram chat_id and user_id after sending /start")
+    tg_setup.add_argument("--timeout", type=int, default=25)
+    commands.add_parser("telegram-test", help="Send an explicit Telegram connectivity test message without trading")
     args = parser.parse_args(argv)
     if args.listing_archive is None:
         args.listing_archive = Path("var/listings" if args.command == "storage-report" else "var/listings/2026-03-09")
@@ -392,6 +395,12 @@ def main(argv=None):
         elif args.command == "restore-system":
             from .backup import verify_and_restore_backup
             result = verify_and_restore_backup(args.backup, args.backup_sha256, args.destination)
+        elif args.command == "telegram-setup":
+            from .telegram import discover_telegram_ids
+            result = discover_telegram_ids(timeout_seconds=args.timeout)
+        elif args.command == "telegram-test":
+            from .telegram import send_connectivity_test
+            result = send_connectivity_test()
         elif args.command == "run-session":
             import time as py_time
             from .history import IST
