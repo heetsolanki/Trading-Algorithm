@@ -162,9 +162,11 @@ class PaperExecutionManager:
         client: MegaBullClient,
         *,
         cost_schedule: CostSchedule = DEFAULT_COST_SCHEDULE,
+        on_trade_event: Callable[[dict], None] | None = None,
     ):
         self.client = client
         self.cost_schedule = cost_schedule
+        self.on_trade_event = on_trade_event
         self.submitted_intents: dict[str, dict] = {}
         self.active_position: TrackedPosition | None = None
         self.completed_trades: list[dict] = []
@@ -175,6 +177,14 @@ class PaperExecutionManager:
         self.total_realized_pnl: Decimal = Decimal("0.00")
         self.completed_today: int = 0
         self.session_day: str | None = None
+
+    def _emit_trade_event(self, payload: dict) -> None:
+        if self.on_trade_event is None:
+            return
+        try:
+            self.on_trade_event(payload)
+        except Exception:
+            pass
 
     def _roll_session_if_needed(self, at: datetime) -> None:
         day = at.date().isoformat()
@@ -226,12 +236,41 @@ class PaperExecutionManager:
                         filled_qty = ord_row.get("filledQty", pos.units)
                         if int(filled_qty) != pos.units:
                             self.uncertain = True
+                            self._emit_trade_event({
+                                "event_type": "PARTIAL_OR_UNCERTAIN_FILL",
+                                "intent_id": pos.intent_id,
+                                "order_id": pos.entry_order_id,
+                                "expected_qty": pos.units,
+                                "filled_qty": int(filled_qty),
+                            })
                         else:
                             fill_p = Decimal(str(ord_row.get("avgPrice") or pos.entry_price))
                             pos.entry_price = fill_p
                             pos.entry_costs_inr = leg_charges(fill_p, pos.units, "BUY", schedule=self.cost_schedule)["total_charges"]
                             pos.status = "OPEN"
+                            self._emit_trade_event({
+                                "event_type": "ENTRY_CONFIRMED",
+                                "intent_id": pos.intent_id,
+                                "order_id": pos.entry_order_id,
+                                "strategy_id": pos.strategy_id,
+                                "strategy_version": pos.strategy_version,
+                                "underlying": pos.underlying,
+                                "option_symbol": pos.option_symbol,
+                                "side": pos.side,
+                                "units": pos.units,
+                                "entry_price": str(pos.entry_price),
+                                "stop_price": str(pos.stop_price),
+                                "target_price": str(pos.target_price),
+                                "opened_at_utc": pos.opened_at_utc,
+                            })
                     elif ord_row["status"] in ("CANCELLED", "REJECTED"):
+                        self._emit_trade_event({
+                            "event_type": "ORDER_REJECTED",
+                            "intent_id": pos.intent_id,
+                            "order_id": pos.entry_order_id,
+                            "option_symbol": pos.option_symbol,
+                            "broker_status": ord_row["status"],
+                        })
                         self.active_position = None
                 elif pos.entry_order_id not in open_by_id:
                     self.uncertain = True
@@ -301,6 +340,11 @@ class PaperExecutionManager:
         }
         self.completed_trades.append(trade_record)
         self.active_position = None
+        self._emit_trade_event({
+            "event_type": "EXIT_CONFIRMED",
+            "trade": trade_record,
+            "daily_realized_pnl_inr": str(self.realized_pnl_today.quantize(Decimal("0.01"))),
+        })
         return trade_record
 
     def submit_entry(self, opportunity_record: dict, *, intent_id: str | None = None, at: datetime | None = None) -> dict:
@@ -373,6 +417,18 @@ class PaperExecutionManager:
             "submitted_at_utc": now.isoformat(),
         }
         self.submitted_intents[stable_id] = receipt
+        self._emit_trade_event({
+            "event_type": "ORDER_SUBMITTED",
+            "intent_id": stable_id,
+            "order_id": int(order_id),
+            "strategy_id": sel["strategy_id"],
+            "strategy_version": sel["strategy_version"],
+            "underlying": sel["underlying"],
+            "option_symbol": sel["option_symbol"],
+            "side": sel["side"],
+            "units": units,
+            "price": str(entry_price),
+        })
         return receipt
 
     def manage_open_position(self, current_bid: float | None, at: datetime) -> dict | None:

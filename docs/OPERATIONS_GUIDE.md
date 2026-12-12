@@ -16,7 +16,26 @@ Copy `.env.example` to `.env` in the repository root and populate your local val
 
 - **FYERS (Market Data Only — Non-Trading App)**: Run `.\scripts\Connect-Fyers.ps1` in your private PowerShell session. It reads `FYERS_APP_ID`, `FYERS_APP_SECRET`, and `FYERS_REDIRECT_URL` from `.env` (or prompts if absent), completes browser OAuth, and sets process-scoped `FYERS_ACCESS_TOKEN`.
 - **MegaBull (Paper Trading Only)**: Generate a monthly API key in your MegaBull profile (`trade.megabull.in`) and store it in `.env` as `MEGABULL_API_KEY` (or set `$env:MEGABULL_API_KEY` in your PowerShell session).
+- **Telegram Supervision Bot (Optional)**:
+  1. Keep `TELEGRAM_BOT_TOKEN` private in `.env` (never paste it into AI chats or commit `.env` to Git).
+  2. Send `/start` to your bot in a Telegram private chat, then run:
+     ```powershell
+     .\.venv\Scripts\python.exe -m trading telegram-setup
+     ```
+  3. Copy the returned `chat_id` into `TELEGRAM_CHAT_ID` and `allowed_user_id` into `TELEGRAM_ALLOWED_USER_ID` in `.env`, and set `TELEGRAM_ENABLED=true`.
+  4. Verify connectivity safely (no open market required, zero trades, zero portfolio changes):
+     ```powershell
+     .\.venv\Scripts\python.exe -m trading telegram-test
+     ```
+  5. Launch normally via `.\scripts\Start-TradingApp.ps1` — Telegram long polling and alerts start and stop automatically with the application.
 - **Credential Rotation**: FYERS access tokens expire daily; re-run `Connect-Fyers.ps1` (and update `FYERS_ACCESS_TOKEN` in `.env` if persisted) before market open. MegaBull keys rotate monthly in the MegaBull profile portal.
+
+## 2A. Telegram Commands, Alerts, Safeguards & Limitations
+
+- **Supported Commands**: `/start`, `/status`, `/market`, `/strategy`, `/positions`, `/pnl`, `/trades`, `/risk`, `/research` (read-only), `/report` (read-only), `/pause`, `/resume`, `/emergency`, `/help`, plus `/confirm <CODE>` and `/cancel`.
+- **Security & Safeguards**: Accepts commands only from the configured private `TELEGRAM_CHAT_ID` and `TELEGRAM_ALLOWED_USER_ID` (rejects groups/channels, duplicate `update_id`s, and commands older than 120s). `/pause`, `/resume`, and `/emergency` require single-use `/confirm <CODE>` within 60 seconds. `/emergency` disables new entries and cancels pending orders; it does **not** automatically liquidate an existing open position.
+- **Automatic Notifications**: Startup, Market Opening/Closing transitions, deduplicated Strategy Conditions Met & Trade Rejections, Order Submitted / Rejected / Partial / Confirmed Entry & Confirmed Exit, FYERS/MegaBull Connection Lost & Restored, Risk/Critical Interventions, and the End-of-Day Report with `eod_evidence_<date>.json` and `eod_trades_<date>.csv` attachments (clearly labelled `[PROVISIONAL]` if reconciliation is incomplete).
+- **Known Limitations**: Runs locally via HTTPS long polling; if the Windows laptop powers off or loses internet completely, no offline alert can be sent by the same machine. Telegram is strictly best-effort and never blocks trading or risk enforcement.
 
 ## 3. One-Click Daily Launch
 

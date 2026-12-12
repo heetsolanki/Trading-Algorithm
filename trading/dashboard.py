@@ -27,6 +27,7 @@ from .replay import replay_index_prices
 from .runtime import TradingRuntime
 from .schedule import market_phase
 from .strategies import default_strategies
+from .telegram import TelegramConfig, TelegramService
 from .validation import qualify_strategy_stage_a
 
 
@@ -53,6 +54,7 @@ class DashboardState:
         self.auto_clients = auto_clients
         self._injected_fyers_sdk = bool(runtime.fyers is not None and runtime.fyers._sdk is not None)
         self.last_connectivity: dict | None = None
+        self.telegram: TelegramService | None = None
 
     def _load_archived_bars(self) -> tuple[list, list]:
         audit = coverage(self.archive_root)
@@ -115,6 +117,11 @@ class DashboardState:
         conn = check_connectivity(fyers, mb)
         with self.lock:
             self.last_connectivity = conn
+        if self.telegram is not None:
+            try:
+                self.telegram.observe_connectivity(conn)
+            except Exception:
+                pass
         return conn
 
     def _current_connectivity(self) -> dict:
@@ -147,6 +154,7 @@ class DashboardState:
                 "last_heartbeat_utc": rt["last_heartbeat_utc"],
                 "market_status": mkt,
                 "connectivity": conn,
+                "telegram": self.telegram.config.safe_summary() if self.telegram else TelegramConfig.from_env().safe_summary(),
                 "policy": asdict(APPROVED_POLICY),
                 "warnings": rt["errors"],
             }
@@ -367,12 +375,23 @@ def serve_dashboard(
     # Run an immediate verified startup connectivity check before serving.
     state.refresh_connectivity(reload_env=False)
 
+    tg = TelegramService(state)
+    state.telegram = tg
+    rt.on_tick_event = tg.notify_tick_events
+    rt.on_risk_event = tg.observe_risk_state
+    rt.on_eod_report = tg.notify_eod_report
+    if exec_mgr is not None:
+        exec_mgr.on_trade_event = tg.notify_trade_event
+    tg.start(send_startup=True)
+
     stop_event = threading.Event()
 
     def _periodic_connectivity() -> None:
         while not stop_event.wait(max(10, connectivity_interval_seconds)):
             try:
                 state.refresh_connectivity(reload_env=True)
+                tg.observe_market_phase()
+                tg.observe_risk_state(rt.state.to_dict(), rt.exec_mgr)
             except Exception:
                 continue
 
@@ -390,4 +409,5 @@ def serve_dashboard(
         pass
     finally:
         stop_event.set()
+        tg.stop()
         server.server_close()

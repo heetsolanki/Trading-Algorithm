@@ -19,6 +19,7 @@ from .live_data import FyersLiveClient, LiveDataError, check_connectivity
 from .opportunity import score_opportunities
 from .options_analytics import analyze_option_chain
 from .policy import APPROVED_POLICY
+from .reporting import build_eod_report
 from .schedule import market_phase
 from .strategies import Strategy, default_strategies
 
@@ -41,6 +42,10 @@ class RuntimeState:
     decision_log: list[dict] = field(default_factory=list)
     daily_reports: dict[str, dict] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
+    operational_events: list[dict] = field(default_factory=list)
+    connection_failures: int = 0
+    execution_failures: int = 0
+    risk_interventions: int = 0
 
     def to_dict(self) -> dict:
         return {
@@ -88,6 +93,9 @@ class TradingRuntime:
         self.latest_intel: dict | None = None
         self.latest_option_chains: dict[str, dict] = {}
         self.state_file = var_root / "runtime_state.json"
+        self.on_tick_event = None
+        self.on_eod_report = None
+        self.on_risk_event = None
 
     def register_qualified_strategy(self, qualification_report: dict) -> None:
         """Promote a strategy for paper mode ONLY if it passed genuine Stage A checks."""
@@ -237,6 +245,11 @@ class TradingRuntime:
             except Exception as exc:
                 self.state.errors.append(f"Emergency cancel check failed: {exc}")
         self.save_state()
+        if self.on_risk_event is not None:
+            try:
+                self.on_risk_event(self.state.to_dict(), self.exec_mgr)
+            except Exception:
+                pass
         return {"emergency_stop": True, "actions": actions}
 
     def run_pre_market(self, at: datetime | None = None) -> dict:
@@ -383,6 +396,16 @@ class TradingRuntime:
         self.state.decision_log = self.state.decision_log[-500:]
         self._persist_tick_audit(audit_entry)
         self.save_state()
+        if self.on_tick_event is not None:
+            try:
+                self.on_tick_event(audit_entry)
+            except Exception:
+                pass
+        if self.on_risk_event is not None:
+            try:
+                self.on_risk_event(self.state.to_dict(), self.exec_mgr)
+            except Exception:
+                pass
         return audit_entry
 
     def poll_live_tick(self, at: datetime | None = None) -> dict:
@@ -437,13 +460,23 @@ class TradingRuntime:
         reconcile_info = None
         trades_today: list[dict] = []
         net_pnl = Decimal("0.00")
+        open_pos_dict = None
+        cum_pnl = Decimal("0.00")
 
         if self.exec_mgr is not None:
             if self.exec_mgr.active_position is not None:
                 self.exec_mgr.manage_open_position(None, now)
-            reconcile_info = self.exec_mgr.reconcile(now)
+            try:
+                reconcile_info = self.exec_mgr.reconcile(now)
+            except Exception as exc:
+                self.state.execution_failures += 1
+                self.state.errors.append(f"EOD reconciliation error: {exc}")
+                reconcile_info = {"reconciled": False, "reason": str(exc)}
             trades_today = [t for t in self.exec_mgr.completed_trades if t["closed_at_utc"].startswith(day)]
             net_pnl = sum((Decimal(t["net_pnl_inr"]) for t in trades_today), Decimal("0.00"))
+            cum_pnl = self.exec_mgr.total_realized_pnl
+            if self.exec_mgr.active_position is not None:
+                open_pos_dict = {"option_symbol": self.exec_mgr.active_position.option_symbol}
 
         backup_info = None
         if create_backup:
@@ -453,21 +486,41 @@ class TradingRuntime:
             except Exception as exc:
                 self.state.errors.append(f"Daily backup failed: {exc}")
 
+        eod = build_eod_report(
+            session_date=day,
+            mode=self.state.mode,
+            trades=trades_today,
+            decision_log=self.state.decision_log,
+            reconciliation=reconcile_info,
+            backup_info=backup_info,
+            operational_stats={
+                "connection_failures": self.state.connection_failures,
+                "execution_failures": self.state.execution_failures,
+                "risk_interventions": self.state.risk_interventions,
+                "data_quality_issues": self.state.consecutive_data_failures,
+            },
+            open_position=open_pos_dict,
+            cumulative_realized_pnl=cum_pnl,
+            generated_at=now,
+        )
+        # Preserve top-level summary fields expected by existing runtime/test consumers.
         report = {
-            "session_date": day,
-            "generated_at_utc": now.isoformat(),
-            "mode": self.state.mode,
+            **eod,
             "starting_capital_inr": APPROVED_POLICY.starting_capital_inr,
             "trades_completed": len(trades_today),
             "net_pnl_inr": str(net_pnl.quantize(Decimal("0.01"))),
             "decisions_evaluated": len(self.state.decision_log),
             "reconciliation": reconcile_info,
             "backup": backup_info,
-            "trades": trades_today,
         }
         report["report_sha256"] = json_digest(report)
         self.state.daily_reports[day] = report
         self.state.post_market_done = True
         self.state.last_phase = "post_market"
         self.save_state()
+        if self.on_eod_report is not None:
+            try:
+                self.on_eod_report(report)
+            except Exception:
+                pass
         return report

@@ -1,6 +1,16 @@
 # Development status
 
-**11 December 2026 · Stage 1 software complete · Transitioning to Stage 2/3 practical validation · Paper entries gated on Stage A qualification**
+**12 December 2026 · Stage 1 software complete (including optional Telegram remote supervision) · Transitioning to Stage 2/3 practical validation · Paper entries gated on Stage A qualification**
+
+### Telegram Bot Supervision & EOD Reporting Integration, 12 December 2026
+
+Implemented optional local HTTPS long-polling Telegram supervision and machine-readable EOD reporting without altering core trading strategies, risk limits, qualification gates, or execution semantics:
+
+- **Telegram Client & Secure Command Supervisor (`trading/telegram.py`)**: Long-polling `requests.Session()` integration (`TELEGRAM_ENABLED`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_ALLOWED_USER_ID`), strict private-chat/user authorization, duplicate `update_id` & stale-command rejection, 60-second two-step confirmation for `/pause`, `/resume`, and `/emergency`, all 14 approved commands (`/start`, `/status`, `/market`, `/strategy`, `/positions`, `/pnl`, `/trades`, `/risk`, `/research`, `/report`, `/pause`, `/resume`, `/emergency`, `/help`), bounded critical/routine notification queues with `429 Retry-After` and exponential backoff, credential redaction, and `telegram-setup` / `telegram-test` CLI commands.
+- **Event Notifications & EOD Evidence (`trading/reporting.py`, `trading/runtime.py`, `trading/execution.py`, `trading/dashboard.py`)**: Startup, market open/close, deduplicated strategy conditions & rejections, confirmed entry/exit & pending/rejected/partial order alerts, FYERS/MegaBull connection loss/restoration, risk intervention alerts, and reconciled-aware EOD reports (`[FINAL RECONCILED]` vs `[PROVISIONAL]`) with `eod_evidence_<date>.json` and `eod_trades_<date>.csv` attachments. Starts and stops automatically with `.\scripts\Start-TradingApp.ps1`.
+- **Limitation**: Live Telegram bot polling against a real BotFather token requires the operator's local `.env` configuration (`telegram-setup` + `telegram-test`); automated tests verified the full workflow against mocked Telegram Bot API responses.
+
+---
 
 ### End-to-End Integration & Safety Review, 11 December 2026
 

@@ -472,8 +472,12 @@ Quick commands:
 .\scripts\Install-TradingApp.ps1
 .\.venv\Scripts\python.exe -m trading doctor
 
-# One-click local dashboard (http://127.0.0.1:8765/)
+# One-click local dashboard (http://127.0.0.1:8765/) — auto-starts Telegram bot if TELEGRAM_ENABLED=true
 .\scripts\Start-TradingApp.ps1
+
+# Optional Telegram setup & safe connectivity test
+.\.venv\Scripts\python.exe -m trading telegram-setup
+.\.venv\Scripts\python.exe -m trading telegram-test
 
 # Research, Market Intelligence & Shadow Session Replay on archived data
 .\.venv\Scripts\python.exe -m trading market-intelligence --as-of 2026-03-09T12:00:00+05:30

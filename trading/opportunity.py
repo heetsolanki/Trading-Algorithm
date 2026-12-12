@@ -192,6 +192,8 @@ def score_opportunities(
                     "uncertainty": uncertainty,
                     "regime": sig.regime,
                     "rationale": sig.rationale,
+                    "features": sig.features,
+                    "parameters": getattr(strat, "parameters", {}),
                 })
                 if uncertainty > max_uncertainty:
                     rejected_alternatives.append({
