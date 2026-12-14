@@ -1,5 +1,27 @@
 # Development status
 
+**14 December 2026 | Autonomous session integration verified offline | Market-session acceptance pending | No strategy authorized by this work**
+
+The earlier Stage 1 completion statement below describes the previous module-level assessment. Inspection found eight integration gaps across startup, qualification retrieval, option evidence, scheduling, runtime ownership, credential refresh, market data and pre-market enforcement.
+
+- The Windows launcher and continuous `run-session --live` now enter the same local dashboard service. A workspace lock excludes duplicate owners. The scheduler uses the existing IST calendar, startup checks, intraday polling, mandatory square-off, reconciliation, reporting and backup. Shadow is the default. Pause, resume and emergency controls share the session with Telegram. Replay uses a temporary checkpoint.
+- Project FYERS credentials take precedence over inherited values. Successful browser sign-in updates the ignored .env. Refresh keeps the quota counter. The application never requests a FYERS trade.
+- Completed one-minute history replaces LTP-derived bars. Warm-up uses the current session, up to the existing 240-minute window. Gaps, stale or incomplete observations, missing valid books and unverified paper instruments block entry. Higher timeframes align to the session open. The controller preserves risk counters and entry-minute protection on restart and requires reconciliation after uncertain execution.
+- Paired observations link the index candles, executable book snapshots and the verified same-day FYERS contract master. Both qualification interfaces use this archive. The PostgreSQL strategy registry stores failed assessments as well as eligible ones. Startup verifies identity, version, parameters, lifecycle, checksums and observed replay. Proxy discovery results cannot authorize paper orders. Missing held-option marks fail the evidence gate. Development metrics and sensitivity exclude holdout dates.
+- The fixed INR 50,000 baseline, strategy definitions, approved parameters and risk thresholds remain unchanged. Paper orders require a current verified strategy, preflight, a matching MegaBull instrument, liquidity, policy checks and broker reconciliation. The application has no real-money execution path.
+
+**Evidence and verification**
+
+- The inspected local feed contained six standalone option-chain files from one minute on 14 December. They had bid and ask prices without displayed quantities. The paired archive reader found zero complete eligible sessions. The historical March index sessions and isolated historical option prices cannot supply the missing books. No performance conclusion follows.
+- The local PostgreSQL-enabled suite discovered 201 tests. 186 passed and 15 protected-data checks were skipped in that run. All 15 then passed separately against the read-only observed catalog. Tests included scheduler transitions, dashboard HTTP controls, Telegram confirmation, isolated order and credential fixtures, archive alignment and tamper rejection, registry persistence and EOD backup. No production orders, bot messages or credential changes were made.
+- A read-only CLI replay of the genuine 9 March 2026 index session evaluated 375 minutes and completed zero trades. Its report remained provisional without paper-account reconciliation. Windows PowerShell parsed all four touched scripts and an isolated launcher probe verified credential precedence, diagnostics and dashboard invocation with the Python command mocked.
+
+**Remaining acceptance work**
+
+Run the [shadow acceptance checklist](docs/OPERATIONS_GUIDE.md) across actual sessions. Verify history freshness, live API permissions, quota use, depth availability, contract matching, Telegram delivery and controls, heartbeat continuity, closing reconciliation and backup restoration. Chain depth fallback samples the nearest CE and PE per index. A strike change can leave a previously held contract without a fresh mark. Receipt timestamps establish local availability. Exchange publication latency remains unverified. Refresh the holiday calendar before unsupported dates. Collect complete paired sessions and inspect failed checks before any Stage A decision. Genuine passing Stage A registration, paper fills, square-off and Stage B remain unverified in market conditions. Keep paper entries disabled until the required gates pass.
+
+---
+
 **12 December 2026 · Stage 1 software complete (including optional Telegram remote supervision) · Transitioning to Stage 2/3 practical validation · Paper entries gated on Stage A qualification**
 
 ### Telegram Bot Supervision & EOD Reporting Integration, 12 December 2026

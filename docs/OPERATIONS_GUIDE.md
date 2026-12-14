@@ -12,9 +12,9 @@ This creates `.venv`, installs pinned dependencies from `requirements.lock`, ini
 
 ## 2. Configuration & Credential Management
 
-Copy `.env.example` to `.env` in the repository root and populate your local values. `.env` is ignored by Git and is loaded automatically on startup by both the Python application (`trading/__init__.py`) and the Windows PowerShell launchers (`scripts/Import-DotEnv.ps1`), regardless of your current working directory. **Explicit process environment variables always take precedence over `.env` values** (for example, setting `$env:PGDATABASE = 'trading_catalog_test'` for PostgreSQL integration tests). **Never commit `.env` or real secrets to Git.**
+Copy `.env.example` to `.env` in the repository root and populate your local values. `.env` is ignored by Git and is loaded automatically on startup by both the Python application (`trading/__init__.py`) and the Windows PowerShell launchers (`scripts/Import-DotEnv.ps1`), regardless of your current working directory. The project FYERS pair overrides inherited values. Other explicit process settings retain precedence (for example, setting `$env:PGDATABASE = 'trading_catalog_test'` for PostgreSQL integration tests). **Never commit `.env` or real secrets to Git.**
 
-- **FYERS (Market Data Only — Non-Trading App)**: Run `.\scripts\Connect-Fyers.ps1` in your private PowerShell session. It reads `FYERS_APP_ID`, `FYERS_APP_SECRET`, and `FYERS_REDIRECT_URL` from `.env` (or prompts if absent), completes browser OAuth, and sets process-scoped `FYERS_ACCESS_TOKEN`.
+- **FYERS (Market Data Only — Non-Trading App)**: Run `.\scripts\Connect-Fyers.ps1` in your private PowerShell session. It reads `FYERS_APP_ID`, `FYERS_APP_SECRET`, and `FYERS_REDIRECT_URL` from `.env` (or prompts if absent), completes browser OAuth, and writes the verified pair to the process and the ignored project .env via atomic replacement. Keep that file private. Removing either value disables file-based authentication. The running client checks for changes between polls and retains its existing quota counter.
 - **MegaBull (Paper Trading Only)**: Generate a monthly API key in your MegaBull profile (`trade.megabull.in`) and store it in `.env` as `MEGABULL_API_KEY` (or set `$env:MEGABULL_API_KEY` in your PowerShell session).
 - **Telegram Supervision Bot (Optional)**:
   1. Keep `TELEGRAM_BOT_TOKEN` private in `.env` (never paste it into AI chats or commit `.env` to Git).
@@ -28,12 +28,12 @@ Copy `.env.example` to `.env` in the repository root and populate your local val
      .\.venv\Scripts\python.exe -m trading telegram-test
      ```
   5. Launch normally via `.\scripts\Start-TradingApp.ps1` — Telegram long polling and alerts start and stop automatically with the application.
-- **Credential Rotation**: FYERS access tokens expire daily; re-run `Connect-Fyers.ps1` (and update `FYERS_ACCESS_TOKEN` in `.env` if persisted) before market open. MegaBull keys rotate monthly in the MegaBull profile portal.
+- **Credential Rotation**: FYERS access tokens expire daily; re-run `Connect-Fyers.ps1` before market open. MegaBull keys rotate monthly in the MegaBull profile portal.
 
 ## 2A. Telegram Commands, Alerts, Safeguards & Limitations
 
 - **Supported Commands**: `/start`, `/status`, `/market`, `/strategy`, `/positions`, `/pnl`, `/trades`, `/risk`, `/research` (read-only), `/report` (read-only), `/pause`, `/resume`, `/emergency`, `/help`, plus `/confirm <CODE>` and `/cancel`.
-- **Security & Safeguards**: Accepts commands only from the configured private `TELEGRAM_CHAT_ID` and `TELEGRAM_ALLOWED_USER_ID` (rejects groups/channels, duplicate `update_id`s, and commands older than 120s). `/pause`, `/resume`, and `/emergency` require single-use `/confirm <CODE>` within 60 seconds. `/emergency` disables new entries and cancels pending orders; it does **not** automatically liquidate an existing open position.
+- **Security & Safeguards**: Accepts commands only from the configured private `TELEGRAM_CHAT_ID` and `TELEGRAM_ALLOWED_USER_ID` (rejects groups/channels, duplicate `update_id`s, and commands older than 120s). `/pause`, `/resume`, and `/emergency` require single-use `/confirm <CODE>` within 60 seconds. `/emergency` disables new entries and requests cancellation of the tracked pending paper entry; it does **not** automatically liquidate an existing open position.
 - **Automatic Notifications**: Startup, Market Opening/Closing transitions, deduplicated Strategy Conditions Met & Trade Rejections, Order Submitted / Rejected / Partial / Confirmed Entry & Confirmed Exit, FYERS/MegaBull Connection Lost & Restored, Risk/Critical Interventions, and the End-of-Day Report with `eod_evidence_<date>.json` and `eod_trades_<date>.csv` attachments (clearly labelled `[PROVISIONAL]` if reconciliation is incomplete).
 - **Known Limitations**: Runs locally via HTTPS long polling; if the Windows laptop powers off or loses internet completely, no offline alert can be sent by the same machine. Telegram is strictly best-effort and never blocks trading or risk enforcement.
 
@@ -46,6 +46,31 @@ Double-click `scripts\Launch-TradingApp.bat` or run:
 ```
 
 The launcher starts local PostgreSQL (`127.0.0.1:55439`) if stopped, runs `python -m trading doctor`, launches the local browser dashboard on `http://127.0.0.1:8765/`, and opens it automatically.
+
+The dashboard now owns the autonomous session. Leave the console open. Launch once from the repository root. Shadow mode is the default and sends no paper orders. The optional Telegram supervisor and browser control the same runtime. A second owner exits even on a different port. The OS releases the lock on termination. Leave the lock file in place.
+
+To start the same service without opening a browser, use the following command in place of the launcher. Ensure the local PostgreSQL service and environment are configured first.
+
+```powershell
+.\.venv\Scripts\python.exe -m trading run-session --live --mode shadow
+```
+
+The live flag selects the read-only FYERS feed. The command runs until interrupted. Adding `--ticks 1` limits it to one scheduled cycle, including idle or closing work where applicable. `--day` uses an isolated shadow checkpoint for archived index replay. Never use a short bounded run to supervise open paper exposure.
+
+### Session checks in IST
+
+| Regular session | Expected behavior |
+| --- | --- |
+| Before 09:00 and non-trading days | Heartbeat and provider monitoring, no strategy polling |
+| 09:00 to 09:15 | Check disk, connectivity, prior state, contract master and paper reconciliation where configured. Intraday starts run the same checks. |
+| 09:15 to 15:00 | Monitor existing risk first. Fetch completed one-minute history for both indices and current option books. The first completed minute becomes available after 09:16. |
+| 15:00 to 15:15 | Block new entries and monitor existing exposure. |
+| 15:15 to 15:30 | Cancel a tracked pending entry and request mandatory square-off of a confirmed open long. Verify the broker result. |
+| From 15:30 | Reconcile, back up archives and configured PostgreSQL tables, and save `var/daily_report_YYYY-MM-DD.json`. Check the report status and backup digest. The loop stays up for the next session. |
+
+The existing schedule handles reviewed holidays, special sessions and `var/config/nse_holidays.json`. Verify the schedule before new calendar years or exceptional sessions. Orders and fills are never guaranteed. Treat a missing or stale heartbeat (over 120 seconds), missing paper confirmations, an unresolved exit, a provisional report or a failed backup as an operational issue. Check MegaBull directly before clearing uncertainty. If the computer is offline, no local safety loop can run.
+
+The overview and Telegram `/status` show the latest heartbeat and pre-market state. An active session means polling is scheduled. Entry permission requires separate checks. Pause and emergency stop block entries while position monitoring remains active. Resume cannot clear emergency or crash latches. Mode changes require a flat local account and invalidate preflight. Verify the paper account before clearing an intervention. Restarting with unexplained exposure requires manual reconciliation. The runtime never reconstructs an order from a symbol alone.
 
 ## 4. Operating Modes & Dashboard Sections
 
@@ -64,6 +89,17 @@ The local dashboard (`http://127.0.0.1:8765/`) exposes all 9 control & visibilit
 
 - **Stage A (Paper-Entry Eligible)** requires: observed option execution data (disclosed BSM proxies are automatically blocked from Stage A), chronological walk-forward folds (`>= 3`), out-of-sample trade sample (`>= 20`), positive net expectancy after realistic NSE brokerage/STT/GST/stamp/slippage, multiple-testing adjusted t-statistic, parameter sensitivity stability, max drawdown `< ₹5,000`, and positive untouched holdout performance.
 - **Stage B (Paper-Qualified)** requires verified MegaBull forward paper trades (`>= 20`), positive realized net expectancy, profit factor `>= 1.15`, and controlled drawdown.
+
+### Collect and inspect Stage A evidence
+
+1. Run shadow continuously before open through close. The application captures the public FYERS derivatives master under `var/contracts` and paired observations under `var/live`. Keep both protected. The [FYERS history timestamp](https://support.fyers.in/portal/en/kb/articles/does-the-timestamp-in-the-history-api-for-each-candle-indicate-its-start-time) identifies a candle start. Only completed, consecutive session minutes enter the rolling history. Higher timeframes align to 09:15 IST. The archive records when both the book and index data were available.
+2. Each required minute through 15:15 must have both indices and valid CE and PE bids, asks and quantities. When chain quantities are absent, the collector requests the nearest call and put depth per index. Coverage can be lost when strikes change. A held contract missing a usable bid invalidates qualification. A normal session needs 360 paired observations through square-off. Partial days, chain-only files, daily option prices and LTP snapshots cannot supply this evidence.
+3. Use **Research Analytics** while the application owns the session. With the service stopped, run `.\.venv\Scripts\python.exe -m trading qualify-strategy mtf_momentum_v1` from the repository root. Review `coverage`, `failed_checks`, `criteria`, `walk_forward` and `missing_option_marks`. The optional BSM discovery comparison can never supply a Stage A report. Do not adjust strategy parameters to obtain a passing result.
+4. The existing PostgreSQL `trading_audit.strategy_registry` stores each assessment by strategy ID and version. A completed holdout freezes the version's report. Startup checks the registry lifecycle, parameters, digest and observed replay before allowing paper consideration. Missing or unverifiable reports leave the strategy unqualified. A passing assessment still needs current checks, verified lot size and expiry, an exact [MegaBull instrument-list match](https://github.com/vikranth094/Megabull_Paper_Trading_API_INDIA#step-1--download-all-instruments), a reconciled account and the existing risk and liquidity screens. Never substitute a FYERS symbol or token for a paper instrument token.
+
+### Market-session acceptance still required
+
+Use shadow first. Check fresh heartbeats at open and through close, actual FYERS history and depth permissions, credential rotation, observation counts, duplicate-launch refusal, controls from both interfaces, zero submissions, EOD report status and a verified backup. Check the date and receipt times in IST. Confirm the day has no unresolved positions or orders in MegaBull. Keep paper disabled until qualification and operational requirements are met. Validate actual paper order acknowledgements, fills, cancellations, square-off and reconciliation separately when eligible.
 
 ## 6. Approved Risk Policy (Non-Overridable)
 

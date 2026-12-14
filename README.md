@@ -21,7 +21,7 @@ The status command audits the archive offline. From the repository root, run the
 .\scripts\Connect-Fyers.ps1
 ```
 
-Complete authorization in the browser, then copy the full redirected address into the helper's hidden prompt. The helper checks the callback destination and one-time state, exchanges the code for a token and verifies it with a read-only profile request. Clear the copied address from your clipboard after pasting. A successful run sets `FYERS_APP_ID` and `FYERS_ACCESS_TOKEN` in that PowerShell process. Run the following commands in the same window while the token is valid. A fresh shell needs a new sign-in or an inherited environment. [Token exchange](https://fyers.in/api-docs/v3/api/authentication/individual-app/validate-auth-code/) · [Profile check](https://fyers.in/api-docs/v3/api/account/profile)
+Complete authorization in the browser, then copy the full redirected address into the helper's hidden prompt. The helper checks the callback destination and one-time state, exchanges the code for a token and verifies it with a read-only profile request. Clear the copied address from your clipboard after pasting. Successful sign-in updates the process and the private project .env. Restart sign-in when FYERS rejects the token. [Token exchange](https://fyers.in/api-docs/v3/api/authentication/individual-app/validate-auth-code/) · [Profile check](https://fyers.in/api-docs/v3/api/account/profile)
 
 ```powershell
 .\.venv\Scripts\python.exe -m trading fetch-history NIFTY 2026-03-09
@@ -463,7 +463,7 @@ The probe reads today's orders and the position list using two sequential reques
 
 See [Architecture Overview](docs/ARCHITECTURE.md) and [Operations & Handover Guide](docs/OPERATIONS_GUIDE.md) for complete setup, daily operation, `.env` configuration, credential rotation, backup/restore, and troubleshooting instructions.
 
-Configuration is loaded automatically from the project-root `.env` file (created from `.env.example`, ignored by Git) before any CLI command or PowerShell launcher runs. Explicit process environment variables always override `.env` values.
+Configuration is loaded automatically from the project-root `.env` file (created from `.env.example`, ignored by Git) before any CLI command or PowerShell launcher runs. The project FYERS app ID and access token take precedence over inherited values. Other explicit process settings retain precedence.
 
 Quick commands:
 
@@ -472,7 +472,7 @@ Quick commands:
 .\scripts\Install-TradingApp.ps1
 .\.venv\Scripts\python.exe -m trading doctor
 
-# One-click local dashboard (http://127.0.0.1:8765/) — auto-starts Telegram bot if TELEGRAM_ENABLED=true
+# One-click autonomous shadow session and local dashboard (http://127.0.0.1:8765/) — auto-starts Telegram bot if TELEGRAM_ENABLED=true
 .\scripts\Start-TradingApp.ps1
 
 # Optional Telegram setup & safe connectivity test
@@ -482,6 +482,6 @@ Quick commands:
 # Research, Market Intelligence & Shadow Session Replay on archived data
 .\.venv\Scripts\python.exe -m trading market-intelligence --as-of 2026-03-09T12:00:00+05:30
 .\.venv\Scripts\python.exe -m trading discover-strategies --allow-bsm-proxy
-.\.venv\Scripts\python.exe -m trading qualify-strategy mtf_momentum_v1 --allow-bsm-proxy
+.\.venv\Scripts\python.exe -m trading qualify-strategy mtf_momentum_v1
 .\.venv\Scripts\python.exe -m trading run-session --mode shadow --day 2026-03-09
 ```

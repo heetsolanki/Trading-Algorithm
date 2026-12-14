@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Sequence
 
 from .history import IST
+from .schedule import REGULAR_OPEN
 
 
 SUPPORTED_TIMEFRAMES = (1, 3, 5, 15, 30)
@@ -66,7 +67,8 @@ def aggregate_bars(bars_1m: Sequence[Bar], bar_minutes: int) -> list[Bar]:
     result: list[Bar] = []
     for _, day_bars in sorted(by_session.items()):
         day_bars.sort(key=lambda b: b.start_utc)
-        open_ts = int(day_bars[0].start_utc.timestamp())
+        day = day_bars[0].start_utc.astimezone(IST).date()
+        open_ts = int(datetime.combine(day, REGULAR_OPEN, IST).timestamp())
         buckets: dict[int, list[Bar]] = {}
         for bar in day_bars:
             ts = int(bar.start_utc.timestamp())
@@ -81,7 +83,7 @@ def aggregate_bars(bars_1m: Sequence[Bar], bar_minutes: int) -> list[Bar]:
             if [int(b.start_utc.timestamp()) for b in group] != expected:
                 continue
             start_dt = datetime.fromtimestamp(bucket, timezone.utc)
-            avail_dt = start_dt + timedelta(minutes=bar_minutes)
+            avail_dt = max(start_dt + timedelta(minutes=bar_minutes), group[-1].available_at_utc)
             result.append(
                 Bar(
                     start_utc=start_dt,

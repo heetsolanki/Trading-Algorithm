@@ -11,7 +11,7 @@ from pathlib import Path
 from .archive import digest, json_digest
 
 
-ARCHIVE_DIRS = ("history", "contracts", "expired-options", "listings")
+ARCHIVE_DIRS = ("history", "contracts", "expired-options", "listings", "live")
 
 
 def disk_health(root: Path = Path("var"), *, min_free_gb: float = 2.0) -> dict:
@@ -81,7 +81,7 @@ def backup_full_system(
                 if item.is_symlink() or item.is_dir():
                     continue
                 rel = f"{sub}/{item.relative_to(src).as_posix()}"
-                if ".pending-" in rel or ".capturing-" in rel:
+                if ".pending-" in rel or ".capturing-" in rel or item.suffix == ".pending":
                     continue
                 target = arch_dest / rel
                 target.parent.mkdir(parents=True, exist_ok=True)

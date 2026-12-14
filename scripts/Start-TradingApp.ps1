@@ -31,8 +31,9 @@ try {
 
     $argsList = @('-m', 'trading', 'dashboard', '--host', '127.0.0.1', '--port', "$Port")
     if ($NoBrowser) { $argsList += '--no-browser' }
-    Write-Host "Launching Trading Algorithm local dashboard on http://127.0.0.1:$Port ..."
+    Write-Host "Launching autonomous shadow session and local dashboard on http://127.0.0.1:$Port ..."
     & '.\.venv\Scripts\python.exe' @argsList
+    if ($LASTEXITCODE -ne 0) { throw "Trading application stopped with exit code $LASTEXITCODE." }
 } finally {
     Pop-Location
 }

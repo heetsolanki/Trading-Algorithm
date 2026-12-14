@@ -165,7 +165,7 @@ def main(argv=None):
     run_cmd.add_argument("--mode", choices=("shadow", "paper"), default="shadow")
     run_cmd.add_argument("--day", type=date.fromisoformat, help="Optional archived session date to replay in shadow mode")
     run_cmd.add_argument("--live", action="store_true", help="Poll live FYERS quotes/option-chain during market session")
-    run_cmd.add_argument("--ticks", type=int, default=1, help="Number of live polling ticks (with --live)")
+    run_cmd.add_argument("--ticks", type=int, default=None, help="Explicit bounded scheduler cycles (default continuous)")
     run_cmd.add_argument("--interval-seconds", type=int, default=60, help="Seconds between live polling ticks")
     tg_setup = commands.add_parser("telegram-setup", help="Discover your private Telegram chat_id and user_id after sending /start")
     tg_setup.add_argument("--timeout", type=int, default=25)
@@ -349,14 +349,23 @@ def main(argv=None):
             from .dashboard import serve_dashboard
             serve_dashboard(host=args.host, port=args.port, open_browser=not args.no_browser, archive_root=args.archive)
             return 0
-        elif args.command in ("discover-strategies", "backtest-strategy", "qualify-strategy"):
+        elif args.command == "qualify-strategy":
+            from .runtime import TradingRuntime, session_owner
+            from .config import PROJECT_ROOT
+            with session_owner(PROJECT_ROOT / "var"):
+                rt = TradingRuntime(var_root=PROJECT_ROOT / "var")
+                rt.load_qualifications()
+                strategy = next((s for s in rt.strategies if s.strategy_id == args.strategy_id), None)
+                if strategy is None:
+                    raise ValueError("Unknown strategy ID")
+                result = rt.qualify([strategy])[args.strategy_id]
+        elif args.command in ("discover-strategies", "backtest-strategy"):
             from datetime import time as dt_time
             from .backtester import run_backtest
             from .discovery import discover_candidates
             from .history import IST
             from .indicators import parse_bars
             from .strategies import default_strategies
-            from .validation import qualify_strategy_stage_a
 
             audit = coverage(args.archive)
             complete_days = sorted({s["day_ist"] for s in audit["sessions"] if s["minute_check"]["status"] == "complete"})
@@ -374,10 +383,7 @@ def main(argv=None):
                 if args.strategy_id not in strat_map:
                     raise ValueError(f"Unknown strategy ID: {args.strategy_id}")
                 strat = strat_map[args.strategy_id]
-                if args.command == "backtest-strategy":
-                    result = run_backtest(strat, n_bars, b_bars, allow_bsm_proxy=args.allow_bsm_proxy)
-                else:
-                    result = qualify_strategy_stage_a(strat, n_bars, b_bars, allow_bsm_proxy=args.allow_bsm_proxy, trials_tested=len(strat_map))
+                result = run_backtest(strat, n_bars, b_bars, allow_bsm_proxy=args.allow_bsm_proxy)
         elif args.command == "market-intelligence":
             from .history import IST
             from .indicators import build_market_intelligence, parse_bars
@@ -402,36 +408,31 @@ def main(argv=None):
             from .telegram import send_connectivity_test
             result = send_connectivity_test()
         elif args.command == "run-session":
-            import time as py_time
+            import tempfile
             from .history import IST
             from .indicators import parse_bars
-            from .live_data import FyersLiveClient
             from .runtime import TradingRuntime
 
-            fyers = FyersLiveClient(snapshot_dir=Path("var/live")) if args.live else None
-            exec_mgr = None
-            if args.mode == "paper" and args.live:
-                from .execution import MegaBullClient, PaperExecutionManager
-                exec_mgr = PaperExecutionManager(MegaBullClient())
-            rt = TradingRuntime(mode=args.mode, fyers_client=fyers, execution_manager=exec_mgr)
-            if args.day is not None:
-                from datetime import time as dt_time
-                rep = replay_index_prices(args.archive, args.day, datetime.combine(args.day, dt_time(15, 30), IST), 1)
-                n_map = {b.available_at_utc: b for b in parse_bars(rep["events"], SYMBOLS["NIFTY"])}
-                b_map = {b.available_at_utc: b for b in parse_bars(rep["events"], SYMBOLS["BANKNIFTY"])}
-                for ts in sorted(n_map.keys() & b_map.keys()):
-                    rt.step_market_tick(at=ts, nifty_bar=n_map[ts], banknifty_bar=b_map[ts])
-                result = rt.run_post_market(at=datetime.combine(args.day, dt_time(15, 31), IST), create_backup=False)
-            elif args.live:
-                pre = rt.run_pre_market()
-                ticks_out = []
-                for idx in range(max(1, args.ticks)):
-                    ticks_out.append(rt.poll_live_tick())
-                    if idx + 1 < args.ticks:
-                        py_time.sleep(max(1, args.interval_seconds))
-                result = {"pre_market": pre, "ticks": ticks_out, "state": rt.state.to_dict()}
+            if args.live:
+                if args.day:
+                    raise ValueError("Live and archived replay are mutually exclusive")
+                from .dashboard import serve_dashboard
+                result = serve_dashboard(mode=args.mode, open_browser=False, archive_root=args.archive,
+                                         ticks=args.ticks, interval_seconds=args.interval_seconds)
             else:
-                result = rt.run_pre_market()
+                # Historical analysis must never modify the authoritative account checkpoint.
+                with tempfile.TemporaryDirectory() as tmp:
+                    rt = TradingRuntime(mode="shadow", var_root=Path(tmp), use_db=False)
+                    if args.day is None:
+                        result = rt.run_pre_market()
+                    else:
+                        from datetime import time as dt_time
+                        rep = replay_index_prices(args.archive, args.day, datetime.combine(args.day, dt_time(15, 30), IST), 1)
+                        n_map = {b.available_at_utc: b for b in parse_bars(rep["events"], SYMBOLS["NIFTY"])}
+                        b_map = {b.available_at_utc: b for b in parse_bars(rep["events"], SYMBOLS["BANKNIFTY"])}
+                        for ts in sorted(n_map.keys() & b_map.keys()):
+                            rt.step_market_tick(at=ts, nifty_bar=n_map[ts], banknifty_bar=b_map[ts])
+                        result = rt.run_post_market(at=datetime.combine(args.day, dt_time(15, 31), IST), create_backup=False)
         else:
             result = dict(stage="development", decision="NO TRADE", entries_enabled=False,
                           policy=asdict(APPROVED_POLICY), coverage=coverage(args.archive),

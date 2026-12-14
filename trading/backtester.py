@@ -145,6 +145,7 @@ def run_backtest(
             "reason": "no_aligned_index_bars",
             "strategy_id": strategy.strategy_id,
             "strategy_version": strategy.version,
+            "trade_count": 0,
             "trades": [],
             "metrics": {},
         }
@@ -156,6 +157,7 @@ def run_backtest(
             "strategy_id": strategy.strategy_id,
             "strategy_version": strategy.version,
             "data_fidelity": "missing_option_quotes",
+            "trade_count": 0,
             "trades": [],
             "metrics": {},
         }
@@ -180,6 +182,7 @@ def run_backtest(
     n_hist: list[Bar] = []
     b_hist: list[Bar] = []
 
+    missing_marks = 0
     for ts in timeline:
         nb = n_by_t[ts]
         bb = b_by_t[ts]
@@ -209,18 +212,13 @@ def run_backtest(
             opt_sym = open_pos["option_symbol"]
             if option_series is not None:
                 q = option_series.get(opt_sym, {}).get(ts)
-                if q is None:
-                    # Never silently substitute BSM when observed option series is active.
-                    if local_t >= square_off_ist and open_pos.get("last_observed_mark") is not None:
-                        mark = open_pos["last_observed_mark"]
-                        exit_reason = "mandatory_intraday_square_off_stale_mark"
-                    else:
-                        continue
-                else:
-                    bid_val = q.get("bid") or q.get("close")
-                    mark = _round_tick(float(bid_val))
-                    open_pos["last_observed_mark"] = mark
-                    exit_reason = None
+                if not q or not q.get("bid") or int(q.get("bid_qty", 0)) < open_pos["units"]:
+                    missing_marks += 1
+                    if local_t >= square_off_ist:
+                        open_pos = None
+                    continue
+                mark = _round_tick(float(q["bid"]))
+                exit_reason = None
             else:
                 mark = _round_tick(
                     _bsm_option_mark(
@@ -234,7 +232,8 @@ def run_backtest(
                     exit_reason = "mandatory_intraday_square_off"
                 elif mark <= open_pos["stop_price"]:
                     exit_reason = "stop_loss"
-                    mark = open_pos["stop_price"]
+                    if option_series is None:
+                        mark = open_pos["stop_price"]
                 elif mark >= open_pos["target_price"]:
                     exit_reason = "target"
                     mark = open_pos["target_price"]
@@ -330,8 +329,13 @@ def run_backtest(
                 rejected_signals.append({"time_utc": ts.isoformat(), "reason": "no_option_quote_at_timestamp"})
                 continue
             for sym, q in matched:
-                ask_raw = q.get("ask") or q.get("close")
-                bid_raw = q.get("bid") or q.get("close")
+                lot_size = int(q.get("lot_size") or lots_map[u])
+                ask_raw = q.get("ask")
+                bid_raw = q.get("bid")
+                if (not ask_raw or not bid_raw or q.get("is_proxy")
+                        or not 0 < float(bid_raw) <= float(ask_raw)
+                        or int(q.get("ask_qty", 0)) < lot_size):
+                    continue
                 ep = _round_tick(float(ask_raw))
                 bd = _round_tick(float(bid_raw))
                 sp = _round_tick(float(ep) * (1.0 - sig.stop_loss_pct))
@@ -413,6 +417,7 @@ def run_backtest(
     )
     return {
         "status": "COMPLETED",
+        "missing_option_marks": missing_marks + int(open_pos is not None),
         "strategy_id": strategy.strategy_id,
         "strategy_version": strategy.version,
         "parameters": strategy.parameters,

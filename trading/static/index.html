@@ -551,7 +551,7 @@ function renderStrategies(str) {
   const rows = list.map(s => {
     const q = s.qualification;
     const stageA = q?.stage_a_eligible ? renderBadge('STAGE A ELIGIBLE', 'good') : renderBadge(q?.status || 'CANDIDATE', 'warn');
-    return '<tr><td class="mono">' + esc(s.strategy_id) + '</td><td class="mono">' + esc(s.version) + '</td><td>' + stageA + '</td><td>' + esc(s.description) + '</td><td class="mono">' + esc(JSON.stringify(s.parameters)) + '</td></tr>';
+    return '<tr><td class="mono">' + esc(s.strategy_id) + '</td><td class="mono">' + esc(s.version) + '</td><td>' + stageA + esc(q?.reason || '') + esc((q?.failed_checks || []).join(', ')) + '</td><td>' + esc(s.description) + '</td><td class="mono">' + esc(JSON.stringify(s.parameters)) + '</td></tr>';
   }).join('');
   document.getElementById('str-table-wrap').innerHTML = '<div class="table-wrap"><table><thead><tr><th>Strategy ID</th><th>Version</th><th>Qualification</th><th>Description</th><th>Parameters</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
 }
@@ -585,7 +585,8 @@ function renderResearch(res) {
     const m = c.metrics || {};
     const pnl = Number(m.net_pnl_inr || 0);
     const cls = pnl > 0 ? 'num-good' : pnl < 0 ? 'num-bad' : '';
-    const q = (res.qualifications || {})[c.strategy_id];
+    const report = (res.qualifications || {})[c.strategy_id];
+    const q = report?.strategy_version === c.strategy_version ? report : null;
     const st = q ? renderBadge(q.status, q.stage_a_eligible ? 'good' : 'warn') : renderBadge('CANDIDATE', 'warn');
     return '<tr><td class="mono">' + esc(c.strategy_id) + '@' + esc(c.strategy_version) + '</td><td>' + st + '</td><td class="mono">' + esc(c.trade_count) + '</td><td class="mono">' + ((m.win_rate || 0) * 100).toFixed(1) + '%</td><td class="mono ' + cls + '">₹' + esc(m.net_pnl_inr || '0.00') + '</td><td class="mono">' + esc(m.profit_factor ?? 0) + '</td><td class="mono">' + esc(m.max_drawdown_inr || '0.00') + '</td><td class="mono">' + esc(c.data_fidelity) + '</td></tr>';
   }).join('');
@@ -635,7 +636,7 @@ async function refreshAll() {
     hdrSt.innerHTML = '<span class="dot"></span>STATUS: ' + esc(st);
 
     document.getElementById('ov-mode').textContent = (ov.mode || '-').toUpperCase();
-    document.getElementById('ov-session').textContent = ov.session_active ? 'Trading session active' : 'Trading session inactive (phase: ' + (ov.last_phase || 'idle') + ')';
+    document.getElementById('ov-session').textContent = (ov.session_active ? 'Monitoring ' : 'Standby ') + (ov.last_phase || 'idle') + ' | Heartbeat ' + (ov.heartbeat_fresh ? ov.heartbeat_age_seconds + 's ago' : 'missing or stale') + ' | Pre-market ' + (ov.pre_market_passed ? 'passed' : 'pending or blocked');
 
     const fy = ov.connectivity?.fyers || {};
     const fyLabels = {connected: 'CONNECTED', token_expired: 'TOKEN EXPIRED', permission_denied: 'PERMISSION DENIED', missing_credentials: 'NO CREDENTIALS', unreachable: 'UNREACHABLE'};

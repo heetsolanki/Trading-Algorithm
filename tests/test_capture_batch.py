@@ -70,6 +70,7 @@ if ($requests.Count) { throw 'Repeated a completed capture' }
             scripts = Path(tmp) / "scripts"
             scripts.mkdir()
             shutil.copyfile(ROOT / "scripts/Capture-IndexSessions.ps1", scripts / "Capture-IndexSessions.ps1")
+            shutil.copyfile(ROOT / "scripts/Import-DotEnv.ps1", scripts / "Import-DotEnv.ps1")
             result = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
                                     cwd=tmp, capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -472,7 +472,7 @@ class AutonomousPlatformTests(unittest.TestCase):
         self.assertEqual(bt["status"], "COMPLETED")
         self.assertEqual(bt["data_fidelity"], "observed_option_series")
 
-        # 5. Live polling tick with fake FYERS SDK works cleanly and updates consecutive_data_failures=0.
+        # 5. LTP alone must fail closed without manufacturing a completed candle.
         class FakeLiveSDK:
             def get_profile(self):
                 return {"s": "ok", "data": {"fy_id": "LIVE1"}}
@@ -493,7 +493,9 @@ class AutonomousPlatformTests(unittest.TestCase):
             )
             tick = rt_live.poll_live_tick(at=as_of)
             self.assertEqual(tick["mode"], "shadow")
-            self.assertEqual(rt_live.state.consecutive_data_failures, 0)
+            self.assertEqual(rt_live.state.consecutive_data_failures, 1)
+            self.assertFalse(rt_live.nifty_bars)
+            self.assertIn("live_evidence_missing_or_stale", tick["blockers"])
 
     @unittest.skipUnless(
         __import__("os").environ.get("TRADING_TEST_POSTGRES") == "1",
@@ -526,6 +528,28 @@ class AutonomousPlatformTests(unittest.TestCase):
                     {"strategy_registry", "decision_audit", "paper_order_journal", "paper_trade_ledger", "runtime_control", "daily_report"}
                     <= tables
                 )
+            with tempfile.TemporaryDirectory() as tmp:
+                rt = TradingRuntime(var_root=Path(tmp), use_db=True)
+                strategy = rt.strategies[0]
+                sid = strategy.strategy_id
+                result = rt.qualify([strategy])
+                self.assertFalse(result[sid]["stage_a_eligible"])
+                other = TradingRuntime(var_root=Path(tmp), use_db=True)
+                other.load_qualifications()
+                self.assertEqual(other.qualification_reports, result)
+                self.assertFalse(other.qualified_strategy_ids)
+                with catalog.database() as conn:
+                    conn.execute("UPDATE trading_audit.strategy_registry SET lifecycle_state='suspended'")
+                other.load_qualifications()
+                self.assertFalse(other.qualification_reports)
+                self.assertFalse(other.qualified_strategy_ids)
+                with self.assertRaises(ValueError):
+                    other.qualify([strategy])
+                report = rt.advance_session(datetime(2026, 3, 9, 15, 30, tzinfo=IST))
+                self.assertTrue(report["backup"]["postgres_included"])
+                with catalog.database() as conn:
+                    saved = conn.execute("SELECT report_sha256 FROM trading_audit.daily_report").fetchone()
+                    self.assertEqual(saved[0], report["report_sha256"])
         finally:
             if old_db is None:
                 os.environ.pop("PGDATABASE", None)

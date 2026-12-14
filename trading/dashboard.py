@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 import webbrowser
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -16,7 +17,7 @@ from urllib.parse import urlparse
 
 from .archive import coverage
 from .backup import disk_health
-from .config import load_project_env
+from .config import PROJECT_ROOT, load_project_env
 from .discovery import discover_candidates
 from .execution import MegaBullClient, MegaBullExecutionError, PaperExecutionManager
 from .history import SYMBOLS
@@ -24,11 +25,9 @@ from .indicators import parse_bars
 from .live_data import FyersLiveClient, check_connectivity
 from .policy import APPROVED_POLICY
 from .replay import replay_index_prices
-from .runtime import TradingRuntime
+from .runtime import TradingRuntime, session_owner
 from .schedule import market_phase
-from .strategies import default_strategies
 from .telegram import TelegramConfig, TelegramService
-from .validation import qualify_strategy_stage_a
 
 
 STATIC_HTML = Path(__file__).with_name("static") / "index.html"
@@ -47,12 +46,11 @@ class DashboardState:
     ):
         self.runtime = runtime
         self.archive_root = archive_root
-        self.lock = threading.Lock()
+        self.lock = runtime.lock
         self.last_discovery: dict | None = None
-        self.last_qualifications: dict[str, dict] = {}
+        self.last_qualifications = runtime.qualification_reports
         self.connectivity_ttl_seconds = connectivity_ttl_seconds
         self.auto_clients = auto_clients
-        self._injected_fyers_sdk = bool(runtime.fyers is not None and runtime.fyers._sdk is not None)
         self.last_connectivity: dict | None = None
         self.telegram: TelegramService | None = None
 
@@ -78,44 +76,37 @@ class DashboardState:
         return n_bars, b_bars
 
     def run_offline_research(self, *, allow_bsm_proxy: bool = True) -> dict:
+        quals = self.runtime.qualify(self.runtime.strategies)
         n_bars, b_bars = self._load_archived_bars()
-        if not n_bars or not b_bars:
-            return {"status": "INSUFFICIENT DATA", "reason": "no_complete_archived_sessions"}
-        disc = discover_candidates(n_bars, b_bars, allow_bsm_proxy=allow_bsm_proxy)
-        quals = {}
-        for strat in default_strategies():
-            quals[strat.strategy_id] = qualify_strategy_stage_a(
-                strat,
-                n_bars,
-                b_bars,
-                allow_bsm_proxy=allow_bsm_proxy,
-                trials_tested=disc["candidate_count"],
-            )
+        disc = discover_candidates(n_bars, b_bars, allow_bsm_proxy=allow_bsm_proxy) if n_bars and b_bars else {}
         with self.lock:
             self.last_discovery = {k: v for k, v in disc.items() if k != "runs"}
-            self.last_qualifications = quals
-        return {"status": "OK", "discovery": self.last_discovery, "qualifications": quals}
+        return {"status": "OK" if any(q["stage_a_eligible"] for q in quals.values()) else "NO ELIGIBLE STRATEGIES",
+                "discovery": self.last_discovery, "qualifications": quals}
 
     def _connectivity_clients(self) -> tuple[FyersLiveClient | None, Any]:
         fyers = self.runtime.fyers
         mb = self.runtime.exec_mgr.client if self.runtime.exec_mgr else None
         if self.auto_clients:
-            if not self._injected_fyers_sdk:
+            if fyers is None:
                 fyers = FyersLiveClient(snapshot_dir=self.runtime.var_root / "live")
                 self.runtime.fyers = fyers
-            if mb is None and os.environ.get("MEGABULL_API_KEY", "").strip():
-                try:
-                    mb = MegaBullClient()
-                except MegaBullExecutionError:
-                    mb = None
         return fyers, mb
 
     def refresh_connectivity(self, *, reload_env: bool = True) -> dict:
         if reload_env and self.auto_clients:
             load_project_env(reload_if_changed=True)
         fyers, mb = self._connectivity_clients()
-        conn = check_connectivity(fyers, mb)
+        if fyers:
+            with fyers.lock:
+                changed = fyers.refresh_credentials()
+                conn = check_connectivity(fyers, mb)
+        else:
+            changed = False
+            conn = check_connectivity(None, mb)
         with self.lock:
+            if changed or not conn.get("ready_for_" + self.runtime.state.mode):
+                self.runtime.state.pre_market_passed = False
             self.last_connectivity = conn
         if self.telegram is not None:
             try:
@@ -137,16 +128,32 @@ class DashboardState:
         mkt = market_phase(now)
         with self.lock:
             rt = self.runtime.state.to_dict()
-            session_active = (
-                not rt["paused"]
-                and not rt["emergency_stop"]
-                and not rt["crash_uncertain"]
-                and rt["last_phase"] in ("open", "late_session")
-            )
+            heartbeat = rt["last_heartbeat_utc"]
+            age = (now - datetime.fromisoformat(heartbeat)).total_seconds() if heartbeat else None
+            fresh = age is not None and 0 <= age <= 120
+            session_active = (fresh and rt["mode"] != "offline" and rt["active_session"] == mkt["session"]
+                              and rt["last_phase"] == mkt["phase"]
+                              and mkt["phase"] in ("open", "late_session", "square_off_window"))
+            mgr = self.runtime.exec_mgr
+            ready = bool(session_active and rt["mode"] == "paper" and mkt["entries_window_open"]
+                         and rt["pre_market_passed"] and conn["ready_for_paper"]
+                         and not any(rt[k] for k in ("paused", "emergency_stop", "crash_uncertain",
+                                                    "consecutive_data_failures"))
+                         and self.runtime.qualified_strategy_ids and mgr and not mgr.uncertain
+                         and not mgr.intervention_required and not mgr.daily_stop and not mgr.active_position
+                         and mgr.completed_today < APPROVED_POLICY.max_completed_trades_per_day
+                         and self.runtime.last_poll_minute == now.replace(second=0, microsecond=0)
+                         and any(c.get("instrument_token") for chain in self.runtime.latest_option_chains.values()
+                                 for c in chain["contracts"]))
             return {
                 "application": "Trading-Algorithm Autonomous Options System",
                 "mode": rt["mode"],
                 "session_active": session_active,
+                "heartbeat_fresh": fresh,
+                "heartbeat_age_seconds": int(age) if age is not None else None,
+                "pre_market_passed": rt["pre_market_passed"],
+                "paper_ready": ready,
+                "qualified_strategy_ids": sorted(self.runtime.qualified_strategy_ids),
                 "paused": rt["paused"],
                 "emergency_stop": rt["emergency_stop"],
                 "crash_uncertain": rt["crash_uncertain"],
@@ -260,6 +267,9 @@ class DashboardState:
                 mode = payload.get("mode")
                 if mode not in ("offline", "shadow", "paper"):
                     raise ValueError("Unsupported operating mode")
+                if self.runtime.exec_mgr and self.runtime.exec_mgr.active_position:
+                    raise ValueError("Cannot change mode while a position or order is active")
+                self.runtime.state.pre_market_passed = False
                 self.runtime.state.mode = mode
                 self.runtime.save_state()
             elif action == "run_research":
@@ -282,6 +292,9 @@ def create_server(
     port: int = 8765,
 ) -> ThreadingHTTPServer:
     """Create the local browser dashboard HTTP server (bound to localhost)."""
+
+    if host not in ("localhost", "127.0.0.1"):
+        raise ValueError("Trading controls require a loopback dashboard")
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
@@ -320,12 +333,17 @@ def create_server(
                 try:
                     self._send_json(HTTPStatus.OK, routes[path]())
                 except Exception as exc:
-                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc) if isinstance(exc, ValueError) else "Request failed"})
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
 
         def do_POST(self) -> None:
             path = urlparse(self.path).path
+            if (self.headers.get_content_type() != "application/json"
+                    or self.headers.get("Origin", "http://" + self.headers["Host"]) != "http://" + self.headers["Host"]
+                    or self.headers["Host"].split(":")[0] not in ("localhost", "127.0.0.1")):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "local JSON controls only"})
+                return
             if path != "/api/controls":
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
                 return
@@ -337,12 +355,17 @@ def create_server(
                 res = dashboard_state.handle_control(action, payload)
                 self._send_json(HTTPStatus.OK, res)
             except Exception as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc) if isinstance(exc, ValueError) else "Request failed"})
 
     return ThreadingHTTPServer((host, port), Handler)
 
 
-def serve_dashboard(
+def serve_dashboard(*, var_root: Path = PROJECT_ROOT / "var", **kwargs):
+    with session_owner(var_root):
+        return _serve_dashboard(var_root=var_root, **kwargs)
+
+
+def _serve_dashboard(
     *,
     host: str = "127.0.0.1",
     port: int = 8765,
@@ -350,7 +373,12 @@ def serve_dashboard(
     archive_root: Path = Path("var/history"),
     var_root: Path = Path("var"),
     connectivity_interval_seconds: int = 45,
-) -> None:
+    mode: str = "shadow",
+    ticks: int | None = None,
+    interval_seconds: int = 60,
+) -> dict:
+    if ticks is not None and ticks < 1 or not 1 <= interval_seconds <= 60:
+        raise ValueError("Use a positive tick limit and a 1-60 second interval")
     load_project_env(reload_if_changed=True)
     fyers_client = FyersLiveClient(snapshot_dir=var_root / "live")
     exec_mgr = None
@@ -360,54 +388,61 @@ def serve_dashboard(
         except MegaBullExecutionError:
             exec_mgr = None
     rt = TradingRuntime(
-        mode="shadow",
+        mode=mode,
         fyers_client=fyers_client,
         execution_manager=exec_mgr,
         var_root=var_root,
     )
     rt.detect_uncertain_restart()
+    rt.load_qualifications()
     state = DashboardState(
         rt,
         archive_root=archive_root,
         connectivity_ttl_seconds=connectivity_interval_seconds,
         auto_clients=True,
     )
-    # Run an immediate verified startup connectivity check before serving.
-    state.refresh_connectivity(reload_env=False)
+    server = create_server(state, host=host, port=port)
 
     tg = TelegramService(state)
     state.telegram = tg
     rt.on_tick_event = tg.notify_tick_events
     rt.on_risk_event = tg.observe_risk_state
-    rt.on_eod_report = tg.notify_eod_report
+    rt.on_eod_report = lambda report: tg.notify_eod_report(report, decision_log=rt.state.decision_log,
+                                                          operational_events=rt.state.operational_events)
     if exec_mgr is not None:
         exec_mgr.on_trade_event = tg.notify_trade_event
-    tg.start(send_startup=True)
-
-    stop_event = threading.Event()
-
-    def _periodic_connectivity() -> None:
-        while not stop_event.wait(max(10, connectivity_interval_seconds)):
+    url = f"http://{host}:{server.server_address[1]}/"
+    print(f"Dashboard and {mode} session running at {url}", flush=True)
+    http = threading.Thread(target=server.serve_forever, name="local-dashboard", daemon=True)
+    http.start()
+    count = 0
+    next_check = 0
+    last = None
+    try:
+        if open_browser:
+            webbrowser.open(url)
+        tg.start(send_startup=True)
+        while ticks is None or count < ticks:
             try:
-                state.refresh_connectivity(reload_env=True)
+                last = rt.advance_session()
                 tg.observe_market_phase()
                 tg.observe_risk_state(rt.state.to_dict(), rt.exec_mgr)
-            except Exception:
-                continue
-
-    monitor = threading.Thread(target=_periodic_connectivity, daemon=True)
-    monitor.start()
-
-    server = create_server(state, host=host, port=port)
-    url = f"http://{host}:{server.server_address[1]}/"
-    print(f"Dashboard running at {url}")
-    if open_browser:
-        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
-    try:
-        server.serve_forever()
+                if time.monotonic() >= next_check:
+                    state.refresh_connectivity()
+                    idle = rt.state.last_phase in ("non_trading_day", "before_open", "closed", "post_market")
+                    next_check = time.monotonic() + max(300 if idle else 10, connectivity_interval_seconds)
+            except Exception as exc:
+                rt.state.pre_market_passed = False
+                rt.state.errors.append(f"Session cycle failed ({type(exc).__name__}). Entries blocked.")
+            count += 1
+            if ticks is None or count < ticks:
+                # Keep minute polling aligned despite network latency and long-running sessions.
+                time.sleep(interval_seconds - ((time.time() - 3) % interval_seconds))
     except KeyboardInterrupt:
         pass
     finally:
-        stop_event.set()
-        tg.stop()
+        server.shutdown()
+        http.join()
         server.server_close()
+        tg.stop()
+    return {"cycles": count, "last_result": last, "state": rt.state.to_dict()}

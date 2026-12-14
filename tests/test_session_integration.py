@@ -1,0 +1,358 @@
+"""Operational boundary tests. Protocol fixtures are isolated from genuine research data."""
+
+import contextlib
+from datetime import datetime, timedelta, timezone
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+from urllib.request import Request, urlopen
+
+from trading.__main__ import main
+from trading.archive import json_digest
+from trading.config import load_project_env, save_verified_pair
+from trading.dashboard import DashboardState, serve_dashboard
+from trading.execution import MegaBullClient, PaperExecutionManager
+from trading.history import IST, SYMBOLS
+from trading.indicators import aggregate_bars
+from trading.live_data import FyersLiveClient, LiveDataError, RateLimiter
+from trading.opportunity import score_opportunities
+from trading.runtime import TradingRuntime, session_owner
+from trading.session_evidence import load_observations
+from trading.telegram import TelegramService
+
+
+OPEN = datetime(2026, 3, 9, 9, 15, tzinfo=IST)
+NOW = OPEN + timedelta(minutes=92, seconds=5)
+
+
+class Feed:
+    """Response shape fixture, never used to measure performance."""
+    def __init__(self):
+        self.rows = [[int(OPEN.timestamp()) + i * 60, 10, 12, 9, 11, 0] for i in range(93)]
+
+    def history(self, data):
+        return {"s": "ok", "candles": self.rows}
+
+    def quotes(self, data):
+        return {"s": "ok", "d": [{"n": SYMBOLS["NIFTY"], "v": {"lp": 999}}]}
+
+    def optionchain(self, data):
+        name = next(name for name, symbol in SYMBOLS.items() if symbol == data["symbol"])
+        return {"s": "ok", "data": {"optionsChain": [
+            {"symbol": "NSE:" + name + "TEST" + side, "option_type": side, "strike_price": 11, "fyToken": "999"}
+            for side in ("CE", "PE")]}}
+
+    def depth(self, data):
+        return {"s": "ok", "d": {data["symbol"]: {
+            "bids": [{"price": 1, "volume": 100}], "ask": [{"price": 1.05, "volume": 100}]}}}
+
+
+class IntegrationTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.feed = Feed()
+        self.client = FyersLiveClient(sdk_client=self.feed, snapshot_dir=self.root / "live",
+                                      rate_limiter=RateLimiter(per_second=100))
+        self.rt = TradingRuntime(var_root=self.root, fyers_client=self.client, use_db=False)
+
+    def test_completed_warmup_partial_bucket_and_duplicate_poll(self):
+        with patch("trading.live_data.datetime", wraps=datetime) as clock:
+            clock.now.return_value = NOW.astimezone(timezone.utc)
+            with patch("trading.runtime.score_opportunities", wraps=score_opportunities) as score:
+                self.rt.advance_session(NOW)
+                self.rt.advance_session(NOW + timedelta(seconds=2))
+                self.assertTrue(score.call_args.kwargs["strategies"])
+            self.assertEqual(self.rt.state.consecutive_data_failures, 0, self.rt.state.errors)
+            self.assertEqual(len(self.rt.nifty_bars), 92)
+            self.assertEqual(self.rt.nifty_bars[-1].high, 12)
+            self.assertEqual(self.rt.nifty_bars[-1].close, 11)
+            self.assertEqual(len(list((self.root / "live").glob("paired_*"))), 1)
+            self.assertEqual(self.rt.latest_option_chains["NIFTY"]["contracts"][0]["ask_qty"], 100)
+            self.assertEqual(len(aggregate_bars(self.rt.nifty_bars[1:], 30)), 2)
+            self.assertEqual(aggregate_bars(self.rt.nifty_bars[1:], 30)[0].start_utc, OPEN + timedelta(minutes=30))
+            self.feed.rows.pop(10)
+            tick = self.rt.poll_live_tick(NOW)
+            self.assertIn("live_evidence_missing_or_stale", tick["blockers"])
+            self.assertFalse(self.rt.latest_option_chains)
+            self.feed.rows.insert(10, self.feed.rows[10])
+            with self.assertRaises(ValueError):
+                self.client.completed_bars("BANKNIFTY", NOW)
+            self.feed.rows = self.feed.rows[:9]
+            with self.assertRaises(LiveDataError):
+                self.client.completed_bars("NIFTY", NOW)
+
+    def test_stale_chain_rejected_and_shadow_never_submits(self):
+        self.rt.exec_mgr = PaperExecutionManager(Mock())
+        with patch("trading.live_data.datetime", wraps=datetime) as clock:
+            clock.now.return_value = NOW - timedelta(minutes=1)
+            self.assertIn("live_evidence_missing_or_stale", self.rt.poll_live_tick(NOW)["blockers"])
+        with patch("trading.runtime.score_opportunities", return_value={
+                "decision": "TRADE CANDIDATE", "selected_opportunity": {}, "blockers": []}):
+            tick = self.rt.step_market_tick(at=NOW)
+            self.assertEqual(tick["execution"]["status"], "SHADOW_ONLY_NO_ORDER")
+        self.rt.exec_mgr.client.place_order.assert_not_called()
+        self.rt.emergency_shutdown()
+        self.rt.exec_mgr.client.cancel_orders.assert_not_called()
+
+    def test_preflight_failure_preserves_square_off_and_no_duplicate_exit(self):
+        broker = Mock()
+        broker.get_orders.return_value = {"open": [], "executed": []}
+        broker.get_positions.return_value = [{"instrumentToken": "123", "duration": "MIS", "qty": 1}]
+        broker.place_order.return_value = {"orderId": 405}
+        mgr = PaperExecutionManager(broker)
+        self.rt.exec_mgr = mgr
+        self.rt.state.mode = "paper"
+        self.rt.fyers = None
+        mgr.active_position = Mock(status="OPEN", option_symbol="TEST", units=1, instrument_token="123")
+        self.rt.pause()
+        tick = self.rt.advance_session(NOW)
+        self.assertIn("pre_market_checks_required", tick["blockers"])
+        self.assertIn("runtime_paused", tick["blockers"])
+        self.assertIn("no_stage_a_eligible_strategies", tick["blockers"])
+        broker.place_order.assert_not_called()
+        self.rt.emergency_shutdown()
+        end = OPEN.replace(hour=15)
+        self.rt.advance_session(end)
+        self.rt.advance_session(end + timedelta(seconds=1))
+        self.assertEqual(broker.place_order.call_count, 1)
+        self.assertEqual(broker.place_order.call_args.kwargs["side"], "SELL")
+        self.assertEqual(broker.place_order.call_args.kwargs["order_type"], "MKT")
+        self.assertTrue(broker.get_positions.called)
+
+    def test_closed_once_holiday_and_new_session(self):
+        weekend = OPEN - timedelta(days=1)
+        self.assertIsNone(self.rt.advance_session(weekend))
+        self.assertEqual(self.rt.state.last_phase, "non_trading_day")
+        self.assertIsNone(self.rt.advance_session(OPEN - timedelta(minutes=8)))
+        self.assertTrue(self.rt.state.pre_market_passed)
+        end = OPEN.replace(hour=15, minute=30)
+        self.rt.on_eod_report = Mock()
+        report = self.rt.advance_session(end)
+        self.assertTrue(report["backup"]["backup_sha256"])
+        self.assertTrue((self.root / "daily_report_2026-03-09.json").is_file())
+        self.assertIsNone(self.rt.advance_session(end + timedelta(seconds=60)))
+        self.rt.on_eod_report.assert_called_once()
+        reboot = TradingRuntime(var_root=self.root, use_db=False)
+        self.assertIsNone(reboot.advance_session(end + timedelta(minutes=2)))
+        reboot.advance_session(OPEN + timedelta(days=1, minutes=-2))
+        self.assertFalse(reboot.state.post_market_done)
+        self.assertFalse(reboot.state.pre_market_passed)
+
+    def test_credential_rotation_and_stale_inheritance(self):
+        target = self.root / ".env"
+        target.write_text("PGDATABASE=keep\nFYERS_APP_ID=old\nFYERS_ACCESS_TOKEN=stale\n")
+        save_verified_pair(target, "new-id", "new-token")
+        env = {"PGDATABASE": "explicit", "FYERS_APP_ID": "old", "FYERS_ACCESS_TOKEN": "stale"}
+        load_project_env(target, environ=env)
+        self.assertEqual(env["FYERS_ACCESS_TOKEN"], "new-token")
+        self.assertEqual(env["PGDATABASE"], "explicit")
+        self.assertIn("PGDATABASE=keep", target.read_text())
+        with patch.dict(os.environ, {"FYERS_APP_ID": "old", "FYERS_ACCESS_TOKEN": "old"}):
+            client = FyersLiveClient()
+            limiter = client.rate_limiter
+            with patch("trading.live_data.fyers_credentials", return_value=("new-id", "new-token")):
+                self.assertTrue(client.refresh_credentials())
+                self.assertFalse(client.refresh_credentials())
+                self.assertIs(limiter, client.rate_limiter)
+        target.write_text("FYERS_APP_ID=new-id\n")
+        load_project_env(target, environ=env)
+        self.assertNotIn("FYERS_ACCESS_TOKEN", env)
+
+    def test_registry_replay_identity_and_tampering(self):
+        s = self.rt.strategies[0]
+        evidence = {"sessions": ["fixture"]}
+        report = dict(strategy_id=s.strategy_id, strategy_version=s.version, parameters=s.parameters,
+                      checks={"observed_option_data": True}, stage_a_eligible=True, status="STAGE_A_ELIGIBLE",
+                      data_fidelity="observed_option_series", lifecycle_state="paper_entry_eligible",
+                      evidence=evidence)
+        report["qualification_sha256"] = json_digest(report)
+        row = ("paper_entry_eligible", s.parameters, report["qualification_sha256"], report)
+        with patch.object(self.rt, "_registry_rows", return_value={(s.strategy_id, s.version): row}), \
+                patch("trading.runtime.load_observations", return_value=([Mock()], [Mock()], {"test": {}}, evidence, {})), \
+                patch("trading.runtime.assess", return_value=report):
+            self.rt.load_qualifications()
+            self.assertIn(s.strategy_id, self.rt.qualified_strategy_ids)
+            report["checks"]["observed_option_data"] = False
+            self.rt.load_qualifications()
+            self.assertFalse(self.rt.qualified_strategy_ids)
+        with self.assertRaises(ValueError):
+            self.rt.register_qualified_strategy(report)
+
+    def test_receipt_alignment_and_incomplete_session_exclusion(self):
+        spec = {"strike": 11, "fy_token": "999", "lot_size": 1, "expiry": "2026-03-10",
+                "master_sha256": "fixture"}
+        master = {"NSE:" + name + "TEST" + side: spec for name in SYMBOLS for side in ("CE", "PE")}
+        with (patch("trading.live_data.datetime", wraps=datetime) as clock,
+              patch("trading.session_evidence.session_contracts", return_value=master),
+              patch("trading.session_evidence.DEFAULT_SQUARE_OFF", OPEN.replace(minute=17).time())):
+            # Short protocol grid exercises the reader only. No evaluator or registry is involved.
+            self.rt.contracts = master
+            clock.now.return_value = OPEN + timedelta(minutes=1, seconds=5)
+            self.rt.poll_live_tick(clock.now.return_value)
+            self.assertFalse(load_observations(self.client.snapshot_dir)[2])
+            clock.now.return_value = OPEN + timedelta(minutes=2, seconds=7)
+            self.rt.poll_live_tick(clock.now.return_value)
+            n, b, series, evidence, coverage = load_observations(self.client.snapshot_dir)
+            self.assertEqual(coverage["valid_paired_minutes"], 2)
+            self.assertEqual(evidence["sessions"], ["2026-03-09"])
+            self.assertEqual(n[-1].available_at_utc, clock.now.return_value)
+            self.assertEqual(b[-1].available_at_utc, n[-1].available_at_utc)
+            for quotes in series.values():
+                self.assertEqual(set(quotes), {bar.available_at_utc for bar in n})
+            path = next(self.client.snapshot_dir.glob("paired_*.json"))
+            path.write_bytes(path.read_bytes() + b" ")
+            self.assertFalse(load_observations(self.client.snapshot_dir)[2])
+
+    def test_actionable_deficiency_shared_by_cli_and_dashboard(self):
+        s = self.rt.strategies[0]
+        self.client.snapshot_dir.mkdir()
+        (self.client.snapshot_dir / "paired_tamper.json").write_text("{}")
+        self.assertEqual(load_observations(self.client.snapshot_dir)[-1]["rejected_snapshots"], 1)
+        dash = DashboardState(self.rt, archive_root=self.root / "history")
+        with patch.object(dash, "_load_archived_bars", return_value=([], [])):
+            q = dash.run_offline_research()["qualifications"][s.strategy_id]
+        self.assertIn("observed_option_data", q["failed_checks"])
+        self.assertIn("shadow", q["reason"])
+        self.assertFalse(q["stage_a_eligible"])
+        with (patch("trading.config.PROJECT_ROOT", self.root), patch.dict(os.environ, PGDATABASE=""),
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(main(["qualify-strategy", s.strategy_id, "--allow-bsm-proxy"]), 0)
+        self.assertFalse(json.loads(output.getvalue())["stage_a_eligible"])
+
+    def test_cli_continuous_default_and_owner_exclusion(self):
+        with patch("trading.dashboard.serve_dashboard", return_value={}) as start, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["run-session", "--live"]), 0)
+            self.assertIsNone(start.call_args.kwargs["ticks"])
+        with session_owner(self.root):
+            with self.assertRaisesRegex(ValueError, "Another trading session"):
+                serve_dashboard(var_root=self.root, port=0, open_browser=False, ticks=1)
+        with session_owner(self.root):
+            pass
+
+    def test_http_telegram_and_scheduler_use_one_runtime(self):
+        from trading.dashboard import create_server
+        observed = {}
+        def capture(state, **kwargs):
+            server = create_server(state, **kwargs)
+            observed.update(state=state, address=f"http://127.0.0.1:{server.server_port}")
+            return server
+        def cycle(rt):
+            self.assertIs(rt, observed["state"].runtime)
+            self.assertIs(rt, observed["state"].telegram.dashboard_state.runtime)
+            rt.state.last_heartbeat_utc = datetime.now(timezone.utc).isoformat()
+            for action in ("pause", "resume", "emergency_stop"):
+                req = Request(observed["address"] + "/api/controls", json.dumps({"action": action}).encode(),
+                              {"Content-Type": "application/json"})
+                with urlopen(req, timeout=3) as response:
+                    self.assertEqual(response.status, 200)
+                self.assertEqual(rt.state.paused, action != "resume")
+            self.assertTrue(rt.state.emergency_stop)
+            with urlopen(observed["address"] + "/api/overview", timeout=3) as response:
+                self.assertTrue(json.load(response)["heartbeat_fresh"])
+            rt.state.last_heartbeat_utc = NOW.isoformat()
+            self.assertFalse(observed["state"].overview()["heartbeat_fresh"])
+        with patch.dict(os.environ, PGDATABASE="", MEGABULL_API_KEY="", TELEGRAM_ENABLED="false"), \
+                patch("trading.dashboard.create_server", side_effect=capture), \
+                patch("trading.dashboard.FyersLiveClient", return_value=self.client), \
+                patch.object(TelegramService, "start"), patch.object(TradingRuntime, "advance_session", autospec=True, side_effect=cycle):
+            result = serve_dashboard(var_root=self.root, port=0, ticks=1, open_browser=False)
+        self.assertTrue(result["state"]["emergency_stop"])
+        self.assertFalse(result["state"]["errors"], result["state"]["errors"])
+
+    def test_real_scheduler_clock_and_telegram_controls(self):
+        # Drive the actual owner loop across market boundaries without broker or bot traffic.
+        times = iter([OPEN - timedelta(minutes=5), NOW, NOW + timedelta(minutes=1),
+                      OPEN.replace(hour=15), OPEN.replace(hour=15, minute=30)])
+        states = []
+        def startup(tg, **kwargs):
+            states.append(tg.dashboard_state)
+        def next_cycle(_seconds=None):
+            now = next(times)
+            for clock in clocks:
+                clock.now.return_value = now.astimezone(timezone.utc)
+            if states and now == NOW:
+                tg = states[0].telegram
+                with patch("trading.telegram.secrets.token_hex", return_value="abc123"):
+                    tg._dispatch_command("/pause", user_id=1, chat_id=1, now_ts=1)
+                    tg._dispatch_command("/confirm ABC123", user_id=1, chat_id=1, now_ts=2)
+            if states and now == NOW + timedelta(minutes=1):
+                states[0].handle_control("resume", {})
+                self.feed.rows.append([int(OPEN.timestamp()) + 93 * 60, 10, 12, 9, 11, 0])
+        with (patch.dict(os.environ, PGDATABASE="", MEGABULL_API_KEY="", TELEGRAM_ENABLED="false"),
+              patch("trading.dashboard.FyersLiveClient", return_value=self.client),
+              patch("trading.dashboard.time.sleep", side_effect=next_cycle),
+              patch("trading.dashboard.datetime", wraps=datetime) as dashboard_clock,
+              patch("trading.live_data.datetime", wraps=datetime) as data_clock,
+              patch("trading.runtime.datetime", wraps=datetime) as runtime_clock,
+              patch.object(TelegramService, "start", autospec=True, side_effect=startup)):
+            clocks = [runtime_clock, data_clock, dashboard_clock]
+            next_cycle()
+            result = serve_dashboard(var_root=self.root, port=0, ticks=5, open_browser=False)
+        self.assertTrue(result["state"]["post_market_done"], result)
+        decisions = states[0].runtime.state.decision_log
+        self.assertEqual(len(decisions), 3)
+        self.assertIn("runtime_paused", decisions[0]["blockers"])
+        self.assertNotIn("runtime_paused", decisions[1]["blockers"])
+        self.assertTrue(all(t["execution"] is None for t in decisions))
+        self.assertEqual(len(states[0].runtime.state.daily_reports), 1)
+
+    def test_paper_submission_defences_and_restart(self):
+        # Isolate the order boundary. No strategy performance or real eligibility is inferred.
+        rt = self.rt
+        rt.state.mode = "paper"
+        rt.exec_mgr = PaperExecutionManager(Mock())
+        rt.exec_mgr.client.get_orders.return_value = {"open": [], "executed": []}
+        rt.exec_mgr.client.get_positions.return_value = []
+        rt.exec_mgr.submit_entry = Mock(return_value={"status": "SUBMITTED"})
+        s = rt.strategies[0]
+        sid = s.strategy_id
+        sel = dict(strategy_id=sid, strategy_version=s.version, option_symbol="NSE:NIFTYTESTCE",
+                   instrument_token="123", lot_size=1, expiry="2026-03-10")
+        rt.instrument_tokens[sel["option_symbol"]] = "123"
+        rt.contracts[sel["option_symbol"]] = dict(lot_size=1, expiry=sel["expiry"], strike=11, fy_token="999")
+        def candidate(**kwargs):
+            return {"decision": "TRADE CANDIDATE", "selected_opportunity": sel, "blockers": []}
+        with (patch("trading.live_data.datetime", wraps=datetime) as clock,
+              patch("trading.runtime.score_opportunities", side_effect=candidate)):
+            clock.now.return_value = NOW
+            self.assertTrue(rt.run_pre_market(NOW)["ready"])
+            self.assertEqual(rt.poll_live_tick(NOW)["decision"], "NO TRADE")
+            rt.exec_mgr.submit_entry.assert_not_called()
+            rt.qualified_strategy_ids.add(sid)
+            rt._verified[sid] = "fixture"
+            rt.qualification_reports[sid] = {"parameters": s.parameters}
+            rt._registry_rows = Mock(return_value={(sid, s.version): (
+                "paper_entry_eligible", s.parameters, "fixture", rt.qualification_reports[sid])})
+            rt.state.pre_market_passed = False
+            self.assertIn("pre_market_checks_required", rt.poll_live_tick(NOW)["blockers"])
+            rt.exec_mgr.submit_entry.assert_not_called()
+            rt.run_pre_market(NOW)
+            tick = rt.poll_live_tick(NOW)
+            self.assertIsNotNone(tick["execution"], (tick["blockers"], rt.state.errors))
+            self.assertEqual(tick["execution"]["status"], "SUBMITTED")
+            self.assertIn("duplicate_entry_minute", rt.poll_live_tick(NOW)["blockers"])
+            rt.exec_mgr.submit_entry.assert_called_once()
+            rt.emergency_shutdown()
+            reboot = TradingRuntime(var_root=self.root, use_db=False)
+            reboot.detect_uncertain_restart()
+            self.assertTrue(reboot.state.emergency_stop)
+            self.assertEqual(reboot.last_entry_minute, rt.last_entry_minute)
+            with self.assertRaises(ValueError):
+                reboot.resume()
+
+    def test_broker_symbol_resolution_uses_only_documented_list(self):
+        broker = MegaBullClient("fixture", transport=Mock(return_value=(200, json.dumps({
+            "downloadUrl": "https://megabull-open.s3.us-east-1.amazonaws.com/Instrument-prod.csv"
+        }).encode())))
+        with patch("trading.execution.http.client.HTTPSConnection") as http:
+            resp = http.return_value.getresponse.return_value
+            resp.status = 200
+            resp.read.return_value = b"tradingSymbol,instrumentToken\nNIFTYTESTCE,123\n"
+            self.assertEqual(broker.instrument_tokens(), {"NSE:NIFTYTESTCE": "123"})
+            http.return_value.request.assert_called_once_with("GET", "/Instrument-prod.csv")

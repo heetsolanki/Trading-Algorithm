@@ -152,8 +152,17 @@ function Connect-Fyers {
         if ([string]::IsNullOrWhiteSpace($result.data.fy_id)) { throw 'Missing profile confirmation.' }
         $env:FYERS_APP_ID = $appId
         $env:FYERS_ACCESS_TOKEN = $token
+        $step = 'saving verified credentials'
+        Push-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
+        try {
+            # Importing trading loads the previous .env. Copy the verified pair first.
+            & '.\.venv\Scripts\python.exe' -B -c "import os; pair = os.environ['FYERS_APP_ID'], os.environ['FYERS_ACCESS_TOKEN']; from trading.config import save_verified_pair, DEFAULT_ENV_PATH; save_verified_pair(DEFAULT_ENV_PATH, *pair)" 2>$null
+            if ($LASTEXITCODE -ne 0) { throw 'Credential update failed.' }
+        } finally {
+            Pop-Location
+        }
         if ($statusPath) { [IO.File]::WriteAllText($statusPath, 'verified') }
-        Write-Host 'FYERS profile verification succeeded. The token is available to commands started in this PowerShell window.'
+        Write-Host 'FYERS profile verification succeeded. The verified pair was saved to the private project .env.'
     } catch {
         $failure = "FYERS sign-in stopped during $step."
         if ($statusPath) { [IO.File]::WriteAllText($statusPath, $failure) }

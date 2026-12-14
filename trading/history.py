@@ -120,6 +120,8 @@ SDK_PATHS = {
 
 def fetch_sdk_history(parameters, *, method: str) -> bytes:
     endpoint = SDK_PATHS[method]  # Only the four read-only SDK methods above are reachable.
+    from .config import load_project_env
+    load_project_env(reload_if_changed=True)
     app_id = os.environ.get("FYERS_APP_ID", "").strip()
     token = os.environ.get("FYERS_ACCESS_TOKEN", "").strip()
     if not app_id or not token:

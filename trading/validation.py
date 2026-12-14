@@ -66,6 +66,7 @@ def walk_forward_validate(
     option_series: dict[str, dict] | None = None,
     allow_bsm_proxy: bool = False,
     holdout_fraction: float = 0.25,
+    minimum_oos: int = 0,
 ) -> dict:
     """Perform chronological expanding walk-forward validation + strict untouched holdout split."""
     n_days = _split_sessions(nifty_1m)
@@ -104,11 +105,18 @@ def walk_forward_validate(
             "training_sessions": dev_days[:i],
             "evaluation_session": eval_day,
             "status": bt["status"],
+            "missing_marks": bt.get("missing_option_marks", 0),
             "trade_count": bt["trade_count"],
             "metrics": bt.get("metrics", {}),
         })
         oos_trades.extend(bt.get("trades", []))
 
+    if len(oos_trades) < minimum_oos:
+        return {
+            "status": "INSUFFICIENT DATA", "reason": "collect_more_out_of_sample_trades_before_holdout",
+            "folds": folds, "dev_sessions": dev_days, "oos_trade_count": len(oos_trades),
+            "holdout": None,
+        }
     holdout_n = [b for d in holdout_days for b in n_days[d]]
     holdout_b = [b for d in holdout_days for b in b_days[d]]
     holdout_bt = run_backtest(
@@ -133,6 +141,7 @@ def walk_forward_validate(
         "positive_fold_ratio": round(pos_folds / len(folds), 4) if folds else 0.0,
         "holdout": {
             "sessions": holdout_days,
+            "missing_marks": holdout_bt.get("missing_option_marks", 0),
             "trade_count": holdout_bt["trade_count"],
             "metrics": holdout_bt.get("metrics", {}),
         },
@@ -170,6 +179,7 @@ def parameter_sensitivity_check(
         )
         scores.append({
             "version": var.version,
+            "missing_marks": bt.get("missing_option_marks", 0),
             "parameters": var.parameters,
             "trade_count": bt["trade_count"],
             "net_pnl_inr": bt.get("metrics", {}).get("net_pnl_inr", "0.00"),
@@ -195,11 +205,16 @@ def qualify_strategy_stage_a(
     criteria: QualificationCriteria = DEFAULT_CRITERIA,
 ) -> dict:
     """Evaluate Stage A (Paper-Entry Eligible) with strict anti-overfitting & data-fidelity gates."""
-    cache = precompute_intel_timeline(nifty_1m, banknifty_1m)
+    # Keep holdout sessions out of development metrics and parameter perturbations.
+    days = sorted(_split_sessions(nifty_1m).keys() & _split_sessions(banknifty_1m).keys())
+    dev = set(days[:-max(1, round(len(days) * 0.25))]) if len(days) >= 3 else set(days)
+    n_dev, b_dev = ([b for b in bars if b.start_utc.astimezone(IST).date().isoformat() in dev]
+                    for bars in (nifty_1m, banknifty_1m))
+    cache = precompute_intel_timeline(n_dev, b_dev)
     bt = run_backtest(
         strategy,
-        nifty_1m,
-        banknifty_1m,
+        n_dev,
+        b_dev,
         option_series=option_series,
         allow_bsm_proxy=allow_bsm_proxy,
         intel_by_ts=cache,
@@ -210,11 +225,12 @@ def qualify_strategy_stage_a(
         banknifty_1m,
         option_series=option_series,
         allow_bsm_proxy=allow_bsm_proxy,
+        minimum_oos=criteria.min_oos_trades_stage_a,
     )
     sens = parameter_sensitivity_check(
         strategy,
-        nifty_1m,
-        banknifty_1m,
+        n_dev,
+        b_dev,
         option_series=option_series,
         allow_bsm_proxy=allow_bsm_proxy,
         intel_by_ts=cache,
@@ -224,7 +240,14 @@ def qualify_strategy_stage_a(
     trials = max(1, int(trials_tested))
     adjusted_t_threshold = criteria.min_t_stat_base + 0.5 * math.sqrt(2.0 * math.log(trials))
 
-    has_observed_options = option_series is not None
+    has_observed_options = (
+        bool(option_series) and bt.get("data_fidelity") == "observed_option_series"
+        and not bt.get("missing_option_marks")
+        and not any(f["missing_marks"] for f in wf["folds"] + sens["variants"])
+        and not (wf.get("holdout") or {}).get("missing_marks")
+        and all(rows and all(q.get("bid") and q.get("ask") and q.get("ask_qty") and q.get("bid_qty")
+                             and not q.get("is_proxy") for q in rows.values()) for rows in option_series.values())
+    )
     wf_ok = wf["status"] == "COMPLETED" and len(wf["folds"]) >= criteria.min_walk_forward_folds
     oos_trades_ok = wf.get("oos_trade_count", 0) >= criteria.min_oos_trades_stage_a
     oos_exp_ok = wf.get("oos_expectancy_inr", 0.0) >= criteria.min_oos_expectancy_inr
@@ -272,6 +295,7 @@ def qualify_strategy_stage_a(
     report = {
         "strategy_id": strategy.strategy_id,
         "strategy_version": strategy.version,
+        "parameters": strategy.parameters,
         "status": status,
         "lifecycle_state": lifecycle,
         "stage_a_eligible": status == "STAGE_A_ELIGIBLE",
@@ -279,8 +303,10 @@ def qualify_strategy_stage_a(
         "trials_tested": trials,
         "adjusted_t_threshold": round(adjusted_t_threshold, 4),
         "checks": checks,
+        "failed_checks": [name for name, passed in checks.items() if not passed],
         "data_fidelity": bt.get("data_fidelity"),
         "backtest_metrics": bt_metrics,
+        "missing_option_marks": bt.get("missing_option_marks", 0),
         "walk_forward": wf,
         "sensitivity": sens,
     }

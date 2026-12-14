@@ -7,6 +7,8 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 Push-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
 try {
+    . "$PSScriptRoot\Import-DotEnv.ps1"
+    Import-ProjectDotEnv
     $python = '.\.venv\Scripts\python.exe'
     $underlyings = @{ 'NSE:NIFTY50-INDEX' = 'NIFTY'; 'NSE:NIFTYBANK-INDEX' = 'BANKNIFTY' }
     foreach ($day in $Days) {

@@ -98,6 +98,31 @@ def fetch_contracts(root: Path):
     return dict(capture_id=capture_id, **receipt)
 
 
+def session_contracts(root: Path, day, *, capture_id=None, as_of=None):
+    """Reuse a verified same-day master, or capture it once before gathering evidence."""
+    captures = []
+    for path in (() if capture_id else root.glob("*/manifest.json")):
+        if not re.fullmatch(r"[a-f0-9]{64}", path.parent.name):
+            continue
+        receipt = json.loads(path.read_bytes())
+        if (receipt.get("quality") == "observed" and
+                datetime.fromisoformat(receipt["received_utc"]).astimezone(IST).date() == day):
+            captures.append((receipt["received_utc"], path.parent.name))
+    if capture_id:
+        receipt = verify_contracts(root, capture_id)
+    else:
+        receipt = verify_contracts(root, max(captures)[1]) if captures else fetch_contracts(root)
+    received = datetime.fromisoformat(receipt["received_utc"])
+    if (receipt["quality"] != "observed" or received.astimezone(IST).date() != day
+            or (as_of and received > as_of)):
+        raise ValueError("No verified FYERS derivative master")
+    with (root / receipt["capture_id"] / "NSE_FO.csv").open(encoding="utf-8-sig", newline="") as stream:
+        return {row[9]: dict(fy_token=row[0], lot_size=int(row[3]), strike=float(row[15]),
+                             expiry=datetime.fromtimestamp(int(row[8]), IST).date().isoformat(),
+                             master_sha256=receipt["capture_id"])
+                for row in csv.reader(stream) if row[13] in SYMBOLS and row[16] in {"CE", "PE"}}
+
+
 def verify_contracts(root: Path, capture_id: str):
     if not re.fullmatch(r"[0-9a-f]{64}", capture_id):
         raise ValueError("Expected a SHA-256 contract capture ID")

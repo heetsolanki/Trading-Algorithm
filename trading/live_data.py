@@ -7,14 +7,21 @@ from __future__ import annotations
 
 import json
 import os
+import math
+from decimal import Decimal
+from functools import partial
+from threading import RLock
 import time
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from .archive import digest
-from .history import IST, SYMBOLS
+from .config import fyers_credentials
+from .history import IST, SYMBOLS, decode_minute_rows
+from .indicators import Bar
+from .schedule import session_schedule
 from .schedule import market_phase
 
 
@@ -86,6 +93,8 @@ class FyersLiveClient:
         rate_limiter: RateLimiter | None = None,
         snapshot_dir: Path | None = None,
     ):
+        self._managed = sdk_client is None and app_id is None and access_token is None
+        self.lock = RLock()
         self._app_id = (app_id if app_id is not None else os.environ.get("FYERS_APP_ID", "")).strip()
         self._token = (access_token if access_token is not None else os.environ.get("FYERS_ACCESS_TOKEN", "")).strip()
         self._sdk = sdk_client
@@ -93,6 +102,19 @@ class FyersLiveClient:
         self.snapshot_dir = snapshot_dir
         self.last_success_utc: datetime | None = None
         self.consecutive_errors: int = 0
+
+    def refresh_credentials(self) -> bool:
+        with self.lock:
+            if not self._managed:
+                return False
+            pair = fyers_credentials()
+            if pair == (self._app_id, self._token):
+                return False
+            if self._sdk is not None:
+                self._sdk.service.session.close()
+            self._sdk = None
+            self._app_id, self._token = pair
+            return True
 
     @property
     def has_credentials(self) -> bool:
@@ -114,11 +136,19 @@ class FyersLiveClient:
             log_level="CRITICAL",
             log_path=str(log_dir),
         )
+        for logger in (client.api_logger, client.request_logger):
+            if logger.logger_handler not in logger.handlers:
+                logger.logger_handler.close()
+        session = client.service.session
+        session.get = partial(session.get, timeout=8, allow_redirects=False)
         self._sdk = client
         return client
 
     def _invoke(self, label: str, fn: Callable[[], dict]) -> dict:
         allowed, reason = self.rate_limiter.try_acquire()
+        if not allowed and reason == "per_second_fyers_quota_guard":
+            time.sleep(1)
+            allowed, reason = self.rate_limiter.try_acquire()
         if not allowed:
             raise LiveDataError(f"Rate limit guard triggered before {label}: {reason}")
         try:
@@ -129,10 +159,11 @@ class FyersLiveClient:
         if not isinstance(resp, dict) or resp.get("s") != "ok":
             self.consecutive_errors += 1
             code = resp.get("code") if isinstance(resp, dict) else None
+            code = code if type(code) is int else None
             raise LiveDataError(f"FYERS {label} rejected (code={code})", code=code if isinstance(code, int) else None)
         self.consecutive_errors = 0
         self.last_success_utc = datetime.now(timezone.utc)
-        if self.snapshot_dir is not None:
+        if self.snapshot_dir is not None and label != "history":
             self._save_snapshot(label, resp)
         return resp
 
@@ -147,11 +178,55 @@ class FyersLiveClient:
             },
             sort_keys=True,
         ).encode("utf-8")
+        if any(len(s) >= 8 and s.encode() in raw for s in (self._token, self._app_id)):
+            raise LiveDataError("Credential echo rejected")
         key = digest(raw)
         path = self.snapshot_dir / f"{label}_{key[:16]}.json"
         if not path.exists():
-            path.write_bytes(raw)
+            temp = path.with_suffix(".pending")
+            temp.write_bytes(raw)
+            temp.replace(path)
         return key
+
+    def completed_bars(self, underlying: str, at: datetime) -> list[Bar]:
+        """Validate the current session through the last closed minute, including warm-up."""
+        day = at.astimezone(IST).date()
+        schedule = session_schedule(day)
+        if not schedule.is_trading_day:
+            return []
+        end = min(at.replace(second=0, microsecond=0), schedule.close_dt())
+        if end <= schedule.open_dt():
+            return []
+        query = dict(symbol=SYMBOLS[underlying], resolution="1", date_format="1",
+                     range_from=day.isoformat(), range_to=day.isoformat(), cont_flag="0", oi_flag="0")
+        data = self._invoke("history", lambda: self._client().history(data=query))
+        rows = json.loads(json.dumps(data.get("candles")), parse_float=Decimal)
+        # Never admit the forming candle, even when FYERS includes it in the response.
+        rows = [r for r in rows if schedule.open_dt().timestamp() <= r[0] < end.timestamp()]
+        table, gaps = decode_minute_rows(rows, day)
+        if gaps or len(rows) != (end - schedule.open_dt()) // timedelta(minutes=1):
+            raise LiveDataError(f"{underlying} incomplete or stale minute history")
+        return [Bar(r["start_utc"], r["start_utc"] + timedelta(minutes=1),
+                    float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"]), r["volume"])
+                for r in table.to_pylist()]
+
+    def executable_chain(self, underlying: str, spot: float) -> dict:
+        chain = self.get_option_chain(underlying, strikecount=8)
+        # The chain feed may omit sizes. Only use actual book levels for those contracts.
+        for side in ("CE", "PE"):
+            rows = [c for c in chain["contracts"] if c["side"] == side and c.get("symbol")
+                    and c["symbol"].startswith("NSE:" + underlying) and c["symbol"].endswith(side)]
+            if not rows:
+                raise LiveDataError(f"{underlying} missing {side} chain")
+            nearest = min(rows, key=lambda c: abs(float(c["strike"]) - spot))
+            if not nearest.get("ask_qty") or not nearest.get("bid_qty"):
+                depth = self.get_depth(nearest["symbol"])
+                for key in ("bid", "ask", "bid_qty", "ask_qty", "observed_at_utc"):
+                    nearest[key] = depth[key]
+        chain["contracts"] = [c for c in chain["contracts"] if executable_quote(c, underlying)]
+        if not chain["contracts"]:
+            raise LiveDataError(f"{underlying} no two-sided option depth")
+        return chain
 
     def verify_connection(self) -> dict:
         """Verify FYERS connectivity and token validity with a read-only market data request."""
@@ -259,6 +334,18 @@ class FyersLiveClient:
         }
 
 
+def executable_quote(row: dict, underlying: str) -> bool:
+    try:
+        symbol = row["symbol"]
+        return (not row.get("is_proxy") and row["side"] in ("CE", "PE")
+                and symbol.startswith("NSE:" + underlying) and symbol.endswith(row["side"])
+                and 0 < float(row["strike"]) < math.inf
+                and 0 < float(row["bid"]) <= float(row["ask"]) < math.inf
+                and int(row["bid_qty"]) > 0 and int(row["ask_qty"]) > 0)
+    except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+        return False
+
+
 def check_connectivity(
     fyers_client: FyersLiveClient | None = None,
     megabull_client: Any = None,
@@ -303,7 +390,9 @@ def check_connectivity(
                     error="FYERS market-data permission denied (code=-403).",
                 )
             else:
-                fyers_status.update(status="unreachable", error=str(exc))
+                fyers_status.update(status="unreachable", error="FYERS read-only check failed")
+        except Exception:
+            fyers_status.update(status="unreachable", error="FYERS read-only check failed")
 
     mb_status = {
         "configured": False,
@@ -332,7 +421,7 @@ def check_connectivity(
             if http_status in (401, 402, 403):
                 mb_status.update(status="auth_failed", error=f"MegaBull authentication or account check failed (HTTP {http_status})")
             else:
-                mb_status.update(status="unreachable", error=str(exc))
+                mb_status.update(status="unreachable", error="MegaBull read-only check failed")
 
     return {
         "checked_utc": checked_at.isoformat(),

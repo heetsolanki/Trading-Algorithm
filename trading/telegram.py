@@ -451,15 +451,7 @@ class TelegramService:
         diag = run_diagnostics(archive_root=self.dashboard_state.archive_root, var_root=self.dashboard_state.runtime.var_root)
         pg = diag["checks"].get("postgres", {})
 
-        ready = (
-            ov.get("mode") == "paper"
-            and bool(conn.get("ready_for_paper"))
-            and bool(self.dashboard_state.runtime.qualified_strategy_ids)
-            and not ov.get("paused")
-            and not ov.get("emergency_stop")
-            and not ov.get("crash_uncertain")
-            and bool(mkt.get("entries_window_open"))
-        )
+        ready = bool(ov.get("paper_ready"))
 
         restrictions = []
         if ov.get("mode") == "shadow":
@@ -525,15 +517,7 @@ class TelegramService:
             v = (intel.get("indices") or {}).get(sym) or {}
             idx_lines.append(f"  • <b>{_h(name)}:</b> <code>{_h(v.get('latest_close', 'unavailable'))}</code>")
 
-        entries_ok = (
-            ov.get("mode") == "paper"
-            and bool(rt.qualified_strategy_ids)
-            and bool((ov.get("connectivity") or {}).get("ready_for_paper"))
-            and not ov.get("paused")
-            and not ov.get("emergency_stop")
-            and not ov.get("crash_uncertain")
-            and bool(mkt.get("entries_window_open"))
-        )
+        entries_ok = bool(ov.get("paper_ready"))
         restrictions = []
         if ov.get("mode") != "paper":
             restrictions.append(f"mode={ov.get('mode')}")
@@ -941,7 +925,7 @@ class TelegramService:
 
         if cmd == "/start":
             ov = self.dashboard_state.overview()
-            is_ready = bool((ov.get("connectivity") or {}).get("ready_for_paper") and ov.get("mode") == "paper")
+            is_ready = bool(ov.get("paper_ready"))
             return (
                 "🤖 <b>Trading-Algorithm Supervisor Connected</b>\n\n"
                 f"<b>Mode:</b> <b>{_h(str(ov.get('mode', 'unknown')).upper())}</b>\n"
@@ -981,6 +965,7 @@ class TelegramService:
                 "📡 <b>[SYSTEM STATUS]</b>\n\n"
                 f"<b>Mode:</b> <b>{_h(str(ov.get('mode')).upper())}</b>\n"
                 f"<b>Session Active:</b> <b>{_h(ov.get('session_active'))}</b>\n"
+                f"<b>Heartbeat fresh:</b> {_h(ov.get('heartbeat_fresh'))} | <b>Pre-market passed:</b> {_h(ov.get('pre_market_passed'))}\\n"
                 f"<b>Heartbeat (UTC):</b> <code>{_h(ov.get('last_heartbeat_utc') or 'none yet')}</code>\n\n"
                 "<b>Safety Latches</b>\n"
                 f"• <b>Paused:</b> <b>{_h(ov.get('paused'))}</b> | <b>Emergency Stop:</b> <b>{_h(ov.get('emergency_stop'))}</b> | <b>Uncertain:</b> <b>{_h(ov.get('crash_uncertain'))}</b>\n\n"
@@ -1141,7 +1126,7 @@ class TelegramService:
                     "chat_id": chat_id,
                     "expires_at": now_ts + self.confirmation_ttl_seconds,
                 }
-            extra = "\n<i>(Disables entries &amp; cancels open orders; does NOT auto-liquidate open positions)</i>" if action == "emergency_stop" else ""
+            extra = "\n<i>(Disables entries &amp; requests cancellation of the tracked pending entry; does NOT auto-liquidate open positions)</i>" if action == "emergency_stop" else ""
             icon = "🚨" if action == "emergency_stop" else "⚠️"
             return (
                 f"{icon} <b>Confirm {_h(action)}</b>{extra}\n\n"
