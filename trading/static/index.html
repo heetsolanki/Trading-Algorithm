@@ -657,8 +657,10 @@ async function refreshAll() {
     document.getElementById('ov-cap').textContent = (mkt.reason || '') + ' · Capital ₹' + Number(ov.policy?.starting_capital_inr || 50000).toLocaleString('en-IN');
 
     document.getElementById('ov-policy-grid').innerHTML = renderPolicy(ov.policy);
-    document.getElementById('ov-warnings-box').innerHTML = (ov.warnings && ov.warnings.length)
-      ? '<div class="badge bad">' + esc(ov.warnings[ov.warnings.length - 1]) + '</div>' : '';
+    const blockers = (ov.pre_market_blockers || []).map(msg => '<div class="badge bad">Pre-market blocker · ' + esc(msg) + '</div>');
+    const history = (ov.warnings || []).map(msg => '<div>' + esc(msg) + '</div>').join('');
+    document.getElementById('ov-warnings-box').innerHTML = blockers.join('') +
+      (history ? '<details><summary>Warning history</summary>' + history + '</details>' : '');
 
     document.getElementById('ov-json').textContent = JSON.stringify(ov, null, 2);
     document.getElementById('int-json').textContent = JSON.stringify(intel, null, 2);

@@ -7,6 +7,7 @@ import os
 import threading
 import time
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import datetime, timezone
 from http import HTTPStatus
@@ -97,13 +98,8 @@ class DashboardState:
         if reload_env and self.auto_clients:
             load_project_env(reload_if_changed=True)
         fyers, mb = self._connectivity_clients()
-        if fyers:
-            with fyers.lock:
-                changed = fyers.refresh_credentials()
-                conn = check_connectivity(fyers, mb)
-        else:
-            changed = False
-            conn = check_connectivity(None, mb)
+        changed = fyers.refresh_credentials() if fyers else False
+        conn = check_connectivity(fyers, mb)
         with self.lock:
             if changed or not conn.get("ready_for_" + self.runtime.state.mode):
                 self.runtime.state.pre_market_passed = False
@@ -152,6 +148,7 @@ class DashboardState:
                 "heartbeat_fresh": fresh,
                 "heartbeat_age_seconds": int(age) if age is not None else None,
                 "pre_market_passed": rt["pre_market_passed"],
+                "pre_market_blockers": rt["pre_market_blockers"],
                 "paper_ready": ready,
                 "qualified_strategy_ids": sorted(self.runtime.qualified_strategy_ids),
                 "paused": rt["paused"],
@@ -269,13 +266,13 @@ class DashboardState:
                     raise ValueError("Unsupported operating mode")
                 if self.runtime.exec_mgr and self.runtime.exec_mgr.active_position:
                     raise ValueError("Cannot change mode while a position or order is active")
-                self.runtime.state.pre_market_passed = False
+                self.runtime.invalidate_preflight()
                 self.runtime.state.mode = mode
                 self.runtime.save_state()
             elif action == "run_research":
                 pass
             elif action == "refresh_connectivity":
-                pass
+                self.runtime.invalidate_preflight()
             else:
                 raise ValueError(f"Unknown control action: {action}")
         if action == "run_research":
@@ -418,17 +415,28 @@ def _serve_dashboard(
     count = 0
     next_check = 0
     last = None
+    health_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="provider-health")
+    health_check = None
+    def refresh_health():
+        try:
+            state.refresh_connectivity()
+        except Exception:
+            with rt.lock:
+                rt.state.pre_market_passed = False
+                rt.state.errors.append("Provider health check interrupted. Re-check connectivity.")
+
     try:
         if open_browser:
             webbrowser.open(url)
-        tg.start(send_startup=True)
+        if tg.start(send_startup=False):
+            health_check = health_worker.submit(tg.notify_startup)
         while ticks is None or count < ticks:
             try:
                 last = rt.advance_session()
                 tg.observe_market_phase()
                 tg.observe_risk_state(rt.state.to_dict(), rt.exec_mgr)
-                if time.monotonic() >= next_check:
-                    state.refresh_connectivity()
+                if time.monotonic() >= next_check and (health_check is None or health_check.done()):
+                    health_check = health_worker.submit(refresh_health)
                     idle = rt.state.last_phase in ("non_trading_day", "before_open", "closed", "post_market")
                     next_check = time.monotonic() + max(300 if idle else 10, connectivity_interval_seconds)
             except Exception as exc:
@@ -441,6 +449,8 @@ def _serve_dashboard(
     except KeyboardInterrupt:
         pass
     finally:
+        health_worker.shutdown(wait=True)
+        rt._paper_worker.shutdown(wait=True, cancel_futures=True)
         server.shutdown()
         http.join()
         server.server_close()

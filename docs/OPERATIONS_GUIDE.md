@@ -99,6 +99,10 @@ The local dashboard (`http://127.0.0.1:8765/`) exposes all 9 control & visibilit
 
 ### Market-session acceptance still required
 
+Shadow records FYERS evidence independently of MegaBull. Switching to Paper schedules a fresh account reconciliation and instrument check on the next eligible session cycle. The dashboard shows current pre-market blockers above a collapsed warning history. A passed pre-market check still requires an eligible strategy and the per-entry checks.
+
+Paper reads the instrument URL from the authenticated endpoint and downloads that exact file without credentials. Accepted filenames on the verified S3 host are `Instrument.csv`, `Instrument-prod.csv` and `Instrument-default.csv`. HTTP 503 and network interruptions get up to three attempts in the background. After exhaustion, use **Re-check Provider Connectivity** to start a fresh check. For API HTTP 401, verify the monthly key and restart the application after replacing it. An identity or duplicate-token error requires checking the indicated CSV record against the current FYERS derivatives master. [MegaBull OpenAPI](https://megabull.in/api/megabull-openapi.json)
+
 Use shadow first. Check fresh heartbeats at open and through close, actual FYERS history and depth permissions, credential rotation, observation counts, duplicate-launch refusal, controls from both interfaces, zero submissions, EOD report status and a verified backup. Check the date and receipt times in IST. Confirm the day has no unresolved positions or orders in MegaBull. Keep paper disabled until qualification and operational requirements are met. Validate actual paper order acknowledgements, fills, cancellations, square-off and reconciliation separately when eligible.
 
 ## 6. Approved Risk Policy (Non-Overridable)

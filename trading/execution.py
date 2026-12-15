@@ -9,10 +9,13 @@ import csv
 import io
 import http.client
 import json
+import math
 import os
+import re
+import time
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any, Callable
 
@@ -25,6 +28,10 @@ from .schedule import market_phase
 
 MEGABULL_HOST = "api.megabull.in"
 LIMIT = 8 * 1024 * 1024
+CSV_HOST = "megabull-open.s3.us-east-1.amazonaws.com"
+CSV_PATHS = ("/Instrument.csv", "/Instrument-prod.csv", "/Instrument-default.csv")
+CSV_LIMIT = 64 * 1024 * 1024
+MONTHS = "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split()
 
 
 class MegaBullExecutionError(ValueError):
@@ -33,6 +40,49 @@ class MegaBullExecutionError(ValueError):
     def __init__(self, message: str, *, http_status: int | None = None):
         super().__init__(message)
         self.http_status = http_status
+
+
+class MegaBullNetworkError(MegaBullExecutionError):
+    """A read may be retried after a transport failure."""
+
+
+def _instrument_map(raw: bytes, contracts: dict) -> dict[str, str]:
+    rows = csv.DictReader(io.StringIO(raw.decode("utf-8-sig"), newline=""), strict=True)
+    required = {"tradingSymbol", "instrumentName", "instrumentToken"}
+    fields = rows.fieldnames or []
+    if not required.issubset(fields) or len(fields) != len(set(fields)):
+        raise MegaBullExecutionError("MegaBull CSV requires unique tradingSymbol, instrumentName and instrumentToken columns.")
+    tokens = {}
+    seen_tokens = set()
+    for row in rows:
+        if None in row or None in row.values() or any(not row[k].strip() for k in required):
+            raise MegaBullExecutionError(f"Incomplete MegaBull CSV record {rows.line_num}. Check the provider file.")
+        symbol, name, token = (row[k] for k in ("tradingSymbol", "instrumentName", "instrumentToken"))
+        if not re.fullmatch(r"[1-9][0-9]*", token) or token in seen_tokens:
+            raise MegaBullExecutionError(f"Invalid or repeated instrumentToken at MegaBull CSV record {rows.line_num}.")
+        seen_tokens.add(token)
+        ticker = "NSE:" + symbol
+        if ticker not in contracts:
+            continue
+        spec = contracts[ticker]
+        expiry = date.fromisoformat(spec["expiry"])
+        month = MONTHS[expiry.month - 1]
+        identity = re.fullmatch(r"(BANKNIFTY|NIFTY) ([0-9]{2}) ([A-Z]{3}) ([0-9]+(?:\.[0-9]+)?) (CE|PE)", name)
+        if identity:
+            root, day, month_name, strike, side = identity.groups()
+            prefix = f"{root}{expiry.year % 100:02}"
+            weekly = f"{'123456789OND'[expiry.month - 1]}{expiry.day:02}"
+            if (day == f"{expiry.day:02}" and month_name == month
+                    and Decimal(strike) == Decimal(str(spec["strike"]))
+                    and symbol in (prefix + month + strike + side, prefix + weekly + strike + side)):
+                if ticker in tokens:
+                    raise MegaBullExecutionError(f"Duplicate option symbol at MegaBull CSV record {rows.line_num}.")
+                tokens[ticker] = token
+                continue
+        raise MegaBullExecutionError(f"Option identity disagrees with FYERS at MegaBull CSV record {rows.line_num}. Check both masters.")
+    if not tokens:
+        raise MegaBullExecutionError("No exact NIFTY or BANKNIFTY option overlap. Check the session FYERS master and MegaBull CSV.")
+    return tokens
 
 
 def _http_request(method: str, path: str, key: str, body: dict | list | None = None) -> tuple[int, bytes]:
@@ -45,12 +95,15 @@ def _http_request(method: str, path: str, key: str, body: dict | list | None = N
     try:
         conn.request(method, path, body=payload_bytes, headers=headers)
         resp = conn.getresponse()
+        length = resp.length
         raw = resp.read(LIMIT + 1)
         if len(raw) > LIMIT or key.encode("ascii") in raw:
             raise MegaBullExecutionError("MegaBull response exceeded size limit or echoed credentials")
+        if length is not None and length != len(raw):
+            raise MegaBullNetworkError("Incomplete MegaBull API response")
         return resp.status, raw
     except (OSError, http.client.HTTPException) as exc:
-        raise MegaBullExecutionError(f"MegaBull transport failure on {method} {path}: {type(exc).__name__}") from None
+        raise MegaBullNetworkError(f"MegaBull transport failure on {method} {path}: {type(exc).__name__}") from None
     finally:
         conn.close()
 
@@ -68,40 +121,56 @@ class MegaBullClient:
     def _call(self, method: str, path: str, body: dict | list | None = None) -> Any:
         status, raw = self._transport(method, path, self._key, body)
         if status < 200 or status >= 300:
-            raise MegaBullExecutionError(f"MegaBull {method} {path} returned HTTP {status}", http_status=status)
+            reason = f"MegaBull {method} {path} returned HTTP {status}"
+            if status == 401:
+                reason += ". Verify the monthly API key and restart after renewal."
+            raise MegaBullExecutionError(reason, http_status=status)
         try:
             return json.loads(raw, parse_float=Decimal, object_pairs_hook=_unique_keys)
         except (ValueError, RecursionError, ArithmeticError):
             raise MegaBullExecutionError(f"MegaBull {method} {path} returned invalid JSON") from None
 
-    def instrument_tokens(self) -> dict[str, str]:
-        """Resolve exact exchange trading symbols from the paper provider's own list."""
-        url = self._call("GET", "/api/marketwatch/instruments").get("downloadUrl")
-        host = "megabull-open.s3.us-east-1.amazonaws.com"
-        path = "/Instrument-prod.csv"
-        if url != f"https://{host}{path}":
-            raise MegaBullExecutionError("Unrecognized MegaBull instrument source")
+    def instrument_tokens(self, contracts: dict) -> dict[str, str]:
+        """Retry only the two idempotent reads. No order operation uses this loop."""
+        for attempt in range(1, 4):
+            try:
+                raw = self._download_instruments()
+                return _instrument_map(raw, contracts)
+            except (UnicodeError, csv.Error):
+                raise MegaBullExecutionError("Malformed MegaBull CSV. Verify UTF-8 encoding and CSV quoting.") from None
+            except (OSError, http.client.HTTPException, MegaBullNetworkError):
+                cause = "Network or incomplete response. Check connectivity to MegaBull and its CSV host."
+            except MegaBullExecutionError as exc:
+                if exc.http_status != 503:
+                    raise
+                cause = f"{exc}. The provider may be generating its instrument CSV."
+            if attempt == 3:
+                raise MegaBullExecutionError(f"{cause} Three read attempts exhausted. Re-check provider connectivity to retry.") from None
+            time.sleep(attempt)
+
+    def _download_instruments(self) -> bytes:
+        doc = self._call("GET", "/api/marketwatch/instruments")
+        if not isinstance(doc, dict) or not isinstance(doc.get("downloadUrl"), str):
+            raise MegaBullExecutionError("MegaBull instrument response is missing a string downloadUrl. Check the API schema.")
+        path = next((p for p in CSV_PATHS if doc["downloadUrl"] == f"https://{CSV_HOST}{p}"), None)
+        if path is None:
+            raise MegaBullExecutionError("MegaBull downloadUrl is outside verified HTTPS instrument URLs. Verify the provider source.")
         # A separate public request must never carry the paper account key or follow redirects.
-        conn = http.client.HTTPSConnection(host, timeout=10)
+        conn = http.client.HTTPSConnection(CSV_HOST, timeout=10)
         try:
             conn.request("GET", path)
             response = conn.getresponse()
-            raw = response.read(64 * 1024 * 1024 + 1)
-            if response.status != 200 or len(raw) > 64 * 1024 * 1024:
-                raise MegaBullExecutionError("MegaBull instrument list unavailable")
+            if response.status != 200:
+                raise MegaBullExecutionError(f"MegaBull CSV {path} returned HTTP {response.status}", http_status=response.status)
+            length = response.length
+            raw = response.read(CSV_LIMIT + 1)
+            if len(raw) > CSV_LIMIT:
+                raise MegaBullExecutionError("MegaBull CSV exceeds the 64 MiB download limit.")
+            if length is not None and length != len(raw):
+                raise MegaBullNetworkError("Incomplete MegaBull CSV download.")
+            return raw
         finally:
             conn.close()
-        tokens = {}
-        for row in csv.DictReader(io.StringIO(raw.decode("utf-8-sig"))):
-            symbol = row["tradingSymbol"]
-            if symbol.startswith(("NIFTY", "BANKNIFTY")) and symbol.endswith(("CE", "PE")):
-                token = row["instrumentToken"]
-                if not token.isdigit() or symbol in tokens:
-                    raise MegaBullExecutionError("Ambiguous MegaBull option mapping")
-                tokens[symbol] = token
-        if not tokens or len(set(tokens.values())) != len(tokens):
-            raise MegaBullExecutionError("Missing or duplicate MegaBull instrument tokens")
-        return {"NSE:" + symbol: token for symbol, token in tokens.items()}
 
     def get_user(self) -> dict:
         return self._call("GET", "/api/user/my")
@@ -112,8 +181,8 @@ class MegaBullClient:
     def get_positions(self) -> list[dict]:
         return self._call("GET", "/api/position/my")
 
-    def place_order(
-        self,
+    @staticmethod
+    def _order_payload(
         *,
         instrument_token: str,
         qty: int,
@@ -127,8 +196,10 @@ class MegaBullClient:
             raise MegaBullExecutionError("Order side must be BUY or SELL")
         if duration not in ("MIS", "CNC"):
             raise MegaBullExecutionError("Order duration must be MIS or CNC")
-        if order_type not in ("LIMIT", "MKT", "SL", "SL-M"):
+        if order_type not in ("LIMIT", "MKT", "SL"):
             raise MegaBullExecutionError("Unsupported order type")
+        if not isinstance(instrument_token, str) or not re.fullmatch(r"[1-9][0-9]*", instrument_token):
+            raise MegaBullExecutionError("Order requires a verified positive instrument token")
         if type(qty) is not int or qty <= 0:
             raise MegaBullExecutionError("Order quantity must be a positive integer")
         payload: dict[str, Any] = {
@@ -138,27 +209,35 @@ class MegaBullClient:
             "duration": duration,
             "orderType": order_type,
         }
-        if price is not None:
-            payload["price"] = float(price)
-        if trigger_price is not None:
-            payload["triggerPrice"] = float(trigger_price)
-        return self._call("POST", "/api/order/buysell", payload)
+        for field, value, required in (("price", price, order_type == "LIMIT"),
+                                       ("triggerPrice", trigger_price, order_type == "SL")):
+            if value is None and not required:
+                continue
+            if type(value) not in (float, int, Decimal) or not math.isfinite(value) or value <= 0:
+                raise MegaBullExecutionError(f"Order requires a finite positive {field}")
+            payload[field] = float(value)
+        return payload
 
-    def modify_order(self, order_id: int, *, qty: int | None = None, price: float | None = None,
-                     order_type: str | None = None) -> dict:
-        payload: dict[str, Any] = {}
-        if qty is not None:
-            payload["qty"] = int(qty)
-        if price is not None:
-            payload["price"] = float(price)
-        if order_type is not None:
-            payload["orderType"] = order_type
-        return self._call("PUT", f"/api/order/buysell/{int(order_id)}", payload)
+    def place_order(self, **order) -> dict:
+        return self._call("POST", "/api/order/buysell", self._order_payload(**order))
+
+    def modify_order(self, order_id: int, **order) -> dict:
+        if type(order_id) is not int or order_id <= 0:
+            raise MegaBullExecutionError("Modify requires a positive order ID")
+        return self._call("PUT", f"/api/order/buysell/{order_id}", self._order_payload(**order))
 
     def cancel_orders(self, order_ids: list[int]) -> Any:
         if not order_ids:
             return []
-        return self._call("PUT", "/api/order/bulk/cancel", [int(oid) for oid in order_ids])
+        if any(type(i) is not int or i <= 0 for i in order_ids) or len(set(order_ids)) != len(order_ids):
+            raise MegaBullExecutionError("Cancel requires unique positive order IDs")
+        result = self._call("PUT", "/api/order/bulk/cancel", order_ids)
+        if (not isinstance(result, list) or len(result) != len(order_ids)
+                or any(not isinstance(r, dict) or type(r.get("id")) is not int
+                       or r.get("status") != "SUCCESS" for r in result)
+                or {r["id"] for r in result} != set(order_ids)):
+            raise MegaBullExecutionError("Cancellation unconfirmed. Reconcile the requested orders.")
+        return result
 
 
 @dataclass
@@ -229,11 +308,11 @@ class PaperExecutionManager:
             self.completed_today = 0
             self.daily_stop = False
 
-    def reconcile(self, at: datetime | None = None) -> dict:
+    def reconcile(self, at: datetime | None = None, *, account_reads=None) -> dict:
         """Reconcile open orders and positions directly from MegaBull."""
         now = (at or datetime.now(timezone.utc)).astimezone(timezone.utc)
-        orders_payload = self.client.get_orders()
-        positions_payload = self.client.get_positions()
+        orders_payload, positions_payload = (account_reads if account_reads is not None else
+                                            (self.client.get_orders(), self.client.get_positions()))
 
         if (not isinstance(orders_payload, dict) or not isinstance(positions_payload, list)
                 or any(not isinstance(orders_payload.get(key), list) for key in ("open", "executed"))):
@@ -241,9 +320,17 @@ class PaperExecutionManager:
             raise MegaBullExecutionError("Unrecognized reconciliation payload")
         open_orders = orders_payload["open"]
         executed_orders = orders_payload["executed"]
-        open_by_id = {int(o["id"]): o for o in open_orders if "id" in o}
-        exec_by_id = {int(o["id"]): o for o in executed_orders if "id" in o}
-        long_positions = [p for p in positions_payload if int(p["qty"]) != 0]
+        for rows, statuses in ((open_orders, ("PENDING",)), (executed_orders, ("COMPLETE", "CANCELLED"))):
+            if any(not isinstance(o, dict) or type(o.get("id")) is not int or o["id"] <= 0
+                   or o.get("status") not in statuses for o in rows):
+                self.uncertain = True
+                raise MegaBullExecutionError("Invalid paper order ID or status in reconciliation.")
+        open_by_id = {o["id"]: o for o in open_orders}
+        exec_by_id = {o["id"]: o for o in executed_orders}
+        if any(not isinstance(p, dict) or type(p.get("qty")) is not int for p in positions_payload):
+            self.uncertain = True
+            raise MegaBullExecutionError("Invalid broker position quantity in reconciliation.")
+        long_positions = [p for p in positions_payload if p["qty"] != 0]
         if (len(open_by_id) != len(open_orders) or len(exec_by_id) != len(executed_orders)
                 or open_by_id.keys() & exec_by_id.keys()):
             self.uncertain = True
@@ -273,23 +360,40 @@ class PaperExecutionManager:
             if pos.status == "OPEN" and (not confirmed_long or open_orders):
                 self.uncertain = True
                 raise MegaBullExecutionError("Tracked position disagrees with broker")
+            if pos.status in ("PENDING_ENTRY", "PENDING_EXIT"):
+                tracked_id = pos.entry_order_id if pos.status == "PENDING_ENTRY" else pos.exit_order_id
+                order = exec_by_id.get(tracked_id) or open_by_id.get(tracked_id)
+                side = "BUY" if pos.status == "PENDING_ENTRY" else "SELL"
+                if (not order or order.get("type") != side or order.get("duration") != "MIS"
+                        or order.get("instrumentToken") != pos.instrument_token
+                        or type(order.get("qty")) is not int or order["qty"] != pos.units
+                        or open_by_id.keys() - {tracked_id}):
+                    self.uncertain = True
+                    raise MegaBullExecutionError("Tracked paper order disagrees with broker. Reconcile the account.")
+                if order["status"] == "COMPLETE":
+                    price = order.get("price")
+                    if type(price) not in (int, float, Decimal) or not math.isfinite(price) or price <= 0:
+                        self.uncertain = True
+                        raise MegaBullExecutionError("Complete paper order lacks a finite positive fill price.")
+                elif bool(long_positions) != (pos.status == "PENDING_EXIT") or (long_positions and not confirmed_long):
+                    self.uncertain = True
+                    raise MegaBullExecutionError("Position quantity disagrees with the pending or cancelled order.")
             if pos.status == "PENDING_ENTRY" and pos.entry_order_id is not None:
                 if pos.entry_order_id in exec_by_id:
                     ord_row = exec_by_id[pos.entry_order_id]
                     if ord_row["status"] == "COMPLETE":
                         filled_qty = ord_row.get("filledQty", ord_row.get("qty", 0))
-                        if (not confirmed_long or open_orders or int(filled_qty) != pos.units
-                                or ord_row.get("instrumentToken") != pos.instrument_token or not ord_row.get("avgPrice")):
+                        if not confirmed_long or open_orders or type(filled_qty) is not int or filled_qty != pos.units:
                             self.uncertain = True
                             self._emit_trade_event({
                                 "event_type": "PARTIAL_OR_UNCERTAIN_FILL",
                                 "intent_id": pos.intent_id,
                                 "order_id": pos.entry_order_id,
                                 "expected_qty": pos.units,
-                                "filled_qty": int(filled_qty),
+                                "filled_qty": filled_qty if type(filled_qty) is int else None,
                             })
                         else:
-                            fill_p = Decimal(str(ord_row["avgPrice"]))
+                            fill_p = Decimal(str(ord_row["price"]))
                             pos.entry_price = fill_p
                             pos.entry_costs_inr = leg_charges(fill_p, pos.units, "BUY", schedule=self.cost_schedule)["total_charges"]
                             pos.status = "OPEN"
@@ -308,7 +412,7 @@ class PaperExecutionManager:
                                 "target_price": str(pos.target_price),
                                 "opened_at_utc": pos.opened_at_utc,
                             })
-                    elif ord_row["status"] in ("CANCELLED", "REJECTED"):
+                    elif ord_row["status"] == "CANCELLED":
                         self._emit_trade_event({
                             "event_type": "ORDER_REJECTED",
                             "intent_id": pos.intent_id,
@@ -317,20 +421,17 @@ class PaperExecutionManager:
                             "broker_status": ord_row["status"],
                         })
                         self.active_position = None
-                elif pos.entry_order_id not in open_by_id:
-                    self.uncertain = True
             elif pos.status == "PENDING_EXIT" and pos.exit_order_id is not None:
                 if pos.exit_order_id in exec_by_id:
                     ord_row = exec_by_id[pos.exit_order_id]
                     if ord_row["status"] == "COMPLETE":
-                        if (long_positions or open_orders or not ord_row.get("avgPrice")
-                                or ord_row.get("instrumentToken") != pos.instrument_token
-                                or int(ord_row.get("filledQty", ord_row.get("qty", 0))) != pos.units):
+                        filled_qty = ord_row.get("filledQty", ord_row["qty"])
+                        if long_positions or open_orders or type(filled_qty) is not int or filled_qty != pos.units:
                             self.uncertain = True
                             raise MegaBullExecutionError("Incomplete exit fill evidence")
-                        exit_p = Decimal(str(ord_row["avgPrice"]))
+                        exit_p = Decimal(str(ord_row["price"]))
                         self._finalize_closed_position(exit_p, now)
-                    elif ord_row["status"] in ("CANCELLED", "REJECTED"):
+                    elif ord_row["status"] == "CANCELLED":
                         # Exit failed; position remains open and must be re-exited or checked.
                         pos.status = "OPEN"
                         pos.exit_order_id = None
@@ -432,10 +533,10 @@ class PaperExecutionManager:
             order_type="LIMIT",
             price=float(entry_price),
         )
-        order_id = resp.get("orderId") or resp.get("id")
-        if order_id is None:
+        order_id = resp.get("id") if isinstance(resp, dict) else None
+        if type(order_id) is not int or order_id <= 0:
             self.uncertain = True
-            raise MegaBullExecutionError("MegaBull order acknowledgement missing orderId")
+            raise MegaBullExecutionError("MegaBull order acknowledgement lacks a positive id")
 
         entry_chg = leg_charges(entry_price, units, "BUY", schedule=self.cost_schedule)["total_charges"]
         self.active_position = TrackedPosition(
@@ -524,10 +625,10 @@ class PaperExecutionManager:
             order_type=exit_type,
             price=float(current_bid) if (exit_type == "LIMIT" and current_bid is not None) else None,
         )
-        exit_oid = resp.get("orderId") or resp.get("id")
-        if exit_oid is None:
+        exit_oid = resp.get("id") if isinstance(resp, dict) else None
+        if type(exit_oid) is not int or exit_oid <= 0:
             self.uncertain = True
-            raise MegaBullExecutionError("MegaBull exit order acknowledgement missing orderId")
+            raise MegaBullExecutionError("MegaBull exit order acknowledgement lacks a positive id")
         pos.status = "PENDING_EXIT"
         pos.exit_order_id = int(exit_oid)
         pos.exit_reason = exit_reason

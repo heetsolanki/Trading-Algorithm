@@ -233,7 +233,7 @@ class AutonomousPlatformTests(unittest.TestCase):
                 if body["type"] == "BUY":
                     orders_state["executed"].append({
                         "id": oid, "instrumentToken": body["instrumentToken"],
-                        "qty": body["qty"], "status": "COMPLETE", "avgPrice": body["price"],
+                        "qty": body["qty"], "type": "BUY", "duration": "MIS", "status": "COMPLETE", "price": body["price"],
                     })
                     positions_state.append({
                         "instrumentToken": body["instrumentToken"], "duration": "MIS",
@@ -242,10 +242,10 @@ class AutonomousPlatformTests(unittest.TestCase):
                 else:
                     orders_state["executed"].append({
                         "id": oid, "instrumentToken": body["instrumentToken"],
-                        "qty": body["qty"], "status": "COMPLETE", "avgPrice": body.get("price") or 30.0,
+                        "qty": body["qty"], "type": "SELL", "duration": "MIS", "status": "COMPLETE", "price": body.get("price") or 30.0,
                     })
                     positions_state.clear()
-                return 200, json.dumps({"orderId": oid, "status": "OK"}).encode()
+                return 200, json.dumps({"id": oid, "status": "COMPLETE"}).encode()
             return 404, b"{}"
 
         mb = MegaBullClient("test-key", transport=mock_transport)

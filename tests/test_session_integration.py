@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 from urllib.request import Request, urlopen
@@ -15,7 +16,7 @@ from trading.__main__ import main
 from trading.archive import json_digest
 from trading.config import load_project_env, save_verified_pair
 from trading.dashboard import DashboardState, serve_dashboard
-from trading.execution import MegaBullClient, PaperExecutionManager
+from trading.execution import MegaBullClient, MegaBullExecutionError, PaperExecutionManager
 from trading.history import IST, SYMBOLS
 from trading.indicators import aggregate_bars
 from trading.live_data import FyersLiveClient, LiveDataError, RateLimiter
@@ -104,7 +105,7 @@ class IntegrationTests(unittest.TestCase):
         broker = Mock()
         broker.get_orders.return_value = {"open": [], "executed": []}
         broker.get_positions.return_value = [{"instrumentToken": "123", "duration": "MIS", "qty": 1}]
-        broker.place_order.return_value = {"orderId": 405}
+        broker.place_order.return_value = {"id": 405}
         mgr = PaperExecutionManager(broker)
         self.rt.exec_mgr = mgr
         self.rt.state.mode = "paper"
@@ -313,7 +314,7 @@ class IntegrationTests(unittest.TestCase):
         s = rt.strategies[0]
         sid = s.strategy_id
         sel = dict(strategy_id=sid, strategy_version=s.version, option_symbol="NSE:NIFTYTESTCE",
-                   instrument_token="123", lot_size=1, expiry="2026-03-10")
+                   instrument_token="123", lot_size=1, strike=11, expiry="2026-03-10")
         rt.instrument_tokens[sel["option_symbol"]] = "123"
         rt.contracts[sel["option_symbol"]] = dict(lot_size=1, expiry=sel["expiry"], strike=11, fy_token="999")
         def candidate(**kwargs):
@@ -353,6 +354,75 @@ class IntegrationTests(unittest.TestCase):
         with patch("trading.execution.http.client.HTTPSConnection") as http:
             resp = http.return_value.getresponse.return_value
             resp.status = 200
-            resp.read.return_value = b"tradingSymbol,instrumentToken\nNIFTYTESTCE,123\n"
-            self.assertEqual(broker.instrument_tokens(), {"NSE:NIFTYTESTCE": "123"})
+            resp.read.return_value = b"tradingSymbol,instrumentName,instrumentToken\nNIFTY2631024300CE,NIFTY 10 MAR 24300 CE,123\n"
+            resp.length = len(resp.read.return_value)
+            symbol = "NSE:NIFTY2631024300CE"
+            self.assertEqual(broker.instrument_tokens({symbol: dict(strike=24300, expiry="2026-03-10")}), {symbol: "123"})
             http.return_value.request.assert_called_once_with("GET", "/Instrument-prod.csv")
+
+    def test_mode_switch_during_slow_mapping_preserves_collection_and_discards_stale_result(self):
+        rt = self.rt
+        broker = Mock()
+        rt.exec_mgr = PaperExecutionManager(broker)
+        broker.get_orders.return_value = {"open": [], "executed": []}
+        broker.get_positions.return_value = []
+        started, release = Event(), Event()
+        def slow_read(contracts):
+            started.set()
+            if not release.wait(5):
+                raise AssertionError("Market loop waited for the mapping worker")
+            return {"NSE:NIFTYTESTCE": "123"}
+        broker.instrument_tokens.side_effect = slow_read
+        dash = DashboardState(rt)
+        self.addCleanup(rt._paper_worker.shutdown)
+        self.addCleanup(release.set)
+        with patch("trading.live_data.datetime", wraps=datetime) as clock:
+            clock.now.return_value = NOW
+            rt.advance_session(NOW)
+            self.assertTrue(rt.state.pre_market_passed)
+            broker.get_orders.assert_not_called()
+            rt.contracts["NSE:NIFTYTESTCE"] = dict(strike=11, expiry="2026-03-10", lot_size=1, fy_token="999")
+            dash.handle_control("set_mode", {"mode": "paper"})
+            self.assertIsNone(rt.advance_session(NOW))
+            self.assertTrue(started.wait(2))
+            future = rt._paper_read
+            later = NOW + timedelta(minutes=1)
+            self.feed.rows.append([int(OPEN.timestamp()) + 93 * 60, 10, 12, 9, 11, 0])
+            clock.now.return_value = later
+            tick = rt.advance_session(later)
+            self.assertIn("pre_market_checks_required", tick["blockers"])
+            self.assertFalse(future.done())
+            self.assertEqual(len(list((self.root / "live").glob("paired_*"))), 2)
+            dash.handle_control("set_mode", {"mode": "shadow"})
+            rt.advance_session(later)
+            self.assertTrue(rt.state.pre_market_passed)
+            self.assertFalse(rt.state.pre_market_blockers)
+            release.set()
+            future.result(timeout=2)
+            self.assertFalse(rt.instrument_tokens)
+            broker.instrument_tokens.assert_called_once()
+            broker.place_order.assert_not_called()
+
+    def test_mapping_failure_history_and_explicit_recheck(self):
+        rt = self.rt
+        broker = Mock()
+        rt.exec_mgr = PaperExecutionManager(broker)
+        self.addCleanup(rt._paper_worker.shutdown)
+        broker.get_orders.return_value = {"open": [], "executed": []}
+        broker.get_positions.return_value = []
+        ticker = "NSE:NIFTYTESTCE"
+        rt.contracts[ticker] = dict(strike=11, expiry="2026-03-10", lot_size=1, fy_token="999")
+        error = "MegaBull CSV /Instrument-default.csv returned HTTP 503. Three read attempts exhausted."
+        broker.instrument_tokens.side_effect = [MegaBullExecutionError(error), {ticker: "123"}]
+        dash = DashboardState(rt)
+        dash.handle_control("set_mode", {"mode": "paper"})
+        for _ in range(2):
+            self.assertIn(error, rt.run_pre_market(NOW)["blockers"])
+        broker.instrument_tokens.assert_called_once()
+        dash.handle_control("refresh_connectivity", {})
+        self.assertTrue(rt.run_pre_market(NOW)["ready"])
+        ov = dash.overview()
+        self.assertEqual(ov["pre_market_blockers"], [])
+        self.assertTrue(any(error in message for message in ov["warnings"]))
+        self.assertFalse(ov["paper_ready"])
+        broker.place_order.assert_not_called()

@@ -346,6 +346,45 @@ def executable_quote(row: dict, underlying: str) -> bool:
         return False
 
 
+def read_megabull_account(megabull_client):
+    """Return sanitized health and the two private reads used for reconciliation."""
+    orders = positions = None
+    mb_status = {
+        "configured": False,
+        "connected": False,
+        "status": "missing_credentials",
+        "error": "MEGABULL_API_KEY not configured",
+    }
+    if megabull_client is not None:
+        mb_status["configured"] = True
+        try:
+            orders = megabull_client.get_orders()
+            positions = megabull_client.get_positions()
+            if (not isinstance(orders, dict) or not isinstance(positions, list)
+                    or any(not isinstance(orders.get(k), list) for k in ("open", "executed"))):
+                mb_status.update(status="unrecognized_response", error="MegaBull read-only response format unrecognized")
+            else:
+                mb_status.update(
+                    connected=True,
+                    status="connected",
+                    error=None,
+                    verified_via="readonly_orders_and_positions",
+                    open_orders=len(orders.get("open", [])),
+                    positions=len(positions),
+                )
+        except Exception as exc:
+            http_status = getattr(exc, "http_status", None)
+            if http_status == 401:
+                mb_status.update(status="auth_failed", error="MegaBull HTTP 401. Verify the monthly API key and restart after renewal.")
+            elif http_status in (402, 403):
+                mb_status.update(status="access_denied", error=f"MegaBull HTTP {http_status}. Verify paper account API access.")
+            else:
+                detail = f" (HTTP {http_status})" if type(http_status) is int else ""
+                mb_status.update(status="unreachable", error=f"MegaBull account read failed{detail}. Check orders and positions access.")
+
+    return mb_status, (orders, positions)
+
+
 def check_connectivity(
     fyers_client: FyersLiveClient | None = None,
     megabull_client: Any = None,
@@ -366,7 +405,8 @@ def check_connectivity(
     if fyers_client is not None and fyers_client.has_credentials:
         fyers_status["configured"] = True
         try:
-            info = fyers_client.verify_connection()
+            with fyers_client.lock:
+                info = fyers_client.verify_connection()
             fyers_status.update(
                 connected=True,
                 status="connected",
@@ -390,38 +430,12 @@ def check_connectivity(
                     error="FYERS market-data permission denied (code=-403).",
                 )
             else:
-                fyers_status.update(status="unreachable", error="FYERS read-only check failed")
+                detail = f" (code={code})" if type(code) is int else ""
+                fyers_status.update(status="unreachable", error=f"FYERS NIFTY quote check failed{detail}.")
         except Exception:
             fyers_status.update(status="unreachable", error="FYERS read-only check failed")
 
-    mb_status = {
-        "configured": False,
-        "connected": False,
-        "status": "missing_credentials",
-        "error": "MEGABULL_API_KEY not configured",
-    }
-    if megabull_client is not None:
-        mb_status["configured"] = True
-        try:
-            orders = megabull_client.get_orders()
-            positions = megabull_client.get_positions()
-            if not isinstance(orders, dict) or not isinstance(positions, list):
-                mb_status.update(status="unrecognized_response", error="MegaBull read-only response format unrecognized")
-            else:
-                mb_status.update(
-                    connected=True,
-                    status="connected",
-                    error=None,
-                    verified_via="readonly_orders_and_positions",
-                    open_orders=len(orders.get("open", [])),
-                    positions=len(positions),
-                )
-        except Exception as exc:
-            http_status = getattr(exc, "http_status", None)
-            if http_status in (401, 402, 403):
-                mb_status.update(status="auth_failed", error=f"MegaBull authentication or account check failed (HTTP {http_status})")
-            else:
-                mb_status.update(status="unreachable", error="MegaBull read-only check failed")
+    mb_status, _ = read_megabull_account(megabull_client)
 
     return {
         "checked_utc": checked_at.isoformat(),

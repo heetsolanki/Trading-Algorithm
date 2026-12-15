@@ -102,7 +102,7 @@ def _select_strikes_for_signal(
 
         eligible.append({
             "symbol": sym,
-            "instrument_token": str(c.get("instrument_token") or c.get("instrument_id") or sym),
+            "instrument_token": c.get("instrument_token"),
             "underlying": signal.underlying,
             "side": signal.option_side,
             "strike": float(c["strike"]),

@@ -466,7 +466,7 @@ class TelegramService:
             restrictions.append("paused")
         if not fy.get("connected"):
             restrictions.append(f"fyers:{fy.get('status', 'offline')}")
-        if not mb.get("connected"):
+        if ov.get("mode") == "paper" and not mb.get("connected"):
             restrictions.append(f"megabull:{mb.get('status', 'offline')}")
 
         now_ist = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
