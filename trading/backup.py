@@ -3,15 +3,37 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .archive import digest, json_digest
+from .archive import digest, publish_directory
 
 
 ARCHIVE_DIRS = ("history", "contracts", "expired-options", "listings", "live")
+_BACKUP_RENAME_DELAYS = (0.1, 0.2, 0.4, 0.8, 1.0, 1.5, 2.0, 2.0, 2.0)
+_TABLE_RESTORE_ORDER = (
+    "index_capture",
+    "index_replay",
+    "offline_decision",
+    "portfolio_snapshot",
+    "portfolio_check",
+    "portfolio_control",
+    "strategy_experiment",
+    "qualification_assessment",
+    "holdout_plan",
+    "holdout_candidate",
+    "experiment_attempt",
+    "strategy_registry",
+    "decision_audit",
+    "paper_order_journal",
+    "paper_trade_ledger",
+    "runtime_control",
+    "daily_report",
+)
+_SINGLETON_TABLES = {"portfolio_control", "runtime_control"}
 
 
 def disk_health(root: Path = Path("var"), *, min_free_gb: float = 2.0) -> dict:
@@ -105,7 +127,7 @@ def backup_full_system(
         manifest_bytes = json.dumps(manifest, sort_keys=True, indent=2).encode("utf-8")
         (stage / "backup_manifest.json").write_bytes(manifest_bytes)
         manifest_sha = digest(manifest_bytes)
-        stage.rename(destination)
+        publish_directory(stage, destination, delays=_BACKUP_RENAME_DELAYS)
 
     return {
         "backup_path": str(destination),
@@ -116,12 +138,119 @@ def backup_full_system(
     }
 
 
+def _restore_postgres_tables(conn, db_dump: dict) -> dict:
+    if not db_dump.get("schema_present"):
+        return {"postgres_restored": False, "restored_tables": [], "restored_rows": 0}
+    from psycopg.types.json import Jsonb
+    from .catalog import _schema
+
+    tables = db_dump.get("tables") or {}
+    mig_rows = tables.get("migration") or []
+    target_ver = max((int(r["version"]) for r in mig_rows), default=8)
+    _schema(
+        conn,
+        install=True,
+        decisions=target_ver >= 2,
+        portfolio=target_ver >= 3,
+        experiments=target_ver >= 4,
+        qualifications=target_ver >= 5,
+        holdouts=target_ver >= 6,
+        attempts=target_ver >= 7,
+        autonomous=target_ver >= 8,
+    )
+    installed = conn.execute("SELECT version, sha256 FROM trading_audit.migration ORDER BY version").fetchall()
+    expected_mig = [(int(r["version"]), r["sha256"]) for r in sorted(mig_rows, key=lambda x: int(x["version"]))]
+    if expected_mig and installed[:len(expected_mig)] != expected_mig:
+        raise ValueError("Backup PostgreSQL migration versions or checksums disagree with target schema")
+
+    col_rows = conn.execute(
+        """SELECT table_name, column_name, data_type, udt_schema, udt_name, is_identity
+           FROM information_schema.columns
+           WHERE table_schema = 'trading_audit'"""
+    ).fetchall()
+    col_meta: dict[tuple[str, str], tuple[str, str, str, str]] = {
+        (tbl, col): (dtype, uschema, uname, is_ident)
+        for tbl, col, dtype, uschema, uname, is_ident in col_rows
+    }
+
+    ordered = [t for t in _TABLE_RESTORE_ORDER if t in tables]
+    ordered.extend(sorted(t for t in tables if t != "migration" and t not in _TABLE_RESTORE_ORDER))
+    restored_tables: list[str] = []
+    restored_rows = 0
+
+    for tbl in ordered:
+        if not re.fullmatch(r"[a-z_][a-z0-9_]*", tbl):
+            raise ValueError(f"Invalid backup table name: {tbl}")
+        recs = tables.get(tbl) or []
+        if not recs:
+            restored_tables.append(tbl)
+            continue
+        cols = list(recs[0].keys())
+        if any(not re.fullmatch(r"[a-z_][a-z0-9_]*", c) or (tbl, c) not in col_meta for c in cols):
+            raise ValueError(f"Invalid backup column schema for table trading_audit.{tbl}")
+
+        has_identity = any(col_meta[(tbl, c)][3] == "YES" for c in cols)
+        overriding = " OVERRIDING SYSTEM VALUE" if has_identity else ""
+        placeholders: list[str] = []
+        for c in cols:
+            dtype, uschema, uname, _ = col_meta[(tbl, c)]
+            if dtype == "USER-DEFINED":
+                placeholders.append(f"%s::{uschema}.{uname}")
+            elif dtype in ("timestamp with time zone", "date", "uuid", "numeric"):
+                placeholders.append(f"%s::{dtype}")
+            else:
+                placeholders.append("%s")
+
+        if tbl in _SINGLETON_TABLES:
+            updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in cols if c != "singleton")
+            conflict = f" ON CONFLICT (singleton) DO UPDATE SET {updates}" if updates else " ON CONFLICT DO NOTHING"
+        else:
+            conflict = " ON CONFLICT DO NOTHING"
+
+        sql = (
+            f"INSERT INTO trading_audit.{tbl} ({', '.join(cols)}){overriding} "
+            f"VALUES ({', '.join(placeholders)}){conflict}"
+        )
+        for rec in recs:
+            params = []
+            for c in cols:
+                val = rec.get(c)
+                dtype = col_meta[(tbl, c)][0]
+                if dtype == "jsonb" and val is not None:
+                    params.append(Jsonb(val))
+                else:
+                    params.append(val)
+            conn.execute(sql, tuple(params))
+
+        for c in cols:
+            seq_row = conn.execute(
+                "SELECT pg_get_serial_sequence(%s, %s)",
+                (f"trading_audit.{tbl}", c),
+            ).fetchone()
+            if seq_row and seq_row[0]:
+                conn.execute(
+                    f"SELECT setval(%s, COALESCE((SELECT MAX({c}) FROM trading_audit.{tbl}), 1), "
+                    f"(SELECT COUNT(*) > 0 FROM trading_audit.{tbl}))",
+                    (seq_row[0],),
+                )
+
+        db_count, = conn.execute(f"SELECT COUNT(*) FROM trading_audit.{tbl}").fetchone()
+        if db_count < len(recs):
+            raise ValueError(f"PostgreSQL restore verification failed for trading_audit.{tbl}")
+        restored_tables.append(tbl)
+        restored_rows += len(recs)
+
+    return {"postgres_restored": True, "restored_tables": restored_tables, "restored_rows": restored_rows}
+
+
 def verify_and_restore_backup(
     backup_dir: Path,
     expected_sha256: str,
     restore_var_root: Path,
+    *,
+    db_conn_factory=None,
 ) -> dict:
-    """Verify every SHA-256 in a full-system backup and restore market archives atomically."""
+    """Verify every SHA-256 in a full-system backup and restore archives (and optional PostgreSQL)."""
     manifest_path = backup_dir / "backup_manifest.json"
     if not manifest_path.is_file():
         raise ValueError("Backup manifest missing")
@@ -133,6 +262,7 @@ def verify_and_restore_backup(
     db_bytes = (backup_dir / "postgres_audit.json").read_bytes()
     if digest(db_bytes) != manifest["postgres_sha256"]:
         raise ValueError("PostgreSQL backup checksum mismatch")
+    db_dump = json.loads(db_bytes)
 
     arch_src = backup_dir / "archives"
     for rel, expected_hash in manifest["archive_files"].items():
@@ -146,10 +276,16 @@ def verify_and_restore_backup(
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_bytes((arch_src / rel).read_bytes())
 
+    db_res = {"postgres_restored": False, "restored_tables": [], "restored_rows": 0}
+    if db_conn_factory is not None:
+        with db_conn_factory() as conn:
+            db_res = _restore_postgres_tables(conn, db_dump)
+
     return {
         "verified": True,
         "backup_sha256": expected_sha256,
         "restored_root": str(restore_var_root),
         "restored_files": len(manifest["archive_files"]),
         "postgres_sha256": manifest["postgres_sha256"],
+        **db_res,
     }

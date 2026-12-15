@@ -73,6 +73,25 @@ class PostgresCatalogTests(unittest.TestCase):
                     protocol=dict(metric="fixture metric", reference="fixture reference", acceptance_rule="fixture rule"))
         return plan, report
 
+    def test_stage_a_reservation_survives_restart_and_freezes_completed_evaluation(self):
+        from trading.runtime import TradingRuntime
+        rt = TradingRuntime(var_root=self.temp, use_db=True)
+        strategy = rt.strategies[0]
+        evidence = {"sessions": ["fixture"], "sha256": "1" * 64}
+        days = ["fixture"]
+        rt._registry_rows()
+        rt._reserve_holdout(strategy, evidence, days)
+        reboot = TradingRuntime(var_root=self.temp, use_db=True)
+        with self.assertRaisesRegex(ValueError, "reserved"):
+            reboot._reserve_holdout(strategy, evidence, days)
+        report = dict(strategy_id=strategy.strategy_id, strategy_version=strategy.version, parameters=strategy.parameters,
+                      lifecycle_state="candidate", evidence=evidence, walk_forward={"holdout_sessions": days})
+        reboot._persist_strategy_qualification(report)
+        with self.assertRaises(ValueError):
+            reboot._persist_strategy_qualification(report | {"walk_forward": {}})
+        with self.assertRaises(ValueError):
+            rt._reserve_holdout(strategy, {"sessions": ["another"]}, ["another"])
+
     def test_holdout_declaration_is_metadata_only_and_blocks_overlapping_development(self):
         plan, _ = self.holdout_fixture()
         self.assertEqual(self.command("holdout-status")["plans"], [])

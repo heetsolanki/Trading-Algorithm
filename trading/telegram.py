@@ -312,7 +312,6 @@ class TelegramService:
 
         # Transition tracking for stateful alerts (avoid repetitive spam).
         self._last_market_phase: str | None = None
-        self._last_conn_state: dict[str, dict] = {}
         self._last_risk_flags: dict[str, bool] = {}
         self._last_eod_status: dict[str, str] = {}
 
@@ -545,7 +544,10 @@ class TelegramService:
         pap = self.dashboard_state.paper_trading()
         mgr = self.dashboard_state.runtime.exec_mgr
         day = mkt.get("session")
-        trades_today = [t for t in pap.get("completed_trades", []) if str(t.get("closed_at_utc", "")).startswith(str(day))]
+        trades_today = [
+            t for t in pap.get("completed_trades", [])
+            if t.get("closed_at_utc") and datetime.fromisoformat(t["closed_at_utc"]).astimezone(IST).date().isoformat() == str(day)
+        ]
         open_pos = pap.get("active_position")
         rec_status = "pending_eod_reconciliation"
         pending_orders = 0
@@ -710,37 +712,27 @@ class TelegramService:
             return self._enqueue(text=text, critical=True, dedup_key=f"exit:{t.get('intent_id')}")
         return False
 
-    def observe_connectivity(self, conn: dict) -> None:
-        """Alert ONLY on connectivity/auth state transitions (G), recording downtime on recovery."""
+    def observe_connectivity(self, conn: dict, events=None) -> None:
+        """Notify from the same durable transitions used by the dashboard and EOD."""
+        if events is None:
+            events = self.dashboard_state.runtime.record_connectivity(conn)
         if not self.active:
             return
-        now = datetime.now(timezone.utc)
-        for comp in ("fyers", "megabull"):
+        for event in events:
+            if event["kind"] == "baseline":
+                continue
+            comp = event["provider"]
             info = conn.get(comp) or {}
-            is_ok = bool(info.get("connected"))
-            status = str(info.get("status") or "unknown")
-            with self._state_lock:
-                prev = self._last_conn_state.get(comp)
-                if prev is None:
-                    self._last_conn_state[comp] = {"connected": is_ok, "status": status, "down_since": None if is_ok else now}
-                    continue
-                if prev["connected"] == is_ok and prev["status"] == status:
-                    continue
-                down_since = prev.get("down_since")
-                if not is_ok and prev["connected"]:
-                    down_since = now
-                downtime_sec = int((now - down_since).total_seconds()) if (is_ok and down_since) else None
-                self._last_conn_state[comp] = {"connected": is_ok, "status": status, "down_since": None if is_ok else (down_since or now)}
-
-            mode = self.dashboard_state.runtime.state.mode
-            if is_ok:
-                dt_str = f"{downtime_sec}s" if downtime_sec is not None else "unavailable"
+            status = event["status"]
+            now = datetime.fromisoformat(event["at_utc"])
+            if event["kind"] == "recovery":
+                dt_str = f"{event['downtime_seconds']:.1f}s"
                 text = (
                     f"🟢 <b>[CONNECTION RESTORED: {_h(comp.upper())}]</b>\n\n"
                     f"<b>Time (IST):</b> <code>{_h(now.astimezone(IST).strftime('%H:%M:%S IST'))}</code>\n"
                     f"<b>Status:</b> <b>CONNECTED</b>\n"
                     f"<b>Downtime:</b> <code>{_h(dt_str)}</code>\n"
-                    f"<b>New Entries Blocked:</b> <b>{'YES (other restrictions apply)' if mode != 'paper' else 'NO'}</b>"
+                    "<b>Provider check:</b> recovered. Entry authorization requires current pre-market and qualification checks."
                 )
             else:
                 text = (
@@ -837,9 +829,14 @@ class TelegramService:
             "",
             "<b>Operational Summary</b>",
             f"• <b>Decisions Evaluated:</b> <b>{_h(ops.get('decisions_evaluated', 0))}</b> | <b>Conn Failures:</b> <b>{_h(ops.get('connection_failures', 0))}</b>",
+            f"• Recorded downtime {_h(ops.get('recorded_downtime_seconds', 'unavailable'))}s | "
+            f"Provider entry blocks {_h(report.get('provider_operations', {}).get('provider_entry_block_seconds', 'unavailable'))}s",
             f"• <b>Risk Interventions:</b> <b>{_h(ops.get('risk_interventions', 0))}</b> | <b>Open Positions:</b> <b>{_h(ops.get('remaining_open_positions', 0))}</b>",
             f"• <b>Backup:</b> {_h(ops.get('backup_status'))}",
         ])
+        for detail in report.get("evidence_coverage", {}).get("sessions", []):
+            lines.append(f"• Verified minutes {_h(detail['captured_minutes'])}/{_h(detail['expected_minutes'])} "
+                         f"| Rejected {_h(detail['rejected_observations'])}")
         if report.get("strategy_performance"):
             lines.append("")
             lines.append("<b>Strategy Breakdown</b>")

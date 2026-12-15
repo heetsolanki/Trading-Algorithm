@@ -309,82 +309,96 @@ def run_backtest(
         if not candidates:
             continue
         candidates.sort(key=lambda s: s.confidence, reverse=True)
-        sig = candidates[0]
-
-        u = sig.underlying
-        spot = nb.close if u == "NIFTY" else bb.close
-        step = STRIKE_STEPS[u]
-        atm_strike = round(spot / step) * step
-        lot_size = lots_map[u]
-        expiry_dt = datetime.combine(local_dt.date() + timedelta(days=3), time(15, 30), IST)
 
         chosen = None
-        if option_series is not None:
-            matched = [
-                (sym, rows[ts])
-                for sym, rows in option_series.items()
-                if sym.startswith(f"NSE:{u}") and sym.endswith(sig.option_side) and ts in rows
-            ]
-            if not matched:
-                rejected_signals.append({"time_utc": ts.isoformat(), "reason": "no_option_quote_at_timestamp"})
-                continue
-            for sym, q in matched:
-                lot_size = int(q.get("lot_size") or lots_map[u])
-                ask_raw = q.get("ask")
-                bid_raw = q.get("bid")
-                if (not ask_raw or not bid_raw or q.get("is_proxy")
-                        or not 0 < float(bid_raw) <= float(ask_raw)
-                        or int(q.get("ask_qty", 0)) < lot_size):
-                    continue
-                ep = _round_tick(float(ask_raw))
-                bd = _round_tick(float(bid_raw))
-                sp = _round_tick(float(ep) * (1.0 - sig.stop_loss_pct))
-                if sp >= ep:
-                    sp = max(TICK, ep - TICK)
-                tp = _round_tick(float(ep) + float(ep - sp) * max(sig.target_rr, 2.5))
-                lot, _ = build_costed_long_lot(
-                    option_type=sig.option_side, lot_size=lot_size, lots=1,
-                    entry_price=ep, stop_price=sp, target_price=tp, bid=bd, ask=ep, schedule=cost_schedule,
-                )
-                chk = assess_long_position(lot, 1)
-                if chk["status"] == "WITHIN LOT LIMITS" and Decimal(chk["capital_required_inr"]) <= equity:
-                    chosen = (sym, float(q.get("strike") or atm_strike), ep, sp, tp, bd, ep, chk, proxy_iv)
-                    break
-        else:
-            iv_est = intel["indices"][SYMBOLS[u]]["regime"].get("realized_vol_15m")
-            vol = max(proxy_iv, float(iv_est) * math.sqrt(252.0 * 375.0)) if iv_est else proxy_iv
-            vol = min(vol, 0.45)
-            direction = 1 if sig.option_side == "CE" else -1
-            for k in range(0, 9):
-                strike = atm_strike + direction * k * step
-                raw_opt = _bsm_option_mark(spot, strike, sig.option_side, ts, expiry_dt, vol)
-                ep = _round_tick(raw_opt)
-                if ep < Decimal("12.00"):
-                    break
-                sp = _round_tick(float(ep) * (1.0 - sig.stop_loss_pct))
-                if sp >= ep:
-                    sp = max(TICK, ep - TICK)
-                tp = _round_tick(float(ep) + float(ep - sp) * max(sig.target_rr, 2.5))
-                lot, _ = build_costed_long_lot(
-                    option_type=sig.option_side, lot_size=lot_size, lots=1,
-                    entry_price=ep, stop_price=sp, target_price=tp, bid=None, ask=None, schedule=cost_schedule,
-                )
-                chk = assess_long_position(lot, 1)
-                if chk["status"] == "WITHIN LOT LIMITS" and Decimal(chk["capital_required_inr"]) <= equity:
-                    sym = f"SIM:{u}{local_dt.strftime('%y%m%d')}{int(strike)}{sig.option_side}"
-                    chosen = (sym, strike, ep, sp, tp, None, None, chk, vol)
-                    break
+        selected_sig = None
+        last_reject_reason = "lot_risk_policy_rejected"
+        for sig in candidates:
+            u = sig.underlying
+            spot = nb.close if u == "NIFTY" else bb.close
+            step = STRIKE_STEPS[u]
+            atm_strike = round(spot / step) * step
+            default_lot_size = lots_map[u]
+            expiry_dt = datetime.combine(local_dt.date() + timedelta(days=3), time(15, 30), IST)
 
-        if chosen is None:
+            if option_series is not None:
+                matched = [
+                    (sym, rows[ts])
+                    for sym, rows in option_series.items()
+                    if sym.startswith(f"NSE:{u}") and sym.endswith(sig.option_side) and ts in rows
+                    and not rows[ts].get("exit_only")
+                ]
+                if not matched:
+                    last_reject_reason = "no_option_quote_at_timestamp"
+                    continue
+                matched.sort(key=lambda item: abs(float(item[1].get("strike") or atm_strike) - spot))
+                for sym, q in matched:
+                    c_lot = int(q.get("lot_size") or default_lot_size)
+                    ask_raw = q.get("ask")
+                    bid_raw = q.get("bid")
+                    if (not ask_raw or not bid_raw or q.get("is_proxy")
+                            or not 0 < float(bid_raw) <= float(ask_raw)
+                            or int(q.get("ask_qty", 0)) < c_lot):
+                        continue
+                    mid = 0.5 * (float(bid_raw) + float(ask_raw))
+                    if mid <= 0 or (float(ask_raw) - float(bid_raw)) / mid > 0.03:
+                        continue
+                    ep = _round_tick(float(ask_raw))
+                    bd = _round_tick(float(bid_raw))
+                    sp = _round_tick(float(ep) * (1.0 - sig.stop_loss_pct))
+                    if sp >= ep:
+                        sp = max(TICK, ep - TICK)
+                    tp = _round_tick(float(ep) + float(ep - sp) * max(sig.target_rr, 2.5))
+                    lot, _ = build_costed_long_lot(
+                        option_type=sig.option_side, lot_size=c_lot, lots=1,
+                        entry_price=ep, stop_price=sp, target_price=tp, bid=bd, ask=ep, schedule=cost_schedule,
+                    )
+                    chk = assess_long_position(lot, 1)
+                    if chk["status"] == "WITHIN LOT LIMITS" and Decimal(chk["capital_required_inr"]) <= equity:
+                        chosen = (sym, float(q.get("strike") or atm_strike), ep, sp, tp, bd, ep, chk, proxy_iv, c_lot)
+                        break
+            else:
+                iv_est = intel["indices"][SYMBOLS[u]]["regime"].get("realized_vol_15m")
+                vol = max(proxy_iv, float(iv_est) * math.sqrt(252.0 * 375.0)) if iv_est else proxy_iv
+                vol = min(vol, 0.45)
+                direction = 1 if sig.option_side == "CE" else -1
+                for k in range(0, 9):
+                    strike = atm_strike + direction * k * step
+                    raw_opt = _bsm_option_mark(spot, strike, sig.option_side, ts, expiry_dt, vol)
+                    ep = _round_tick(raw_opt)
+                    if ep < Decimal("12.00"):
+                        break
+                    sp = _round_tick(float(ep) * (1.0 - sig.stop_loss_pct))
+                    if sp >= ep:
+                        sp = max(TICK, ep - TICK)
+                    tp = _round_tick(float(ep) + float(ep - sp) * max(sig.target_rr, 2.5))
+                    lot, _ = build_costed_long_lot(
+                        option_type=sig.option_side, lot_size=default_lot_size, lots=1,
+                        entry_price=ep, stop_price=sp, target_price=tp, bid=None, ask=None, schedule=cost_schedule,
+                    )
+                    chk = assess_long_position(lot, 1)
+                    if chk["status"] == "WITHIN LOT LIMITS" and Decimal(chk["capital_required_inr"]) <= equity:
+                        sym = f"SIM:{u}{local_dt.strftime('%y%m%d')}{int(strike)}{sig.option_side}"
+                        chosen = (sym, strike, ep, sp, tp, None, None, chk, vol, default_lot_size)
+                        break
+
+            if chosen is not None:
+                selected_sig = sig
+                break
+
+        if chosen is None or selected_sig is None:
+            sig0 = candidates[0]
             rejected_signals.append({
                 "time_utc": ts.isoformat(),
-                "underlying": u,
-                "side": sig.option_side,
-                "reason": "lot_risk_policy_rejected",
+                "underlying": sig0.underlying,
+                "side": sig0.option_side,
+                "reason": last_reject_reason,
             })
             continue
 
-        opt_sym, chosen_strike, entry_price, stop_price, target_price, bid_dec, ask_dec, check, chosen_vol = chosen
+        sig = selected_sig
+        u = sig.underlying
+        opt_sym, chosen_strike, entry_price, stop_price, target_price, bid_dec, ask_dec, check, chosen_vol, lot_size = chosen
 
         entry_chg = leg_charges(entry_price, lot_size, "BUY", schedule=cost_schedule)["total_charges"]
         entry_slip = leg_slippage(entry_price, lot_size, bid=bid_dec, ask=ask_dec, schedule=cost_schedule)

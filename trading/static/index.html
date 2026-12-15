@@ -381,6 +381,12 @@
   <!-- 6. RESEARCH ANALYTICS -->
   <section id="sec-research" class="section">
     <div class="card">
+      <h3>Verified paired evidence by session</h3>
+      <pre id="paired-coverage"></pre>
+      <h3>Latest hypothetical signals</h3>
+      <div id="hypothetical-signals" class="subtext"></div>
+    </div>
+    <div class="card">
       <div class="card-header">
         <h3>Discovery, Cost-Aware Backtests &amp; Stage A Qualification</h3>
         <button class="btn primary" onclick="sendControl('run_research', {allow_bsm_proxy: true})">Run Offline Discovery &amp; Qualification (Archived Sessions)</button>
@@ -408,6 +414,10 @@
 
   <!-- 8. AUDIT & LOGS -->
   <section id="sec-audit" class="section">
+    <div class="card">
+      <h3>Provider availability today</h3>
+      <div id="provider-operations"></div>
+    </div>
     <div class="card">
       <h3>Explainable Decisions, Rejections &amp; System Errors</h3>
       <div id="aud-table-wrap"></div>
@@ -579,6 +589,18 @@ function renderPaper(pap) {
 }
 
 function renderResearch(res) {
+  const study = res.latest_hypothetical_research;
+  const signals = (study?.strategies || []).map(row => {
+    const outcome = row.selected?.option_symbol || row.blockers.join(', ') || 'No selection';
+    return row.strategy_id + ' · ' + row.signals.length + ' signals · ' + outcome;
+  });
+  document.getElementById('hypothetical-signals').textContent =
+    signals.join(' | ') || study?.status || 'Waiting for paired evidence';
+  const coverage = res.evidence_coverage || [];
+  document.getElementById('paired-coverage').textContent = coverage.map(day =>
+    day.session + ' · ' + day.captured_minutes + '/' + day.expected_minutes + ' verified minutes · ' +
+    (!day.expected_minutes ? 'no scheduled session' : day.complete ? 'complete' : 'unobserved (IST) ' + day.missing_receipt_minutes_ist.map(([a,b]) => a === b ? a : a + '–' + b).join(', ')) +
+    ' · ' + day.rejected_observations + ' rejected').join('\n');
   const disc = res.discovery;
   if (!disc || !disc.candidates) return;
   const rows = disc.candidates.map(c => {
@@ -610,6 +632,12 @@ function renderData(dat) {
 }
 
 function renderAudit(aud) {
+  const ops = aud.provider_operations;
+  document.getElementById('provider-operations').textContent = ops
+    ? ops.connection_failures + ' failures · ' + ops.downtime_seconds.toFixed(1) + 's recorded downtime · ' +
+      ops.provider_entry_block_seconds.toFixed(1) + 's of Paper entry blocks · ' +
+      (ops.open_outages.length ? 'Open outages — ' + ops.open_outages.join(', ') : 'No open outages')
+    : 'Waiting for a provider check';
   const decs = aud.decisions || [];
   document.getElementById('aud-table-wrap').innerHTML = decs.length
     ? '<div class="table-wrap"><table><thead><tr><th>Timestamp (UTC)</th><th>Mode</th><th>Decision</th><th>Blockers / Rationale</th><th>Execution</th></tr></thead><tbody>'
@@ -667,7 +695,7 @@ async function refreshAll() {
     document.getElementById('str-json').textContent = JSON.stringify(str, null, 2);
     document.getElementById('pap-json').textContent = JSON.stringify(pap, null, 2);
     document.getElementById('pf-json').textContent = JSON.stringify(pf, null, 2);
-    if (res.discovery) document.getElementById('res-json').textContent = JSON.stringify(res, null, 2);
+    document.getElementById('res-json').textContent = JSON.stringify(res, null, 2);
     document.getElementById('dat-json').textContent = JSON.stringify(dat, null, 2);
     document.getElementById('aud-json').textContent = JSON.stringify(aud, null, 2);
 

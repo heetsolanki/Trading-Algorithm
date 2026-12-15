@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import math
+import ssl
 from decimal import Decimal
 from functools import partial
 from threading import RLock
@@ -17,15 +18,24 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from requests.adapters import HTTPAdapter
+
 from .archive import digest
 from .config import fyers_credentials
 from .history import IST, SYMBOLS, decode_minute_rows
 from .indicators import Bar
-from .schedule import session_schedule
-from .schedule import market_phase
+from .policy import APPROVED_POLICY
+from .schedule import market_phase, session_schedule
 
 
 EXPIRED_FYERS_CODES = (-8, -15, -16, -17)
+
+
+class _FyersDataAdapter(HTTPAdapter):
+    """Use Windows' verified TLS roots for the FYERS data service, including local HTTPS inspection."""
+
+    def init_poolmanager(self, *args, **kwargs):
+        super().init_poolmanager(*args, ssl_context=ssl.create_default_context(), **kwargs)
 
 
 class LiveDataError(ValueError):
@@ -140,6 +150,8 @@ class FyersLiveClient:
             if logger.logger_handler not in logger.handlers:
                 logger.logger_handler.close()
         session = client.service.session
+        if os.name == "nt" and not (os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE")):
+            session.mount("https://api-t1.fyers.in/", _FyersDataAdapter())
         session.get = partial(session.get, timeout=8, allow_redirects=False)
         self._sdk = client
         return client
@@ -200,7 +212,10 @@ class FyersLiveClient:
         query = dict(symbol=SYMBOLS[underlying], resolution="1", date_format="1",
                      range_from=day.isoformat(), range_to=day.isoformat(), cont_flag="0", oi_flag="0")
         data = self._invoke("history", lambda: self._client().history(data=query))
-        rows = json.loads(json.dumps(data.get("candles")), parse_float=Decimal)
+        raw_candles = data.get("candles")
+        if not isinstance(raw_candles, list):
+            raise LiveDataError(f"{underlying} missing candle array in FYERS history response")
+        rows = json.loads(json.dumps(raw_candles), parse_float=Decimal)
         # Never admit the forming candle, even when FYERS includes it in the response.
         rows = [r for r in rows if schedule.open_dt().timestamp() <= r[0] < end.timestamp()]
         table, gaps = decode_minute_rows(rows, day)
@@ -210,19 +225,48 @@ class FyersLiveClient:
                     float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"]), r["volume"])
                 for r in table.to_pylist()]
 
+    def _depth_candidates(self, rows: list[dict], underlying: str, spot: float) -> list[dict]:
+        """Select the nearest strike plus at most one risk-budget-compatible strike per side."""
+        nearest = min(rows, key=lambda c: abs(float(c["strike"]) - spot))
+        picks = [nearest]
+        lot_size = 65 if underlying == "NIFTY" else 30
+        max_ask = max(15.0, float(APPROVED_POLICY.planned_trade_risk_inr - 65) / (0.25 * lot_size))
+        try:
+            nearest_ask = float(nearest.get("ask") or 0)
+        except (TypeError, ValueError):
+            nearest_ask = 0.0
+        if nearest_ask <= 0 or nearest_ask > max_ask:
+            affordable = []
+            for row in rows:
+                if row is nearest:
+                    continue
+                try:
+                    bid = float(row.get("bid") or 0)
+                    ask = float(row.get("ask") or 0)
+                    strike = float(row.get("strike") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if 12.0 <= ask <= max_ask and 0 < bid <= ask and strike > 0:
+                    mid = 0.5 * (bid + ask)
+                    if mid > 0 and (ask - bid) / mid <= 0.03:
+                        affordable.append(row)
+            if affordable:
+                picks.append(min(affordable, key=lambda c: abs(float(c["strike"]) - spot)))
+        return picks
+
     def executable_chain(self, underlying: str, spot: float) -> dict:
-        chain = self.get_option_chain(underlying, strikecount=8)
+        chain = self.get_option_chain(underlying, strikecount=12)
         # The chain feed may omit sizes. Only use actual book levels for those contracts.
         for side in ("CE", "PE"):
             rows = [c for c in chain["contracts"] if c["side"] == side and c.get("symbol")
                     and c["symbol"].startswith("NSE:" + underlying) and c["symbol"].endswith(side)]
             if not rows:
                 raise LiveDataError(f"{underlying} missing {side} chain")
-            nearest = min(rows, key=lambda c: abs(float(c["strike"]) - spot))
-            if not nearest.get("ask_qty") or not nearest.get("bid_qty"):
-                depth = self.get_depth(nearest["symbol"])
-                for key in ("bid", "ask", "bid_qty", "ask_qty", "observed_at_utc"):
-                    nearest[key] = depth[key]
+            for pick in self._depth_candidates(rows, underlying, spot):
+                if not pick.get("ask_qty") or not pick.get("bid_qty"):
+                    depth = self.get_depth(pick["symbol"])
+                    for key in ("bid", "ask", "bid_qty", "ask_qty", "observed_at_utc"):
+                        pick[key] = depth[key]
         chain["contracts"] = [c for c in chain["contracts"] if executable_quote(c, underlying)]
         if not chain["contracts"]:
             raise LiveDataError(f"{underlying} no two-sided option depth")
@@ -288,7 +332,7 @@ class FyersLiveClient:
             "total_sell_qty": d.get("totalsellqty"),
             "oi": d.get("oi"),
             "prev_oi": d.get("pdoi"),
-            "observed_at_utc": datetime.now(timezone.utc).isoformat(),
+            "observed_at_utc": self.last_success_utc.isoformat(),
         }
 
     def get_option_chain(self, underlying: str, *, strikecount: int = 10) -> dict:
@@ -330,7 +374,7 @@ class FyersLiveClient:
             "indiavix": data.get("indiavixData"),
             "expiry_dates": data.get("expiryData", []),
             "contracts": contracts,
-            "observed_at_utc": datetime.now(timezone.utc).isoformat(),
+            "observed_at_utc": self.last_success_utc.isoformat(),
         }
 
 
@@ -438,7 +482,7 @@ def check_connectivity(
     mb_status, _ = read_megabull_account(megabull_client)
 
     return {
-        "checked_utc": checked_at.isoformat(),
+        "checked_utc": (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat(),
         "market_status": {
             "phase": mkt["phase"],
             "is_trading_day": mkt["is_trading_day"],

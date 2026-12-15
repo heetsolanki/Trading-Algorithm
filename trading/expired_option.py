@@ -7,7 +7,7 @@ from datetime import date, datetime, time, timezone
 from decimal import Decimal
 from pathlib import Path
 
-from .archive import _write, digest
+from .archive import _write, digest, publish_directory
 from .calendar import Session, assess_minutes
 from .history import IST, HistoryError, _price, _unique_keys, decode_intraday_rows, decode_minute_rows, fetch_sdk_history
 
@@ -170,7 +170,7 @@ def probe(root: Path, symbol=SYMBOL, session=SESSION, resolution="1"):
     manifest = json.dumps(receipt, sort_keys=True, indent=2).encode()
     capture_id = digest(manifest)
     _write(stage / "manifest.json", manifest)
-    stage.rename(root / capture_id)
+    publish_directory(stage, root / capture_id, delays=(0.05, 0.1, 0.2, 0.5))
     return read_verified_probe(root, capture_id, symbol, session, resolution)[0]
 
 

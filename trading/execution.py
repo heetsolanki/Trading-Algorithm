@@ -360,6 +360,9 @@ class PaperExecutionManager:
             if pos.status == "OPEN" and (not confirmed_long or open_orders):
                 self.uncertain = True
                 raise MegaBullExecutionError("Tracked position disagrees with broker")
+            if pos.status == "EXIT_UNCERTAIN":
+                self.uncertain = True
+                raise MegaBullExecutionError("Uncertain exit order state requires operator reconciliation")
             if pos.status in ("PENDING_ENTRY", "PENDING_EXIT"):
                 tracked_id = pos.entry_order_id if pos.status == "PENDING_ENTRY" else pos.exit_order_id
                 order = exec_by_id.get(tracked_id) or open_by_id.get(tracked_id)
@@ -555,7 +558,7 @@ class PaperExecutionManager:
             planned_loss_inr=Decimal(sel["planned_loss_inr"]),
             entry_costs_inr=entry_chg,
             opened_at_utc=now.isoformat(),
-            regime=opportunity_record["market_conditions"].get(f"{sel['underlying'].lower()}_regime") or "unknown",
+            regime=(opportunity_record.get("market_conditions") or {}).get(f"{sel['underlying'].lower()}_regime") or "unknown",
             status="PENDING_ENTRY",
         )
         receipt = {

@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import io
 import json
 import os
+import ssl
 from pathlib import Path
 import tempfile
 from threading import Event
@@ -19,10 +20,13 @@ from trading.dashboard import DashboardState, serve_dashboard
 from trading.execution import MegaBullClient, MegaBullExecutionError, PaperExecutionManager
 from trading.history import IST, SYMBOLS
 from trading.indicators import aggregate_bars
-from trading.live_data import FyersLiveClient, LiveDataError, RateLimiter
+from trading.live_data import FyersLiveClient, LiveDataError, RateLimiter, _FyersDataAdapter
 from trading.opportunity import score_opportunities
 from trading.runtime import TradingRuntime, session_owner
-from trading.session_evidence import load_observations
+from trading.session_evidence import load_observations, session_coverage
+from trading.shadow_research import research_tick
+from trading.validation import qualify_strategy_stage_a
+from trading.strategies import MeanReversionExhaustion
 from trading.telegram import TelegramService
 
 
@@ -184,6 +188,199 @@ class IntegrationTests(unittest.TestCase):
             self.assertFalse(self.rt.qualified_strategy_ids)
         with self.assertRaises(ValueError):
             self.rt.register_qualified_strategy(report)
+
+    def test_regular_grid_includes_open_candle_and_square_off_receipt(self):
+        self.assertIsNone(self.rt.advance_session(OPEN + timedelta(seconds=3)))
+        self.assertEqual(self.rt.state.consecutive_data_failures, 0)
+        self.assertFalse(self.rt.state.decision_log)
+        candles = {OPEN + timedelta(minutes=i) for i in range(360)}
+        full = session_coverage(OPEN.date(), candles)
+        self.assertTrue(full["complete"])
+        self.assertEqual(full["expected_minutes"], 360)
+        candles.difference_update([OPEN, OPEN + timedelta(minutes=359)])
+        candles.add(OPEN + timedelta(minutes=360))
+        missing = session_coverage(OPEN.date(), candles)
+        self.assertFalse(missing["complete"])
+        self.assertEqual(missing["missing_receipt_minutes_ist"], [["09:16", "09:16"], ["15:15", "15:15"]])
+
+    def test_fyers_data_adapter_verifies_host_and_certificate(self):
+        adapter = _FyersDataAdapter()
+        self.addCleanup(adapter.close)
+        context = adapter.poolmanager.connection_pool_kw["ssl_context"]
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+
+    def test_follow_up_depth_is_exit_only_after_atm_moves(self):
+        symbol = "NSE:NIFTYOLDCE"
+        rt = self.rt
+        rt.contracts[symbol] = dict(strike=10, expiry="2026-03-10", fy_token="999", master_sha256="fixture", lot_size=1)
+        study = dict(symbol=symbol, last_minute=NOW.replace(second=0).isoformat(), fy_token="999",
+                     master_sha256="fixture", units=1, ask="0.5", stop="0.4", target="1")
+        rt._research_pending["test"] = study
+        later = NOW + timedelta(minutes=1)
+        with patch("trading.live_data.datetime", wraps=datetime) as clock:
+            clock.now.return_value = later
+            chains = {name: self.client.executable_chain(name, 11) for name in SYMBOLS}
+            for chain in chains.values():
+                for q in chain["contracts"]:
+                    q.update(master_sha256="fixture", lot_size=1, expiry="2026-03-10")
+            rt._follow_research_depth(chains, later)
+            self.assertEqual(chains["NIFTY"]["exit_marks"][0]["symbol"], symbol)
+            self.assertNotIn(symbol, [q["symbol"] for q in chains["NIFTY"]["contracts"]])
+            outcome, = research_tick(later, {}, [], chains, rt._research_pending)["outcomes"]
+            self.assertEqual(outcome["outcome"], "target")
+            self.assertEqual(outcome["exit_bid"], "1")
+
+    def test_minute_boundary_records_only_a_fresh_retry(self):
+        rt = self.rt
+        initial = NOW.replace(second=58).astimezone(timezone.utc)
+        later = initial + timedelta(seconds=6)
+        with (patch("trading.runtime.datetime", wraps=datetime) as runtime_clock,
+              patch("trading.live_data.datetime", wraps=datetime) as data_clock):
+            runtime_clock.now.side_effect = [initial, initial, later, later, later]
+            data_clock.now.return_value = initial
+            tick = rt.poll_live_tick()
+            self.assertIn("live_evidence_missing_or_stale", tick["blockers"])
+            self.assertIsNone(rt.last_poll_minute)
+            self.assertEqual(list(self.client.snapshot_dir.glob("paired_*")), [])
+            self.feed.rows.append([int(OPEN.timestamp()) + 93 * 60, 10, 12, 9, 11, 0])
+            runtime_clock.now.side_effect = None
+            runtime_clock.now.return_value = data_clock.now.return_value = later
+            rt.poll_live_tick()
+            pair, = self.client.snapshot_dir.glob("paired_*")
+            payload = json.loads(pair.read_bytes())["payload"]
+            self.assertEqual(datetime.fromisoformat(payload["as_of"]), later)
+            self.assertEqual(payload["candles"]["NIFTY"][0], int(later.replace(second=0).timestamp()) - 60)
+
+    def test_transient_failure_retries_once_and_keeps_both_attempts(self):
+        original = self.feed.history
+        self.feed.history = Mock(side_effect=[{"s": "error", "code": -99}, original({}), original({})])
+        with patch("trading.live_data.datetime", wraps=datetime) as clock:
+            clock.now.return_value = NOW
+            failed = self.rt.advance_session(NOW)
+            self.assertIn("code=-99", failed["observation_attempt"]["failure"])
+            retry = NOW + timedelta(seconds=5)
+            clock.now.return_value = retry
+            self.assertIsNone(self.rt.advance_session(retry)["observation_attempt"]["failure"])
+            self.assertIsNone(self.rt.advance_session(retry + timedelta(seconds=1)))
+            self.assertEqual(len(self.rt.state.decision_log), 2)
+            self.assertEqual(len(list(self.client.snapshot_dir.glob("paired_*.json"))), 1)
+            self.feed.history.side_effect = None
+            self.feed.history.return_value = {"s": "error", "code": -99}
+            for i in range(3):
+                self.rt.advance_session(retry + timedelta(minutes=1, seconds=i))
+            self.assertEqual(len(self.rt.state.decision_log), 4)
+
+    def test_dashboard_automatically_reassesses_at_square_off(self):
+        from threading import current_thread
+        from concurrent.futures import ThreadPoolExecutor
+
+        day = OPEN.date().isoformat()
+        minutes = iter([NOW, NOW + timedelta(minutes=1), OPEN.replace(hour=15, minute=15),
+                        OPEN.replace(hour=15, minute=16)])
+        calls = []
+        def advance(rt):
+            rt.state.active_session = day
+            rt.last_poll_minute = next(minutes).astimezone(timezone.utc)
+        def assess(rt, strategies, *, changed_only):
+            calls.append((rt.last_poll_minute.astimezone(IST).strftime("%H:%M"), changed_only, current_thread().name))
+        workers = []
+        def worker(**options):
+            executor = ThreadPoolExecutor(**options)
+            if options["thread_name_prefix"] == "stage-a-assessment":
+                workers.append(executor)
+            return executor
+        def finish_cycle(delay):
+            workers[0].submit(lambda: None).result(timeout=2)
+        with (patch.dict(os.environ, PGDATABASE="fixture", MEGABULL_API_KEY="", TELEGRAM_ENABLED="false"),
+              patch("trading.dashboard.ThreadPoolExecutor", side_effect=worker),
+              patch("trading.dashboard.time.sleep", side_effect=finish_cycle),
+              patch.object(TradingRuntime, "advance_session", autospec=True, side_effect=advance),
+              patch.object(TradingRuntime, "load_qualifications"),
+              patch.object(TradingRuntime, "qualify", autospec=True, side_effect=assess),
+              patch.object(DashboardState, "refresh_connectivity"),
+              patch.object(TelegramService, "start", return_value=False)):
+            serve_dashboard(var_root=self.root, port=0, open_browser=False, ticks=4)
+        self.assertEqual([(minute, changed) for minute, changed, _ in calls], [("10:47", True), ("15:15", True)])
+        self.assertTrue(all(thread.startswith("stage-a-assessment") for _, _, thread in calls))
+
+    def test_research_selections_are_independent_of_paper_authorization(self):
+        rt = self.rt
+        rt.state.mode = "paper"
+        rt.exec_mgr = PaperExecutionManager(Mock())
+        rt.contracts = {"NSE:" + name + "TEST" + side: dict(strike=11, expiry="2026-03-10", lot_size=1,
+                        fy_token="999", master_sha256="fixture") for name in SYMBOLS for side in ("CE", "PE")}
+        symbol = "NSE:NIFTYTESTCE"
+        candidate = dict(selected_opportunity=dict(option_symbol=symbol, entry_ask="1.05", stop_bid="0.80",
+                                                   target_bid="2", lots=1, lot_size=1),
+                         signals_considered=[{"side": "CE"}], blockers=[], rejected_alternatives=[])
+        with (patch("trading.live_data.datetime", wraps=datetime) as clock,
+              patch("trading.shadow_research.score_opportunities", return_value=candidate) as score):
+            clock.now.return_value = NOW
+            tick = rt.poll_live_tick(NOW)
+            self.assertEqual(score.call_count, len(rt.strategies))
+            self.assertIn("no_stage_a_eligible_strategies", tick["blockers"])
+            self.assertIsNone(tick["execution"])
+            self.assertEqual(tick["research"]["strategies"][0]["selected"]["option_symbol"], symbol)
+            later = NOW + timedelta(minutes=1)
+            for chain in rt.latest_option_chains.values():
+                for q in chain["contracts"]:
+                    q.update(observed_at_utc=later.isoformat(), bid=2.1, ask=2.2)
+            result = research_tick(later, rt.latest_intel, [], rt.latest_option_chains, rt._research_pending)
+            self.assertEqual(len(result["outcomes"]), len(rt.strategies))
+            self.assertTrue(all(o["outcome"] == "target" and o["gross_change_inr"] == "1.05" for o in result["outcomes"]))
+            rt.exec_mgr.client.place_order.assert_not_called()
+
+    def test_empty_simulation_and_reassessment_freeze(self):
+        strategy = MeanReversionExhaustion()
+        report = qualify_strategy_stage_a(strategy, [], [])
+        self.assertFalse(report["checks"]["drawdown_limit"])
+        self.assertFalse(report["checks"]["parameter_sensitivity"])
+        self.assertEqual(report["sensitivity"]["status"], "INSUFFICIENT DATA")
+        self.assertEqual([v["parameters"]["rsi_oversold"] for v in report["sensitivity"]["variants"]], [28, 26, 30])
+        self.assertEqual(strategy.rsi_oversold, 28)
+        rt = self.rt
+        rt.use_db = True
+        observations = ([], [], {}, {"sha256": "new"}, {"sessions": []})
+        new = dict(assessment_version=2, evidence=observations[3], coverage=observations[4],
+                   stage_a_eligible=False, walk_forward={})
+        key = (strategy.strategy_id, strategy.version)
+        rows = {}
+        with (patch.object(rt, "_registry_rows", return_value=rows),
+              patch.object(rt, "_persist_strategy_qualification"),
+              patch("trading.runtime.load_observations", return_value=observations),
+              patch("trading.runtime.assess", return_value=new) as assessor):
+            self.assertTrue(rt.qualify([strategy], changed_only=True))
+            rows[key] = ("candidate", {}, None, new)
+            self.assertFalse(rt.qualify([strategy], changed_only=True))
+            rows[key] = ("candidate", {}, None, {"holdout_reserved": True})
+            self.assertFalse(rt.qualify([strategy], changed_only=True))
+            rows[key] = ("candidate", {}, None, {"walk_forward": {"holdout_sessions": ["sealed"]}})
+            rt.qualify([strategy], changed_only=True)
+            assessor.assert_called_once()
+
+    def test_outage_persists_across_restart_and_reconciles_to_eod(self):
+        rt = self.rt
+        rt.state.mode = "paper"
+        rt.state.active_session = OPEN.date().isoformat()
+        t = OPEN.replace(hour=14, minute=50, second=21)
+        def sample(when, ok):
+            return {"checked_utc": when.isoformat(), "megabull": {"status": "connected" if ok else "unreachable",
+                                                                 "connected": ok}}
+        rt.record_connectivity(sample(t - timedelta(minutes=1), True))
+        rt.record_connectivity(sample(t, False))
+        self.assertEqual(rt.record_connectivity(sample(t + timedelta(seconds=8), False)), [])
+        reboot = TradingRuntime(mode="paper", var_root=self.root, use_db=False)
+        reboot.detect_uncertain_restart()
+        recovery = sample(t + timedelta(seconds=45), True)
+        event, = reboot.record_connectivity(recovery)
+        self.assertEqual(event["downtime_seconds"], 45)
+        self.assertFalse(reboot.record_connectivity(recovery))
+        out = reboot.run_post_market(OPEN.replace(hour=15, minute=30), create_backup=False)
+        self.assertEqual(out["operational_performance"]["recorded_downtime_seconds"], 45)
+        self.assertEqual(out["operational_performance"]["connection_failures"], 1)
+        self.assertEqual(out["provider_operations"]["provider_entry_block_seconds"], 45)
+        self.assertFalse(out["provider_operations"]["open_outages"])
 
     def test_receipt_alignment_and_incomplete_session_exclusion(self):
         spec = {"strike": 11, "fy_token": "999", "lot_size": 1, "expiry": "2026-03-10",
@@ -426,3 +623,107 @@ class IntegrationTests(unittest.TestCase):
         self.assertTrue(any(error in message for message in ov["warnings"]))
         self.assertFalse(ov["paper_ready"])
         broker.place_order.assert_not_called()
+
+    def test_executable_chain_samples_affordable_otm_and_multi_exit_tracking(self):
+        class RichChainSDK:
+            def optionchain(self, data=None):
+                name = next(n for n, s in SYMBOLS.items() if s == data["symbol"])
+                if name == "NIFTY":
+                    rows = [
+                        {"symbol": "NSE:NIFTY2631024000CE", "option_type": "CE", "strike_price": 24000, "bid": 100.0, "ask": 100.5, "fyToken": "101"},
+                        {"symbol": "NSE:NIFTY2631024200CE", "option_type": "CE", "strike_price": 24200, "bid": 23.0, "ask": 23.2, "fyToken": "102"},
+                        {"symbol": "NSE:NIFTY2631024000PE", "option_type": "PE", "strike_price": 24000, "bid": 110.0, "ask": 110.5, "fyToken": "103"},
+                        {"symbol": "NSE:NIFTY2631023800PE", "option_type": "PE", "strike_price": 23800, "bid": 21.0, "ask": 21.2, "fyToken": "104"},
+                    ]
+                else:
+                    rows = [
+                        {"symbol": "NSE:BANKNIFTY26MAR52000CE", "option_type": "CE", "strike_price": 52000, "bid": 400.0, "ask": 402.0, "fyToken": "201"},
+                        {"symbol": "NSE:BANKNIFTY26MAR52000PE", "option_type": "PE", "strike_price": 52000, "bid": 420.0, "ask": 422.0, "fyToken": "202"},
+                    ]
+                return {"s": "ok", "data": {"optionsChain": rows}}
+
+            def depth(self, data=None):
+                sym = data["symbol"]
+                px = 23.2 if "24200CE" in sym else 21.2 if "23800PE" in sym else 100.5
+                return {"s": "ok", "d": {sym: {"bids": [{"price": px - 0.2, "volume": 130}], "ask": [{"price": px, "volume": 130}]}}}
+
+        client = FyersLiveClient(sdk_client=RichChainSDK(), rate_limiter=RateLimiter(per_second=100))
+        with patch("trading.live_data.datetime", wraps=datetime) as clock:
+            clock.now.return_value = NOW.astimezone(timezone.utc)
+            n_chain = client.executable_chain("NIFTY", 24000.0)
+        syms = {c["symbol"] for c in n_chain["contracts"]}
+        self.assertEqual(syms, {"NSE:NIFTY2631024000CE", "NSE:NIFTY2631024200CE", "NSE:NIFTY2631024000PE", "NSE:NIFTY2631023800PE"})
+
+        # Verify _follow_research_depth tracks multiple unique pending strikes up to 2 exit marks.
+        rt = TradingRuntime(var_root=self.root, fyers_client=client, use_db=False)
+        for s_sym in ("NSE:NIFTY2631024500CE", "NSE:BANKNIFTY26MAR53000PE"):
+            rt.contracts[s_sym] = dict(strike=24500, expiry="2026-03-10", fy_token="999", master_sha256="fix", lot_size=65)
+        rt._research_pending = {
+            "s1": dict(symbol="NSE:NIFTY2631024500CE", last_minute=NOW.replace(second=0).isoformat(), fy_token="999", master_sha256="fix"),
+            "s2": dict(symbol="NSE:BANKNIFTY26MAR53000PE", last_minute=NOW.replace(second=0).isoformat(), fy_token="999", master_sha256="fix"),
+        }
+        later = NOW + timedelta(minutes=1)
+        chains = {"NIFTY": {"contracts": []}, "BANKNIFTY": {"contracts": []}}
+        with patch("trading.live_data.datetime", wraps=datetime) as clock:
+            clock.now.return_value = later.astimezone(timezone.utc)
+            rt._follow_research_depth(chains, later)
+        self.assertEqual(len(chains["NIFTY"].get("exit_marks", [])), 1)
+        self.assertEqual(len(chains["BANKNIFTY"].get("exit_marks", [])), 1)
+
+    def test_backtester_underlying_fallback_and_exit_uncertain_reconcile(self):
+        from trading.backtester import run_backtest
+        from trading.indicators import Bar
+        from trading.strategies import StrategySignal
+
+        bars_n, bars_b = [], []
+        for i in range(40):
+            s = OPEN + timedelta(minutes=i)
+            a = s + timedelta(minutes=1)
+            bars_n.append(Bar(s, a, 24000, 24010, 23995, 24005, 0))
+            bars_b.append(Bar(s, a, 52000, 52010, 51995, 52005, 0))
+
+        class DualSignalStrategy:
+            strategy_id = "dual_test"
+            version = "1.0.0"
+            description = "fixture"
+            parameters = {}
+
+            def evaluate(self, intel, underlying):
+                ts = datetime.fromisoformat(intel["as_of_utc"])
+                if ts == bars_n[35].available_at_utc:
+                    return StrategySignal("dual_test", "1.0.0", underlying, SYMBOLS[underlying], "CE",
+                                          0.9 if underlying == "BANKNIFTY" else 0.7, 0.003, 0.25, 2.5, "trending_up", "fix", {})
+                return None
+
+        t_entry = bars_n[35].available_at_utc
+        t_exit = bars_n[36].available_at_utc
+        opt_series = {
+            # Higher-confidence BANKNIFTY exceeds INR 500 risk limit; NIFTY fits cleanly!
+            "NSE:BANKNIFTY2631052000CE": {
+                t_entry: {"strike": 52000, "bid": 400.0, "ask": 401.0, "bid_qty": 100, "ask_qty": 100, "lot_size": 30},
+                t_exit: {"strike": 52000, "bid": 400.0, "ask": 401.0, "bid_qty": 100, "ask_qty": 100, "lot_size": 30},
+            },
+            # Wide-spread NIFTY contract must be ignored before affordable liquid contract.
+            "NSE:NIFTY2631024000CE": {
+                t_entry: {"strike": 24000, "bid": 20.0, "ask": 24.0, "bid_qty": 130, "ask_qty": 130, "lot_size": 65},
+                t_exit: {"strike": 24000, "bid": 20.0, "ask": 24.0, "bid_qty": 130, "ask_qty": 130, "lot_size": 65},
+            },
+            "NSE:NIFTY2631024100CE": {
+                t_entry: {"strike": 24100, "bid": 25.0, "ask": 25.2, "bid_qty": 130, "ask_qty": 130, "lot_size": 65},
+                t_exit: {"strike": 24100, "bid": 45.0, "ask": 45.2, "bid_qty": 130, "ask_qty": 130, "lot_size": 65},
+            },
+        }
+        bt = run_backtest(DualSignalStrategy(), bars_n, bars_b, option_series=opt_series)
+        self.assertEqual(bt["trade_count"], 1)
+        self.assertEqual(bt["trades"][0]["option_symbol"], "NSE:NIFTY2631024100CE")
+        self.assertEqual(bt["trades"][0]["exit_reason"], "target")
+
+        # EXIT_UNCERTAIN must fail reconciliation cleanly rather than reporting reconciled=True.
+        broker = Mock()
+        broker.get_orders.return_value = {"open": [], "executed": []}
+        broker.get_positions.return_value = [{"instrumentToken": "123", "duration": "MIS", "qty": 65}]
+        mgr = PaperExecutionManager(broker)
+        mgr.active_position = Mock(status="EXIT_UNCERTAIN", option_symbol="NSE:NIFTY2631024100CE", units=65, instrument_token="123")
+        with self.assertRaises(MegaBullExecutionError):
+            mgr.reconcile(NOW)
+        self.assertTrue(mgr.uncertain)

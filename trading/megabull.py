@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
-from .archive import _write, digest
+from .archive import _write, digest, publish_directory
 from .history import _unique_keys
 
 
@@ -97,7 +97,7 @@ def capture_reads(root: Path):
     manifest = json.dumps(dict(format_version=1, host=HOST, reads=records), sort_keys=True, indent=2).encode()
     receipt = digest(manifest)
     _write(stage / "manifest.json", manifest)
-    stage.rename(root / receipt)
+    publish_directory(stage, root / receipt, delays=(0.05, 0.1, 0.2, 0.5))
     return verify_reads(root, receipt)
 
 

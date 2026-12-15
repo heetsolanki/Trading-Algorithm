@@ -16,7 +16,7 @@ from .backtester import precompute_intel_timeline, run_backtest
 from .history import IST
 from .indicators import Bar
 from .policy import APPROVED_POLICY
-from .strategies import MtfMomentumBreakout, Strategy, VolatilityExpansionBreakout
+from .strategies import CrossIndexDivergence, MeanReversionExhaustion, MtfMomentumBreakout, Strategy, VolatilityExpansionBreakout
 
 
 @dataclass(frozen=True)
@@ -67,6 +67,8 @@ def walk_forward_validate(
     allow_bsm_proxy: bool = False,
     holdout_fraction: float = 0.25,
     minimum_oos: int = 0,
+    before_holdout=None,
+    development_ready: bool = True,
 ) -> dict:
     """Perform chronological expanding walk-forward validation + strict untouched holdout split."""
     n_days = _split_sessions(nifty_1m)
@@ -111,14 +113,18 @@ def walk_forward_validate(
         })
         oos_trades.extend(bt.get("trades", []))
 
-    if len(oos_trades) < minimum_oos:
+    if len(oos_trades) < minimum_oos or not development_ready or any(f["missing_marks"] for f in folds):
         return {
-            "status": "INSUFFICIENT DATA", "reason": "collect_more_out_of_sample_trades_before_holdout",
+            "status": "INSUFFICIENT DATA",
+            "reason": ("collect_more_out_of_sample_trades_before_holdout" if len(oos_trades) < minimum_oos
+                       else "incomplete_development_evidence_before_holdout"),
             "folds": folds, "dev_sessions": dev_days, "oos_trade_count": len(oos_trades),
             "holdout": None,
         }
     holdout_n = [b for d in holdout_days for b in n_days[d]]
     holdout_b = [b for d in holdout_days for b in b_days[d]]
+    if before_holdout is not None:
+        before_holdout(holdout_days)
     holdout_bt = run_backtest(
         strategy,
         holdout_n,
@@ -158,13 +164,20 @@ def parameter_sensitivity_check(
     intel_by_ts: dict | None = None,
 ) -> dict:
     """Check whether nearby parameter perturbations remain stable rather than collapsing."""
-    variants: list[Strategy] = [strategy]
+    perturbations = []
     if isinstance(strategy, MtfMomentumBreakout):
-        variants.append(MtfMomentumBreakout(version="sens-low", min_score=max(0.15, strategy.min_score - 0.06)))
-        variants.append(MtfMomentumBreakout(version="sens-high", min_score=min(0.60, strategy.min_score + 0.06)))
+        perturbations = [dict(min_score=max(0.15, strategy.min_score - 0.06)),
+                         dict(min_score=min(0.60, strategy.min_score + 0.06))]
     elif isinstance(strategy, VolatilityExpansionBreakout):
-        variants.append(VolatilityExpansionBreakout(version="sens-low", min_rv_ratio=max(1.05, strategy.min_rv_ratio - 0.15)))
-        variants.append(VolatilityExpansionBreakout(version="sens-high", min_rv_ratio=strategy.min_rv_ratio + 0.15))
+        perturbations = [dict(min_rv_ratio=max(1.05, strategy.min_rv_ratio - 0.15)),
+                         dict(min_rv_ratio=strategy.min_rv_ratio + 0.15)]
+    elif isinstance(strategy, MeanReversionExhaustion):
+        perturbations = [dict(rsi_oversold=strategy.rsi_oversold + delta, rsi_overbought=strategy.rsi_overbought - delta)
+                         for delta in (-2, 2)]
+    elif isinstance(strategy, CrossIndexDivergence):
+        perturbations = [dict(min_corr=strategy.min_corr + delta) for delta in (-0.05, 0.05)]
+    variants = [strategy] + [type(strategy)(version=version, **(strategy.parameters | changes))
+                             for version, changes in zip(("sens-low", "sens-high"), perturbations)]
 
     scores = []
     cache = intel_by_ts if intel_by_ts is not None else precompute_intel_timeline(nifty_1m, banknifty_1m)
@@ -185,11 +198,17 @@ def parameter_sensitivity_check(
             "net_pnl_inr": bt.get("metrics", {}).get("net_pnl_inr", "0.00"),
             "profit_factor": bt.get("metrics", {}).get("profit_factor", 0.0),
         })
-    non_negative = sum(1 for s in scores if Decimal(str(s["net_pnl_inr"])) >= 0)
+    majority = len(scores) // 2 + 1
+    observed = [s for s in scores if s["trade_count"] and not s["missing_marks"]]
+    evaluated = len(scores) > 1 and scores[0] in observed and len(observed) >= majority
+    non_negative = sum(1 for s in observed if Decimal(str(s["net_pnl_inr"])) >= 0)
+    stable = evaluated and non_negative >= majority
     return {
         "variant_count": len(scores),
+        "evaluated_variants": len(observed),
         "non_negative_variants": non_negative,
-        "stable": len(scores) > 0 and non_negative >= max(1, len(scores) // 2 + 1),
+        "status": ("PASSED" if stable else "FAILED") if evaluated else "INSUFFICIENT DATA",
+        "stable": stable,
         "variants": scores,
     }
 
@@ -203,6 +222,7 @@ def qualify_strategy_stage_a(
     allow_bsm_proxy: bool = False,
     trials_tested: int = 1,
     criteria: QualificationCriteria = DEFAULT_CRITERIA,
+    before_holdout=None,
 ) -> dict:
     """Evaluate Stage A (Paper-Entry Eligible) with strict anti-overfitting & data-fidelity gates."""
     # Keep holdout sessions out of development metrics and parameter perturbations.
@@ -219,14 +239,6 @@ def qualify_strategy_stage_a(
         allow_bsm_proxy=allow_bsm_proxy,
         intel_by_ts=cache,
     )
-    wf = walk_forward_validate(
-        strategy,
-        nifty_1m,
-        banknifty_1m,
-        option_series=option_series,
-        allow_bsm_proxy=allow_bsm_proxy,
-        minimum_oos=criteria.min_oos_trades_stage_a,
-    )
     sens = parameter_sensitivity_check(
         strategy,
         n_dev,
@@ -234,6 +246,17 @@ def qualify_strategy_stage_a(
         option_series=option_series,
         allow_bsm_proxy=allow_bsm_proxy,
         intel_by_ts=cache,
+    )
+    wf = walk_forward_validate(
+        strategy,
+        nifty_1m,
+        banknifty_1m,
+        option_series=option_series,
+        allow_bsm_proxy=allow_bsm_proxy,
+        minimum_oos=criteria.min_oos_trades_stage_a,
+        before_holdout=before_holdout,
+        development_ready=(len(dev) > criteria.min_walk_forward_folds and not bt.get("missing_option_marks")
+                           and sens["status"] != "INSUFFICIENT DATA" and bool(option_series)),
     )
 
     # Multiple-testing adjustment: inflate required t-statistic as sqrt(2 * ln(max(trials, 1))).
@@ -264,7 +287,8 @@ def qualify_strategy_stage_a(
     bt_metrics = bt.get("metrics", {})
     pf_ok = float(bt_metrics.get("profit_factor", 0.0)) >= criteria.min_profit_factor
     dd_ok = (
-        not bt_metrics.get("drawdown_breached", False)
+        bt["trade_count"] > 0 and not bt.get("missing_option_marks") and "max_drawdown_inr" in bt_metrics
+        and not bt_metrics.get("drawdown_breached", False)
         and float(bt_metrics.get("max_drawdown_inr", 0.0)) < criteria.max_drawdown_inr
     )
     sens_ok = sens["stable"]
@@ -281,8 +305,22 @@ def qualify_strategy_stage_a(
         "drawdown_limit": dd_ok,
         "parameter_sensitivity": sens_ok,
     }
+    evidence_available = {
+        "observed_option_data": bool(option_series),
+        "walk_forward_folds": len(wf["folds"]) >= criteria.min_walk_forward_folds,
+        "oos_sample_size": oos_trades_ok,
+        "oos_expectancy": oos_trades_ok,
+        "multiple_testing_t_stat": oos_trades_ok,
+        "walk_forward_consistency": wf_ok,
+        "untouched_holdout": bool(holdout_metrics.get("trade_count")) and not wf["holdout"]["missing_marks"],
+        "profit_factor": bool(bt["trade_count"]) and not bt.get("missing_option_marks"),
+        "drawdown_limit": bool(bt["trade_count"]) and not bt.get("missing_option_marks"),
+        "parameter_sensitivity": sens["status"] != "INSUFFICIENT DATA",
+    }
+    check_status = {k: ("PASSED" if passed else "FAILED") if evidence_available[k] else "INSUFFICIENT DATA"
+                    for k, passed in checks.items()}
 
-    if not has_observed_options or not wf_ok or not oos_trades_ok:
+    if not has_observed_options or not wf_ok or "INSUFFICIENT DATA" in check_status.values():
         status = "INSUFFICIENT DATA"
         lifecycle = "candidate"
     elif all(checks.values()):
@@ -303,6 +341,11 @@ def qualify_strategy_stage_a(
         "trials_tested": trials,
         "adjusted_t_threshold": round(adjusted_t_threshold, 4),
         "checks": checks,
+        "check_status": check_status,
+        "validation_failures": [k for k, value in check_status.items() if value == "FAILED"],
+        "insufficient_checks": [k for k, value in check_status.items() if value == "INSUFFICIENT DATA"],
+        "drawdown_status": ("PASSED" if dd_ok else "FAILED") if bt["trade_count"] and not bt.get("missing_option_marks")
+                           else "INSUFFICIENT DATA",
         "failed_checks": [name for name, passed in checks.items() if not passed],
         "data_fidelity": bt.get("data_fidelity"),
         "backtest_metrics": bt_metrics,

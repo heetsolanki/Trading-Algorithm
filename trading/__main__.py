@@ -153,6 +153,7 @@ def main(argv=None):
     qual_cmd = commands.add_parser("qualify-strategy", help="Run Stage A qualification checks on a strategy")
     qual_cmd.add_argument("strategy_id")
     qual_cmd.add_argument("--allow-bsm-proxy", action="store_true")
+    commands.add_parser("replay-paired-research", help="Replay verified incomplete sessions for descriptive signal research")
     intel_cmd = commands.add_parser("market-intelligence", help="Compute multi-timeframe Market Intelligence on archived sessions")
     intel_cmd.add_argument("--as-of", required=True, type=datetime.fromisoformat)
     bk_sys = commands.add_parser("backup-system", help="Back up market archives and PostgreSQL audit state")
@@ -161,6 +162,7 @@ def main(argv=None):
     rs_sys.add_argument("backup", type=Path)
     rs_sys.add_argument("backup_sha256")
     rs_sys.add_argument("destination", type=Path)
+    rs_sys.add_argument("--restore-db", action="store_true", help="Also restore PostgreSQL audit tables into PGDATABASE")
     run_cmd = commands.add_parser("run-session", help="Run an autonomous shadow or paper session replay/check")
     run_cmd.add_argument("--mode", choices=("shadow", "paper"), default="shadow")
     run_cmd.add_argument("--day", type=date.fromisoformat, help="Optional archived session date to replay in shadow mode")
@@ -349,6 +351,11 @@ def main(argv=None):
             from .dashboard import serve_dashboard
             serve_dashboard(host=args.host, port=args.port, open_browser=not args.no_browser, archive_root=args.archive)
             return 0
+        elif args.command == "replay-paired-research":
+            from .config import PROJECT_ROOT
+            from .shadow_research import replay_partial_sessions
+            from .strategies import default_strategies
+            result = replay_partial_sessions(PROJECT_ROOT / "var" / "live", default_strategies())
         elif args.command == "qualify-strategy":
             from .runtime import TradingRuntime, session_owner
             from .config import PROJECT_ROOT
@@ -400,7 +407,10 @@ def main(argv=None):
             result = backup_full_system(Path("var"), args.destination, db_conn_factory=factory)
         elif args.command == "restore-system":
             from .backup import verify_and_restore_backup
-            result = verify_and_restore_backup(args.backup, args.backup_sha256, args.destination)
+            from . import catalog
+            import os
+            factory = catalog.database if (args.restore_db and os.environ.get("PGDATABASE")) else None
+            result = verify_and_restore_backup(args.backup, args.backup_sha256, args.destination, db_conn_factory=factory)
         elif args.command == "telegram-setup":
             from .telegram import discover_telegram_ids
             result = discover_telegram_ids(timeout_seconds=args.timeout)

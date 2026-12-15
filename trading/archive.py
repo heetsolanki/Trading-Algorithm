@@ -51,7 +51,7 @@ def publish_projection(folder: Path, filename: str, expected: pa.Table):
             _write(stage / filename, contents)
             _write(stage / "sha256.txt", digest(contents).encode("ascii"))
             try:
-                stage.rename(folder)
+                publish_directory(stage, folder, delays=())
             except OSError:
                 if not folder.is_dir():
                     raise
@@ -67,9 +67,9 @@ def publish_projection(folder: Path, filename: str, expected: pa.Table):
     return dict(parquet_sha256=parquet_hash, path=str(path), rows=stored.num_rows, raw_parquet_match=True)
 
 
-def _publish_index_capture(stage, destination):
-    # Windows can briefly deny a directory rename after all capture files have closed.
-    for delay in (0.05, 0.1, 0.2):
+def publish_directory(stage: Path, destination: Path, *, delays=(0.05, 0.1, 0.2)) -> None:
+    """Publish an atomic staged directory, retrying transient Windows AV/indexer handle locks."""
+    for delay in delays:
         try:
             stage.rename(destination)
             return
@@ -78,6 +78,11 @@ def _publish_index_capture(stage, destination):
                 raise
             time.sleep(delay)
     stage.rename(destination)
+
+
+def _publish_index_capture(stage, destination):
+    # Windows can briefly deny a directory rename after all capture files have closed.
+    publish_directory(stage, destination, delays=(0.05, 0.1, 0.2))
 
 
 def save_capture(root: Path, query: HistoryRequest, body: bytes) -> dict:

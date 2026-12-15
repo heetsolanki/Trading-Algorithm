@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import build_opener
 
-from .archive import _write, digest
+from .archive import _write, digest, publish_directory
 from .history import IST, SYMBOLS, _RejectRedirect
 
 
@@ -94,7 +94,7 @@ def fetch_contracts(root: Path):
     manifest = json.dumps(receipt, sort_keys=True, indent=2).encode()
     capture_id = digest(manifest)
     _write(stage / "manifest.json", manifest)
-    stage.rename(root / capture_id)
+    publish_directory(stage, root / capture_id, delays=(0.05, 0.1, 0.2, 0.5, 1.0))
     return dict(capture_id=capture_id, **receipt)
 
 

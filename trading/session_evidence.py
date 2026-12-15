@@ -1,7 +1,7 @@
 """Point-in-time paired FYERS observations for the existing Stage A evaluator."""
 
 from dataclasses import asdict
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import json
 from pathlib import Path
@@ -17,6 +17,7 @@ from .validation import DEFAULT_CRITERIA, qualify_strategy_stage_a
 
 
 MINUTE = timedelta(minutes=1)
+ASSESSMENT_VERSION = 2
 
 
 def validate_chains(chains, at):
@@ -24,9 +25,10 @@ def validate_chains(chains, at):
         chain = chains[name]
         if chain.get("is_proxy") or chain["underlying"] != name or not chain["contracts"]:
             raise ValueError("No observed option contracts")
-        for row in chain["contracts"]:
+        for row in chain["contracts"] + chain.get("exit_marks", []):
             stamp = datetime.fromisoformat(row.get("observed_at_utc") or chain["observed_at_utc"])
-            if not (timedelta() <= at - stamp < MINUTE and executable_quote(row, name)):
+            if not (timedelta() <= at - stamp < MINUTE and stamp.replace(second=0, microsecond=0) == at.replace(second=0, microsecond=0)
+                    and executable_quote(row, name)):
                 raise ValueError("Stale or invalid book")
 
 
@@ -36,7 +38,7 @@ def record_observation(client, bars, chains, at):
     candles = {}
     for name in SYMBOLS:
         bar = bars[name][-1]
-        if not timedelta() <= at - bar.available_at_utc < MINUTE:
+        if bar.start_utc != at.replace(second=0, microsecond=0) - MINUTE or not timedelta() <= at - bar.available_at_utc < MINUTE:
             raise ValueError("Stale candle")
         candles[name] = [int(bar.start_utc.timestamp()), bar.open, bar.high, bar.low, bar.close, bar.volume]
     if client.snapshot_dir is not None:
@@ -44,18 +46,28 @@ def record_observation(client, bars, chains, at):
                                              candles=candles, chains=chains))
 
 
-def load_observations(root: Path, sessions=None):
-    """Only complete paired sessions through mandatory square-off can enter qualification."""
-    days = {}
-    rejected = 0
+def read_paired_minutes(root: Path, sessions=None):
+    """Verify receipts once and keep the earliest valid pair for each candle minute."""
+    days = {date.fromisoformat(s): {} for s in sessions or ()}
+    # Quote-only monitoring days have zero pairs. They must still appear in the coverage inventory.
+    if sessions is None:
+        for path in root.glob("quotes_*.json"):
+            try:
+                raw = path.read_bytes()
+                obj = json.loads(raw)
+                if obj["endpoint"] == "quotes" and path.name == f"quotes_{digest(raw)[:16]}.json":
+                    day = datetime.fromisoformat(obj["received_utc"]).astimezone(IST).date()
+                    days.setdefault(day, {})
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+    rejected = {}
     master_key, master, earliest_verified = None, {}, None
     for path in sorted(root.glob("paired_*.json"), key=lambda p: (p.stat().st_mtime_ns, p.name)):
+        day = None
         try:
             raw = path.read_bytes()
             key = digest(raw)
             obj = json.loads(raw)
-            if path.name != f"paired_{key[:16]}.json" or obj["endpoint"] != "paired":
-                raise ValueError("Invalid snapshot digest")
             data = obj["payload"]
             ts = datetime.fromisoformat(data["as_of"])
             if ts.utcoffset() is None:
@@ -65,6 +77,9 @@ def load_observations(root: Path, sessions=None):
             day = ts.astimezone(IST).date()
             if sessions is not None and day.isoformat() not in sessions:
                 continue
+            days.setdefault(day, {})
+            if path.name != f"paired_{key[:16]}.json" or obj["endpoint"] != "paired":
+                raise ValueError("Invalid snapshot digest")
             if (data["source"] != "FYERS_HISTORY_AND_BOOK" or not timedelta() <= received - ts < MINUTE
                     or received > datetime.now(timezone.utc)):
                 raise ValueError("Invalid receipt")
@@ -80,10 +95,11 @@ def load_observations(root: Path, sessions=None):
                     raise ValueError("Index minute mismatch")
                 decode_minute_rows(json.loads(json.dumps([row]), parse_float=Decimal), day)
                 bars[name] = Bar(start, ts, *row[1:])
-                contracts = data["chains"][name]["contracts"]
+                chain = data["chains"][name]
+                contracts = chain["contracts"]
                 if {c["side"] for c in contracts} != {"CE", "PE"}:
                     raise ValueError("Missing two-sided observations")
-                for c in contracts:
+                for c in contracts + chain.get("exit_marks", []):
                     capture = c["master_sha256"]
                     if master_key != (day, capture) or ts < earliest_verified:
                         master = session_contracts(root.parent / "contracts", day, capture_id=capture, as_of=ts)
@@ -93,17 +109,47 @@ def load_observations(root: Path, sessions=None):
                         raise ValueError("Contract mismatch")
                     if c["symbol"] in quotes:
                         raise ValueError("Duplicate contract")
-                    quotes[c["symbol"]] = c
+                    quotes[c["symbol"]] = {**c, "observed_at_utc": c.get("observed_at_utc") or chain["observed_at_utc"],
+                                           "exit_only": c in chain.get("exit_marks", [])}
             minutes = days.setdefault(day, {})
             if start not in minutes or ts < minutes[start][0]:
                 minutes[start] = ts, key, bars, quotes
         except (ValueError, TypeError, AttributeError, KeyError, IndexError, ArithmeticError, OSError):
-            rejected += 1
+            rejected[day] = rejected.get(day, 0) + 1
+    return days, rejected
 
+
+def session_coverage(day, minutes, rejected=0):
+    schedule = session_schedule(day)
+    start = schedule.open_dt() if schedule.is_trading_day else None
+    end = datetime.combine(day, DEFAULT_SQUARE_OFF, IST)
+    expected = (end - start) // MINUTE if start else 0
+    captured = 0
+    missing = []
+    for i in range(expected):
+        candle = start + i * MINUTE
+        if candle not in minutes:
+            receipt = candle + MINUTE
+            if missing and missing[-1][1] + MINUTE == receipt:
+                missing[-1][1] = receipt
+            else:
+                missing.append([receipt, receipt])
+        else:
+            captured += 1
+    return dict(session=day.isoformat(), expected_minutes=expected, captured_minutes=captured,
+                rejected_observations=rejected, complete=bool(expected and not missing),
+                missing_receipt_minutes_ist=[[a.strftime("%H:%M"), b.strftime("%H:%M")] for a, b in missing])
+
+
+def load_observations(root: Path, sessions=None):
+    """Only complete paired sessions through mandatory square-off can enter qualification."""
+    days, rejected = read_paired_minutes(root, sessions)
+    coverage = []
     n, b, series, hashes, complete = [], [], {}, [], []
     for day, minutes in sorted(days.items()):
-        required = (datetime.combine(day, DEFAULT_SQUARE_OFF, IST) - session_schedule(day).open_dt()) // MINUTE
-        if len(minutes) != required:
+        detail = session_coverage(day, minutes, rejected.get(day, 0))
+        coverage.append(detail)
+        if not detail["complete"]:
             continue
         complete.append(day.isoformat())
         for ts, key, bars, quotes in sorted(minutes.values()):
@@ -113,17 +159,21 @@ def load_observations(root: Path, sessions=None):
             for symbol, row in quotes.items():
                 series.setdefault(symbol, {})[ts] = row
     evidence = dict(sessions=complete, observations=len(hashes), sha256=json_digest(hashes))
-    diagnostics = dict(valid_paired_minutes=sum(map(len, days.values())), rejected_snapshots=rejected,
-                       complete_sessions=len(complete), unpaired_chain_files=len(list(root.glob("optionchain_*.json"))))
+    diagnostics = dict(valid_paired_minutes=sum(map(len, days.values())), rejected_snapshots=sum(rejected.values()),
+                       sessions=coverage, unattributed_rejections=rejected.get(None, 0),
+                       complete_sessions=len(complete))
+    if sessions is None:
+        diagnostics["raw_chain_files"] = sum(1 for _ in root.glob("optionchain_*.json"))
     return n, b, series, evidence, diagnostics
 
 
-def assess(strategy, observations):
+def assess(strategy, observations, *, before_holdout=None):
     n, b, series, evidence, diagnostics = observations
     # Account for the discovery pool including the optional ML challenger.
     report = qualify_strategy_stage_a(strategy, n, b, option_series=series or None, allow_bsm_proxy=False,
-                                      trials_tested=len(generate_candidate_pool()) + 1)
+                                      trials_tested=len(generate_candidate_pool()) + 1, before_holdout=before_holdout)
     report.pop("qualification_sha256")
+    report["assessment_version"] = ASSESSMENT_VERSION
     report["evidence"] = evidence
     report["criteria"] = asdict(DEFAULT_CRITERIA)
     if not report["stage_a_eligible"]:

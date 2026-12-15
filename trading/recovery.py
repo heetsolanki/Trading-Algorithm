@@ -6,7 +6,7 @@ import tempfile
 from pathlib import Path
 
 from . import catalog
-from .archive import digest, _write
+from .archive import digest, _write, publish_directory
 
 
 FILES = ("manifest.json", "request.json", "response.bin", "candles.parquet")
@@ -69,7 +69,7 @@ def backup_replay(root, replay_id, destination):
         stage.mkdir(mode=0o700)
         _evidence(root, record, copy_to=stage / "history", exact=False)
         _write(stage / "backup.json", metadata)
-        stage.rename(destination)
+        publish_directory(stage, destination, delays=(0.05, 0.1, 0.2, 0.5, 1.0))
     return dict(backup=str(destination), backup_sha256=digest(metadata), **record["receipt"])
 
 
@@ -105,6 +105,6 @@ def restore_replay(backup, expected_hash, destination):
             if restored != receipt:
                 raise ValueError("Restored PostgreSQL receipt disagrees with the backup")
             if not existing:
-                stage.rename(destination)
+                publish_directory(stage, destination, delays=(0.05, 0.1, 0.2, 0.5, 1.0))
     return dict(archive=str(destination), backup_sha256=expected_hash,
                 **catalog.verify_catalog_replay(destination, replay_id))

@@ -550,6 +550,32 @@ class AutonomousPlatformTests(unittest.TestCase):
                 with catalog.database() as conn:
                     saved = conn.execute("SELECT report_sha256 FROM trading_audit.daily_report").fetchone()
                     self.assertEqual(saved[0], report["report_sha256"])
+
+                # Verify isolated full PostgreSQL + archive restoration (including committed daily_report) into a fresh DB.
+                full_bk = backup_full_system(Path(tmp), Path(tmp) / "post_eod_backup", db_conn_factory=catalog.database)
+                restore_db = "trading_test_restore_" + uuid.uuid4().hex[:12]
+                with psycopg.connect(dbname=admin_db, host="127.0.0.1", autocommit=True) as admin:
+                    admin.execute(f"CREATE DATABASE {restore_db}")
+                try:
+                    os.environ["PGDATABASE"] = restore_db
+                    restored_dir = Path(tmp) / "restored_full"
+                    restore_res = verify_and_restore_backup(
+                        Path(full_bk["backup_path"]),
+                        full_bk["backup_sha256"],
+                        restored_dir,
+                        db_conn_factory=catalog.database,
+                    )
+                    self.assertTrue(restore_res["verified"])
+                    self.assertTrue(restore_res["postgres_restored"])
+                    self.assertIn("daily_report", restore_res["restored_tables"])
+                    self.assertIn("strategy_registry", restore_res["restored_tables"])
+                    with catalog.database() as conn:
+                        restored_rep = conn.execute("SELECT report_sha256 FROM trading_audit.daily_report").fetchone()
+                        self.assertEqual(restored_rep[0], report["report_sha256"])
+                finally:
+                    os.environ["PGDATABASE"] = db_name
+                    with psycopg.connect(dbname=admin_db, host="127.0.0.1", autocommit=True) as admin:
+                        admin.execute(f"DROP DATABASE IF EXISTS {restore_db} WITH (FORCE)")
         finally:
             if old_db is None:
                 os.environ.pop("PGDATABASE", None)
@@ -557,6 +583,47 @@ class AutonomousPlatformTests(unittest.TestCase):
                 os.environ["PGDATABASE"] = old_db
             with psycopg.connect(dbname=admin_db, host="127.0.0.1", autocommit=True) as admin:
                 admin.execute(f"DROP DATABASE IF EXISTS {db_name} WITH (FORCE)")
+
+    def test_backup_windows_rename_retry_and_stale_warning_clearing(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            var_dir = Path(tmp) / "var"
+            (var_dir / "history" / "dummy").mkdir(parents=True)
+            (var_dir / "history" / "dummy" / "manifest.json").write_text("{}", encoding="utf-8")
+
+            # Transient WinError 5 / 32 during directory rename succeeds on retry.
+            orig_rename = Path.rename
+            calls = []
+
+            def flaky_rename(self_path, dst):
+                calls.append(self_path)
+                if len(calls) <= 2:
+                    err = PermissionError("Access is denied")
+                    err.winerror = 5 if len(calls) == 1 else 32
+                    raise err
+                return orig_rename(self_path, dst)
+
+            with patch.object(Path, "rename", flaky_rename), patch("trading.archive.time.sleep") as sleeper:
+                bk = backup_full_system(var_dir, Path(tmp) / "bk1")
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(sleeper.call_count, 2)
+            self.assertTrue(bk["backup_sha256"])
+
+            # Stale backup failure warning clears after a succeeding backup, and final reports are preserved.
+            rt = TradingRuntime(mode="shadow", var_root=var_dir, use_db=False)
+            rt.state.errors.append("Daily backup failed. Check disk and local PostgreSQL.")
+            n_bars, b_bars = _synthetic_session_bars(date(2026, 3, 9), minutes=35)
+            rt.step_market_tick(at=n_bars[-1].available_at_utc, nifty_bar=n_bars[-1], banknifty_bar=b_bars[-1])
+            first_rep = rt.run_post_market(at=datetime(2026, 3, 9, 15, 31, tzinfo=IST), create_backup=True)
+            self.assertTrue(first_rep["backup"]["backup_sha256"])
+            self.assertFalse(any("Daily backup failed" in e for e in rt.state.errors))
+            self.assertEqual(first_rep["decisions_evaluated"], 1)
+
+            # Simulated fresh post-close restart must not overwrite existing FINAL_RECONCILED file on disk.
+            rt2 = TradingRuntime(mode="shadow", var_root=var_dir, use_db=False)
+            second_rep = rt2.run_post_market(at=datetime(2026, 3, 9, 20, 0, tzinfo=IST), create_backup=False)
+            self.assertEqual(second_rep["report_sha256"], first_rep["report_sha256"])
+            self.assertEqual(second_rep["decisions_evaluated"], 1)
 
 
 if __name__ == "__main__":

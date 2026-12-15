@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pyarrow as pa
 
-from .archive import _write, digest, publish_projection
+from .archive import _write, digest, publish_directory, publish_projection
 from .history import SDK_PATHS, SYMBOLS, _unique_keys, fetch_sdk_history
 
 
@@ -195,7 +195,7 @@ def capture_discovery(root):
     manifest = json.dumps(result, sort_keys=True, indent=2).encode()
     capture_id = digest(manifest)
     _write(stage / "manifest.json", manifest)
-    stage.rename(root / capture_id)
+    publish_directory(stage, root / capture_id, delays=(0.05, 0.1, 0.2, 0.5))
     return verify_discovery(root, capture_id)
 
 

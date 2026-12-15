@@ -9,7 +9,7 @@ import time
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -21,13 +21,15 @@ from .backup import disk_health
 from .config import PROJECT_ROOT, load_project_env
 from .discovery import discover_candidates
 from .execution import MegaBullClient, MegaBullExecutionError, PaperExecutionManager
-from .history import SYMBOLS
+from .history import IST, SYMBOLS
+from .operations import operational_summary
 from .indicators import parse_bars
 from .live_data import FyersLiveClient, check_connectivity
 from .policy import APPROVED_POLICY
 from .replay import replay_index_prices
 from .runtime import TradingRuntime, session_owner
-from .schedule import market_phase
+from .schedule import DEFAULT_SQUARE_OFF, market_phase, session_schedule
+from .session_evidence import load_observations, session_coverage
 from .telegram import TelegramConfig, TelegramService
 
 
@@ -54,6 +56,9 @@ class DashboardState:
         self.auto_clients = auto_clients
         self.last_connectivity: dict | None = None
         self.telegram: TelegramService | None = None
+        self._coverage_lock = threading.Lock()
+        self._coverage_checked = float("-inf")
+        self._coverage = []
 
     def _load_archived_bars(self) -> tuple[list, list]:
         audit = coverage(self.archive_root)
@@ -64,7 +69,6 @@ class DashboardState:
         })
         n_bars, b_bars = [], []
         from datetime import date, time
-        from .history import IST
         for d_str in complete_days:
             day = date.fromisoformat(d_str)
             cutoff = datetime.combine(day, time(15, 30), IST)
@@ -101,12 +105,15 @@ class DashboardState:
         changed = fyers.refresh_credentials() if fyers else False
         conn = check_connectivity(fyers, mb)
         with self.lock:
+            if self.last_connectivity and self.last_connectivity["checked_utc"] > conn["checked_utc"]:
+                return self.last_connectivity
             if changed or not conn.get("ready_for_" + self.runtime.state.mode):
                 self.runtime.state.pre_market_passed = False
             self.last_connectivity = conn
+            events = self.runtime.record_connectivity(conn)
         if self.telegram is not None:
             try:
-                self.telegram.observe_connectivity(conn)
+                self.telegram.observe_connectivity(conn, events)
             except Exception:
                 pass
         return conn
@@ -224,8 +231,20 @@ class DashboardState:
             }
 
     def research(self) -> dict:
+        with self._coverage_lock:
+            if time.monotonic() - self._coverage_checked >= 60:
+                self._coverage = load_observations(self.runtime.var_root / "live")[-1]["sessions"]
+                today = datetime.now(IST).date()
+                if not any(r["session"] == today.isoformat() for r in self._coverage):
+                    detail = session_coverage(today, {})
+                    if detail["expected_minutes"]:
+                        self._coverage.append(detail)
+                self._coverage_checked = time.monotonic()
         with self.lock:
             return {
+                "evidence_coverage": self._coverage,
+                "latest_hypothetical_research": (self.runtime.state.decision_log[-1].get("research")
+                                                 if self.runtime.state.decision_log else None),
                 "discovery": self.last_discovery,
                 "qualifications": self.last_qualifications,
             }
@@ -244,7 +263,9 @@ class DashboardState:
 
     def audit_logs(self) -> dict:
         with self.lock:
+            now = datetime.now(IST)
             return {
+                "provider_operations": operational_summary(self.runtime.state.operational_events, now.date().isoformat(), now),
                 "decisions": list(reversed(self.runtime.state.decision_log[-100:])),
                 "daily_reports": self.runtime.state.daily_reports,
                 "errors": list(reversed(self.runtime.state.errors[-50:])),
@@ -267,7 +288,9 @@ class DashboardState:
                 if self.runtime.exec_mgr and self.runtime.exec_mgr.active_position:
                     raise ValueError("Cannot change mode while a position or order is active")
                 self.runtime.invalidate_preflight()
-                self.runtime.state.mode = mode
+                if self.runtime.state.mode != mode:
+                    self.runtime.state.mode = mode
+                    self.runtime.record_mode_change()
                 self.runtime.save_state()
             elif action == "run_research":
                 pass
@@ -404,8 +427,8 @@ def _serve_dashboard(
     state.telegram = tg
     rt.on_tick_event = tg.notify_tick_events
     rt.on_risk_event = tg.observe_risk_state
-    rt.on_eod_report = lambda report: tg.notify_eod_report(report, decision_log=rt.state.decision_log,
-                                                          operational_events=rt.state.operational_events)
+    rt.on_eod_report = lambda report: tg.notify_eod_report(report, decision_log=list(rt.state.decision_log),
+                                                          operational_events=report["provider_operations"]["events"])
     if exec_mgr is not None:
         exec_mgr.on_trade_event = tg.notify_trade_event
     url = f"http://{host}:{server.server_address[1]}/"
@@ -416,7 +439,13 @@ def _serve_dashboard(
     next_check = 0
     last = None
     health_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="provider-health")
+    assessment_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stage-a-assessment")
+    assessment = None
+    assessed_checkpoint = None
+    next_assessment = 0
+    retried_minute = None
     health_check = None
+
     def refresh_health():
         try:
             state.refresh_connectivity()
@@ -433,6 +462,22 @@ def _serve_dashboard(
         while ticks is None or count < ticks:
             try:
                 last = rt.advance_session()
+                if rt.use_db:
+                    sampled = rt.last_poll_minute.astimezone(IST) if rt.last_poll_minute else None
+                    at_square_off = (sampled is not None and sampled.date().isoformat() == rt.state.active_session
+                                     and sampled.time() >= DEFAULT_SQUARE_OFF)
+                    checkpoint = (rt.state.active_session, at_square_off or rt.state.post_market_done)
+                    if assessment is not None and assessment.done():
+                        try:
+                            assessment.result()
+                        except Exception:
+                            assessed_checkpoint = None
+                            next_assessment = time.monotonic() + 300
+                            rt.state.errors.append("Automatic Stage A assessment failed. Inspect the registry and evidence access.")
+                        assessment = None
+                    if assessment is None and checkpoint != assessed_checkpoint and time.monotonic() >= next_assessment:
+                        assessment = assessment_worker.submit(rt.qualify, rt.strategies, changed_only=True)
+                        assessed_checkpoint = checkpoint
                 tg.observe_market_phase()
                 tg.observe_risk_state(rt.state.to_dict(), rt.exec_mgr)
                 if time.monotonic() >= next_check and (health_check is None or health_check.done()):
@@ -445,12 +490,23 @@ def _serve_dashboard(
             count += 1
             if ticks is None or count < ticks:
                 # Keep minute polling aligned despite network latency and long-running sessions.
-                time.sleep(interval_seconds - ((time.time() - 3) % interval_seconds))
+                delay = interval_seconds - ((time.time() - 3) % interval_seconds)
+                current_minute = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+                schedule = session_schedule(current_minute.astimezone(IST).date())
+                if (rt.state.mode != "offline" and schedule.is_trading_day
+                        and schedule.open_dt() + timedelta(minutes=1) <= current_minute < schedule.close_dt()
+                        and current_minute != rt.last_poll_minute and current_minute != retried_minute):
+                    # One fresh attempt after a transient read failure or an overrun of the scheduled tick.
+                    delay = min(delay, 5)
+                    retried_minute = current_minute
+                time.sleep(delay)
     except KeyboardInterrupt:
         pass
     finally:
+        assessment_worker.shutdown(wait=True)
         health_worker.shutdown(wait=True)
         rt._paper_worker.shutdown(wait=True, cancel_futures=True)
+        rt._master_worker.shutdown(wait=True, cancel_futures=True)
         server.shutdown()
         http.join()
         server.server_close()

@@ -20,12 +20,14 @@ from .contracts import session_contracts
 from .execution import MegaBullExecutionError, PaperExecutionManager
 from .history import IST, SYMBOLS
 from .indicators import Bar, build_market_intelligence
-from .live_data import FyersLiveClient, LiveDataError, check_connectivity, read_megabull_account
+from .live_data import FyersLiveClient, LiveDataError, check_connectivity, executable_quote, read_megabull_account
 from .opportunity import score_opportunities
-from .session_evidence import assess, load_observations, record_observation, validate_chains
+from .operations import operational_summary
+from .session_evidence import ASSESSMENT_VERSION, assess, load_observations, record_observation, validate_chains
 from .policy import APPROVED_POLICY
 from .reporting import build_eod_report
 from .schedule import market_phase
+from .shadow_research import research_tick
 from .strategies import Strategy, default_strategies
 
 
@@ -81,7 +83,7 @@ class RuntimeState:
     daily_reports: dict[str, dict] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
     operational_events: list[dict] = field(default_factory=list)
-    connection_failures: int = 0
+    provider_health: dict = field(default_factory=dict)
     execution_failures: int = 0
     risk_interventions: int = 0
 
@@ -98,6 +100,8 @@ class RuntimeState:
             "pre_market_blockers": self.pre_market_blockers.copy(),
             "post_market_done": self.post_market_done,
             "consecutive_data_failures": self.consecutive_data_failures,
+            "execution_failures": self.execution_failures,
+            "risk_interventions": self.risk_interventions,
             "decisions_recorded": len(self.decision_log),
             "errors": self.errors[-20:],
         }
@@ -124,14 +128,20 @@ class TradingRuntime:
         self._prepared_mode = None
         self.last_entry_minute = None
         self.last_poll_minute = None
+        self._attempt_minute = None
+        self._attempt_count = 0
         self._pending_order = False
         self._verified = {}
         self.contracts = {}
         self.instrument_tokens = {}
         self._paper_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="megabull-preflight")
         self._paper_read = None
+        self._master_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fyers-contracts")
+        self._master_read = None
+        self._master_day = None
         self._mapping_error = None
         self._research_lock = threading.Lock()
+        self._research_pending = {}
         self.strategies: list[Strategy] = list(strategies) if strategies is not None else default_strategies()
         # Paper entries require explicit Stage A / Stage B qualification with observed option evidence.
         self.qualified_strategy_ids: set[str] = set()
@@ -186,8 +196,8 @@ class TradingRuntime:
         if strategy is None:
             raise ValueError("Unknown strategy")
         self._verify_report(qualification_report, strategy)
+        self._persist_strategy_qualification(qualification_report)
         with self.lock:
-            self._persist_strategy_qualification(qualification_report)
             self.qualification_reports[sid] = qualification_report
             self.qualified_strategy_ids.add(sid)
 
@@ -221,7 +231,7 @@ class TradingRuntime:
             except Exception:
                 self.state.errors.append(f"{sid} failed registry verification. Check version, checksums and FYERS evidence.")
 
-    def qualify(self, strategies):
+    def qualify(self, strategies, *, changed_only=False):
         """CLI and dashboard share one observed-only qualification and registry writer."""
         with self._research_lock:
             observations = load_observations(self.var_root / "live")
@@ -233,24 +243,58 @@ class TradingRuntime:
                 sid = strategy.strategy_id
                 existing = rows.get((sid, strategy.version))
                 if existing and existing[0] not in ("candidate", "paper_entry_eligible"):
+                    if changed_only:
+                        continue
                     raise ValueError(f"{sid} registry lifecycle is restricted")
-                if existing and (existing[3] or {}).get("walk_forward", {}).get("holdout_sessions"):
+                prior = (existing[3] or {}) if existing else {}
+                if prior.get("holdout_reserved"):
+                    if changed_only:
+                        continue
+                    raise ValueError(f"{sid} holdout already reserved. Inspect the interrupted assessment.")
+                if prior.get("walk_forward", {}).get("holdout_sessions"):
                     # A completed holdout is frozen for this registered version.
                     if sid not in self.qualification_reports:
                         raise ValueError(f"{sid} frozen report failed verification")
                     results[sid] = self.qualification_reports[sid]
                     continue
-                report = assess(strategy, observations)
+                if (changed_only and prior.get("assessment_version") == ASSESSMENT_VERSION
+                        and prior.get("evidence") == observations[3] and prior.get("coverage") == observations[4]):
+                    continue
+
+                def reserve(days):
+                    self._reserve_holdout(strategy, observations[3], days)
+
+                report = assess(strategy, observations, before_holdout=reserve)
                 if report["stage_a_eligible"]:
                     self.register_qualified_strategy(report)
                 else:
                     with self.lock:
                         self.qualified_strategy_ids.discard(sid)
                         self.qualification_reports[sid] = report
-                        if self.use_db:
-                            self._persist_strategy_qualification(report)
+                    if self.use_db:
+                        self._persist_strategy_qualification(report)
                 results[sid] = report
             return results
+
+    def _reserve_holdout(self, strategy, evidence, days):
+        """Commit before reading holdout results. Interrupted attempts remain locked to this version."""
+        from psycopg.types.json import Jsonb
+        from .catalog import database
+        reservation = dict(holdout_reserved=True, evidence=evidence, sessions=days)
+        with database() as conn:
+            saved = conn.execute("""
+                INSERT INTO trading_audit.strategy_registry
+                    (strategy_id,strategy_version,lifecycle_state,parameters,qualification_report)
+                VALUES (%s,%s,'candidate',%s,%s)
+                ON CONFLICT (strategy_id,strategy_version) DO UPDATE SET qualification_report=EXCLUDED.qualification_report,
+                    qualification_sha256=NULL, updated_at=clock_timestamp()
+                WHERE strategy_registry.lifecycle_state='candidate'
+                  AND strategy_registry.parameters=EXCLUDED.parameters
+                  AND NOT COALESCE(strategy_registry.qualification_report ? 'holdout_reserved',false)
+                  AND strategy_registry.qualification_report #> '{walk_forward,holdout_sessions}' IS NULL
+                RETURNING strategy_id""", (strategy.strategy_id, strategy.version, Jsonb(strategy.parameters), Jsonb(reservation)))
+            if not saved.fetchone():
+                raise ValueError("Strategy version already reserved, frozen or restricted.")
 
     def _persist_strategy_qualification(self, report: dict) -> None:
         if not self.use_db:
@@ -272,6 +316,10 @@ class TradingRuntime:
                          qualification_report = EXCLUDED.qualification_report,
                          updated_at = clock_timestamp()
                        WHERE strategy_registry.lifecycle_state IN ('candidate','paper_entry_eligible')
+                         AND strategy_registry.qualification_report #> '{walk_forward,holdout_sessions}' IS NULL
+                         AND (NOT COALESCE(strategy_registry.qualification_report ? 'holdout_reserved',false)
+                              OR (strategy_registry.qualification_report->'evidence'=EXCLUDED.qualification_report->'evidence'
+                                  AND strategy_registry.qualification_report->'sessions'=EXCLUDED.qualification_report #> '{walk_forward,holdout_sessions}'))
                        RETURNING strategy_id""",
                     (
                         report["strategy_id"],
@@ -342,6 +390,9 @@ class TradingRuntime:
         }
         payload = {
             "state": self.state.to_dict(),
+            "operational_events": self.state.operational_events,
+            "provider_health": self.state.provider_health,
+            "research_pending": self._research_pending,
             "risk": risk if mgr else getattr(self, "_saved_risk", None),
             "decisions": self.state.decision_log,
             "last_entry_minute": self.last_entry_minute,
@@ -366,16 +417,24 @@ class TradingRuntime:
         try:
             prior = json.loads(self.state_file.read_text(encoding="utf-8"))
             state = prior["state"]
+            self.state.operational_events = prior.get("operational_events", [])
+            self.state.provider_health = prior.get("provider_health", {})
+            self._research_pending = prior.get("research_pending", {})
+            if self.state.operational_events and state["mode"] != self.state.mode:
+                self.record_mode_change()
             self.state.errors.extend(state.get("errors", [])[-20:])
             for key in ("paused", "emergency_stop", "crash_uncertain", "active_session", "post_market_done"):
                 setattr(self.state, key, state[key])
+            self.state.execution_failures = int(state.get("execution_failures", 0) or 0)
+            self.state.risk_interventions = int(state.get("risk_interventions", 0) or 0)
             if self.state.post_market_done:
                 path = self.var_root / f"daily_report_{self.state.active_session}.json"
-                report = json.loads(path.read_bytes())
-                sha = report.pop("report_sha256")
-                if sha != json_digest(report):
-                    raise ValueError("Daily report digest mismatch")
-                self.state.daily_reports[self.state.active_session] = {**report, "report_sha256": sha}
+                if path.is_file():
+                    report = json.loads(path.read_bytes())
+                    sha = report.pop("report_sha256")
+                    if sha != json_digest(report):
+                        raise ValueError("Daily report digest mismatch")
+                    self.state.daily_reports[self.state.active_session] = {**report, "report_sha256": sha}
             self.state.decision_log = prior.get("decisions", [])
             self.last_entry_minute = prior.get("last_entry_minute")
             self._saved_risk = prior.get("risk")
@@ -392,6 +451,46 @@ class TradingRuntime:
             self.state.post_market_done = False
             self.state.errors.append("Invalid saved state. Verify risk ledger and reconcile before resuming.")
         return self.state.crash_uncertain
+
+    def record_mode_change(self):
+        self.state.operational_events.append(dict(kind="mode", mode=self.state.mode,
+                                                  at_utc=datetime.now(timezone.utc).isoformat()))
+
+    def record_connectivity(self, conn):
+        """Checkpoint transitions before any optional Telegram delivery."""
+        stamp = datetime.fromisoformat(conn["checked_utc"]) if conn.get("checked_utc") else datetime.now(timezone.utc)
+        at = stamp.astimezone(timezone.utc).isoformat()
+        changes = []
+        with self.lock:
+            for provider in ("fyers", "megabull"):
+                info = conn.get(provider) or {}
+                connected = info.get("connected")
+                if type(connected) is not bool:
+                    continue
+                prev = self.state.provider_health.get(provider)
+                if prev and at <= prev["checked_utc"]:
+                    continue
+                since = None
+                if not connected:
+                    since = prev["down_since"] if prev and not prev["connected"] else at
+                    if info.get("configured") is False and not prev:
+                        # An optional provider that was never configured has no measured outage.
+                        continue
+                self.state.provider_health[provider] = dict(connected=connected, checked_utc=at, down_since=since,
+                                                          status=info.get("status"))
+                if prev and connected == prev["connected"]:
+                    continue
+                kind = "outage"
+                if connected:
+                    kind = "baseline" if prev is None else "recovery"
+                event = dict(kind=kind, provider=provider, at_utc=at, status=info.get("status"), mode=self.state.mode)
+                if kind == "recovery":
+                    event["downtime_seconds"] = (stamp - datetime.fromisoformat(prev["down_since"])).total_seconds()
+                changes.append(event)
+            if changes:
+                self.state.operational_events.extend(changes)
+                self.save_state()
+        return changes
 
     def clear_crash_and_intervention(self, *, operator_note: str = "operator_verified") -> dict:
         if self.state.crash_uncertain and not self.exec_mgr:
@@ -475,11 +574,18 @@ class TradingRuntime:
             blockers.append("Insufficient disk space for session evidence.")
         if self.state.mode != "offline" and not conn["ready_for_shadow"]:
             blockers.append(conn["fyers"]["error"])
-        if (self.fyers and self.fyers._managed and conn["ready_for_shadow"]
-                and phase["is_trading_day"] and not self.contracts):
+        if self.fyers and self.fyers._managed and phase["is_trading_day"] and not self.contracts:
+            today = now.astimezone(IST).date()
             try:
-                self.contracts = session_contracts(self.var_root / "contracts", now.astimezone(IST).date())
+                if self._master_read is None or self._master_day != today:
+                    self._master_day = today
+                    self._master_read = self._master_worker.submit(session_contracts, self.var_root / "contracts", today)
+                if not background or self._master_read.done():
+                    if self._master_day == today:
+                        self.contracts = self._master_read.result()
+                    self._master_read = None
             except Exception:
+                self._master_read = None
                 self.state.errors.append("Verified FYERS contract master unavailable. Qualification blocked.")
         account = None
         if not paper:
@@ -560,6 +666,7 @@ class TradingRuntime:
         option_chains: dict[str, dict] | None = None,
         option_quotes: dict[str, float] | None = None,
         data_error: str | None = None,
+        observation_attempt: dict | None = None,
         risk_action: dict | None = None,
         risk_checked: bool = False,
         realtime: bool = False,
@@ -715,9 +822,28 @@ class TradingRuntime:
             "execution": exec_receipt,
             "exit_action": exit_action,
         }
+        if observation_attempt:
+            audit_entry["observation_attempt"] = observation_attempt
+        reasons = set(block_reasons)
+        if self.state.mode != "paper":
+            reasons.add("mode_disables_entries")
+        reasons.update(b for b in opp["blockers"] if b.startswith(("portfolio_", "max_", "daily_", "drawdown_", "market_shock_")))
+        reasons = sorted(reasons)
+        prior_gate = next((e for e in reversed(self.state.operational_events) if e["kind"] in ("entry_gate", "mode")), {})
+        if (prior_gate.get("reasons") != reasons or prior_gate.get("session") != phase["session"]):
+            self.state.operational_events.append(dict(kind="entry_gate", mode=self.state.mode, at_utc=now.isoformat(),
+                                                      session=phase["session"], reasons=reasons))
+        current_bars = all(bars and bars[-1].start_utc + timedelta(minutes=1) == now.replace(second=0, microsecond=0)
+                           for bars in (self.nifty_bars, self.banknifty_bars))
+        try:
+            audit_entry["research"] = research_tick(now, intel, self.strategies,
+                                                    self.latest_option_chains if current_bars else {}, self._research_pending)
+        except (ValueError, TypeError, KeyError, ArithmeticError):
+            audit_entry["research"] = dict(kind="hypothetical_research", status="invalid_research_inputs")
         audit_entry["decision_sha256"] = json_digest(audit_entry)
         self.state.decision_log.append(audit_entry)
-        self.state.decision_log = self.state.decision_log[-500:]
+        # Keep all attempts for the current session, including failed reads followed by a fresh retry.
+        self.state.decision_log = self.state.decision_log[-800:]
         self._persist_tick_audit(audit_entry)
         self.save_state()
         if self.on_tick_event is not None:
@@ -774,8 +900,43 @@ class TradingRuntime:
         finally:
             self.save_state()
 
+    def _follow_research_depth(self, chains, now):
+        """Follow up to two unique selected strikes per tick after they move out of the nearest chain."""
+        if now.second >= 45:
+            return
+        with self.lock:
+            pending = list(self._research_pending.values())
+            contracts = dict(self.contracts)
+        observed = {row["symbol"] for chain in chains.values() for row in chain["contracts"]}
+        tracked = {row["symbol"] for chain in chains.values() for row in chain.get("exit_marks", [])}
+        prior_minute = now.replace(second=0, microsecond=0) - timedelta(minutes=1)
+        fetched = 0
+        for study in pending:
+            if fetched >= 2:
+                return
+            symbol = study["symbol"]
+            spec = contracts.get(symbol)
+            if (symbol in observed or symbol in tracked or not spec or spec["fy_token"] != study["fy_token"]
+                    or spec["master_sha256"] != study["master_sha256"]
+                    or datetime.fromisoformat(study["last_minute"]) != prior_minute):
+                continue
+            name = next((n for n in SYMBOLS if symbol.startswith("NSE:" + n)), None)
+            if not name or name not in chains:
+                continue
+            try:
+                depth = self.fyers.get_depth(symbol)
+                row = {**depth, **spec, "side": symbol[-2:]}
+                if depth["symbol"] == symbol and executable_quote(row, name):
+                    chains[name].setdefault("exit_marks", []).append(row)
+                    tracked.add(symbol)
+                    fetched += 1
+            except (LiveDataError, OSError, ValueError, KeyError, TypeError):
+                self.state.errors.append("FYERS follow-up depth unavailable for a hypothetical selection.")
+
     def poll_live_tick(self, at: datetime | None = None) -> dict:
         now = (at or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        started = now
+        failure = None
         with self.lock:
             action = self.monitor_position(now)
             mode = self.state.mode
@@ -786,30 +947,46 @@ class TradingRuntime:
             if not self.fyers or not self.fyers.has_credentials:
                 raise LiveDataError("FYERS credentials unavailable")
             with self.fyers.lock:
+                if at is None:
+                    now = datetime.now(timezone.utc)
+                    minute = now.replace(second=0, microsecond=0)
                 bars = {name: self.fyers.completed_bars(name, now) for name in SYMBOLS}
                 if any(not history for history in bars.values()):
                     raise LiveDataError("Waiting for first completed session minute")
                 with self.lock:
                     self.nifty_bars = bars["NIFTY"][-240:]
                     self.banknifty_bars = bars["BANKNIFTY"][-240:]
+                    contracts_snap = dict(self.contracts)
+                    tokens_snap = dict(self.instrument_tokens)
+                    has_pending = bool(self._research_pending)
                 chains = {name: self.fyers.executable_chain(name, bars[name][-1].close) for name in SYMBOLS}
                 for name, chain in chains.items():
                     for contract in chain["contracts"]:
                         symbol = contract["symbol"]
-                        spec = self.contracts.get(symbol)
+                        spec = contracts_snap.get(symbol)
                         if (spec and spec["expiry"] >= now.astimezone(IST).date().isoformat()
                                 and symbol.startswith("NSE:" + name) and symbol.endswith(contract["side"])
                                 and spec["strike"] == contract["strike"]
                                 and spec["fy_token"] == str(contract["fy_token"])):
                             contract.update(spec)
-                            contract["instrument_token"] = self.instrument_tokens.get(symbol)
+                            contract["instrument_token"] = tokens_snap.get(symbol)
+                if has_pending and self.last_poll_minute != minute:
+                    self._follow_research_depth(chains, now)
                 # Use actual receipt time in production, never the request start time.
                 if at is None:
                     now = datetime.now(timezone.utc)
                 if minute != now.replace(second=0, microsecond=0):
                     raise LiveDataError("Observation crossed a minute boundary")
                 if self.last_poll_minute != minute:
-                    record_observation(self.fyers, bars, chains, now)
+                    paired = chains
+                    if self.fyers._managed:
+                        paired = {}
+                        for name, chain in chains.items():
+                            verified = [c for c in chain["contracts"] if c.get("master_sha256")]
+                            if {c["side"] for c in verified} != {"CE", "PE"}:
+                                raise LiveDataError(f"{name} lacks verified CE and PE depth from the session master")
+                            paired[name] = {**chain, "contracts": verified}
+                    record_observation(self.fyers, bars, paired, now)
                     self.last_poll_minute = minute
                 else:
                     validate_chains(chains, now)
@@ -818,14 +995,16 @@ class TradingRuntime:
             chains = {}
             self.state.consecutive_data_failures += 1
             error = "live_evidence_missing_or_stale"
-            self.state.errors.append(str(exc) if isinstance(exc, LiveDataError) else
-                                     "Invalid FYERS candle history or option book. Check gaps and permissions.")
+            failure = str(exc) if isinstance(exc, LiveDataError) else "Invalid FYERS candle history or option book. Check gaps and permissions."
+            self.state.errors.append(failure)
         with self.lock:
             if mode != self.state.mode:
                 error = "mode_changed_during_poll"
             if at is None:
                 now = datetime.now(timezone.utc)
             return self.step_market_tick(at=now, option_chains=chains, data_error=error,
+                                         observation_attempt=dict(started_utc=started.isoformat(), requested_minute=minute.isoformat(),
+                                                                  finished_utc=now.isoformat(), failure=failure),
                                          risk_action=action, risk_checked=True, realtime=at is None)
 
     def advance_session(self, at: datetime | None = None, *, create_backup=True):
@@ -840,11 +1019,16 @@ class TradingRuntime:
                 self.state.pre_market_passed = self.state.post_market_done = False
                 self.state.consecutive_data_failures = 0
                 self.state.decision_log.clear()
+                self._research_pending.clear()
                 self.nifty_bars.clear()
                 self.banknifty_bars.clear()
                 self.latest_intel = None
                 self.latest_option_chains.clear()
                 self.contracts.clear()
+                if self._master_read is not None:
+                    self._master_read.cancel()
+                    self._master_read = None
+                self._master_day = None
                 self.invalidate_preflight()
             if self.exec_mgr:
                 self.exec_mgr._roll_session_if_needed(now)
@@ -863,7 +1047,11 @@ class TradingRuntime:
                     return result
                 return None
             active = bool(self.exec_mgr and self.exec_mgr.active_position)
-            already_polled = self.last_poll_minute == now.replace(second=0, microsecond=0)
+            minute = now.replace(second=0, microsecond=0)
+            if self._attempt_minute != minute:
+                self._attempt_minute = minute
+                self._attempt_count = 0
+            already_polled = self.last_poll_minute == minute or self._attempt_count >= 2
             if already_polled and self._prepared_mode == self.state.mode:
                 return self.monitor_position(now)
             try:
@@ -873,7 +1061,8 @@ class TradingRuntime:
                 self.state.pre_market_passed = False
                 self.state.errors.append("FYERS credentials could not be refreshed.")
             if (not active and name != "square_off_window"
-                    and (not self.state.pre_market_passed or self._prepared_mode != self.state.mode)):
+                    and (not self.state.pre_market_passed or self._prepared_mode != self.state.mode
+                         or (self.fyers and self.fyers._managed and not self.contracts))):
                 try:
                     self.run_pre_market(now, background=True)
                     self.state.last_phase = name
@@ -883,9 +1072,17 @@ class TradingRuntime:
                     self.state.errors.extend(self.state.pre_market_blockers)
             if name == "pre_market":
                 return None
+            if name == "open" and now < datetime.fromisoformat(phase["open_ist"]) + timedelta(minutes=1):
+                return self.monitor_position(now)
             if already_polled:
                 return self.monitor_position(now)
+            self._attempt_count += 1
         return self.poll_live_tick(at=at)
+
+    def clear_stale_backup_warnings(self) -> None:
+        """Clear stale daily backup failure warnings after a verified backup or recovery succeeds."""
+        with self.lock:
+            self.state.errors = [e for e in self.state.errors if "Daily backup failed" not in e]
 
     def run_post_market(self, at: datetime | None = None, *, create_backup: bool = True) -> dict:
         now = (at or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -904,7 +1101,10 @@ class TradingRuntime:
                 self.state.execution_failures += 1
                 self.state.errors.append("EOD reconciliation failed. Verify MegaBull.")
                 reconcile_info = {"reconciled": False, "reason": "broker_reconciliation_failed"}
-            trades_today = [t for t in self.exec_mgr.completed_trades if t["closed_at_utc"].startswith(day)]
+            trades_today = [
+                t for t in self.exec_mgr.completed_trades
+                if datetime.fromisoformat(t["closed_at_utc"]).astimezone(IST).date().isoformat() == day
+            ]
             net_pnl = sum((Decimal(t["net_pnl_inr"]) for t in trades_today), Decimal("0.00"))
             cum_pnl = self.exec_mgr.total_realized_pnl
             if self.exec_mgr.active_position is not None:
@@ -916,9 +1116,32 @@ class TradingRuntime:
             try:
                 from .catalog import database
                 backup_info = backup_full_system(self.var_root, b_dest, db_conn_factory=database if self.use_db else None)
+                self.clear_stale_backup_warnings()
             except Exception as exc:
                 self.state.errors.append("Daily backup failed. Check disk and local PostgreSQL.")
 
+        dest = self.var_root / f"daily_report_{day}.json"
+        if dest.is_file() and not self.state.decision_log and not trades_today and open_pos_dict is None:
+            try:
+                existing = json.loads(dest.read_bytes())
+                sha = existing.get("report_sha256")
+                body = {k: v for k, v in existing.items() if k != "report_sha256"}
+                is_provisional = existing.get("report_status") == "PROVISIONAL_RECONCILIATION_INCOMPLETE"
+                just_reconciled = bool(reconcile_info and reconcile_info.get("reconciled"))
+                if (sha == json_digest(body)
+                        and (existing.get("decisions_evaluated", 0) > 0 or existing.get("trades_completed", 0) > 0)
+                        and not (is_provisional and just_reconciled)):
+                    self.state.daily_reports[day] = existing
+                    self.state.post_market_done = True
+                    self.state.last_phase = "post_market"
+                    self.save_state()
+                    return existing
+            except (OSError, ValueError, TypeError):
+                pass
+
+        ops = operational_summary(self.state.operational_events, day, now)
+        evidence = load_observations(self.var_root / "live", [day])[-1]
+        studies = [d.get("research", {}) for d in self.state.decision_log]
         eod = build_eod_report(
             session_date=day,
             mode=self.state.mode,
@@ -927,10 +1150,11 @@ class TradingRuntime:
             reconciliation=reconcile_info,
             backup_info=backup_info,
             operational_stats={
-                "connection_failures": self.state.connection_failures,
+                "connection_failures": ops["connection_failures"],
+                "downtime_seconds": ops["downtime_seconds"],
                 "execution_failures": self.state.execution_failures,
                 "risk_interventions": self.state.risk_interventions,
-                "data_quality_issues": self.state.consecutive_data_failures,
+                "data_quality_issues": sum("live_evidence_missing_or_stale" in d["blockers"] for d in self.state.decision_log),
             },
             open_position=open_pos_dict,
             cumulative_realized_pnl=cum_pnl,
@@ -939,6 +1163,14 @@ class TradingRuntime:
         # Preserve top-level summary fields expected by existing runtime/test consumers.
         report = {
             **eod,
+            "provider_operations": ops,
+            "evidence_coverage": evidence,
+            "hypothetical_research": dict(
+                evaluations=sum(len(r.get("strategies", [])) for r in studies),
+                signals=sum(len(s["signals"]) for r in studies for s in r.get("strategies", [])),
+                selected=sum(bool(s["selected"]) for r in studies for s in r.get("strategies", [])),
+                outcomes=[o for r in studies for o in r.get("outcomes", [])],
+                unresolved_at_close=len(self._research_pending)),
             "starting_capital_inr": APPROVED_POLICY.starting_capital_inr,
             "trades_completed": len(trades_today),
             "net_pnl_inr": str(net_pnl.quantize(Decimal("0.01"))),
