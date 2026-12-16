@@ -4,219 +4,262 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Trading Algorithm — Quantitative Paper Terminal</title>
+<link rel="icon" type="image/svg+xml" sizes="any" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cdefs%3E%3ClinearGradient id='blue' x2='70%25' y2='100%25'%3E%3Cstop stop-color='%23438bff'/%3E%3Cstop offset='1' stop-color='%231e4fc5'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='16' height='16' rx='4' fill='url(%23blue)'/%3E%3Cpath fill='white' d='M3 4h1v2h1v5H4v2H3v-2H2V6h1zM8 2h1v2h1v5H9v2H8V9H7V4h1zM12 6h1v2h1v4h-1v2h-1v-2h-1V8h1z'/%3E%3C/svg%3E">
 <style>
   :root {
-    --bg: #070b12;
-    --bg-elevated: #0d1420;
-    --panel: #111a29;
-    --panel-hover: #162235;
-    --border: #1e2d44;
-    --border-strong: #2c4060;
-    --text: #eef3fa;
-    --text-dim: #9db0ca;
-    --muted: #6c819e;
-    --accent: #3b82f6;
-    --accent-soft: rgba(59, 130, 246, 0.14);
-    --good: #10b981;
-    --good-soft: rgba(16, 185, 129, 0.14);
-    --warn: #f59e0b;
-    --warn-soft: rgba(245, 158, 11, 0.14);
-    --bad: #ef4444;
-    --bad-soft: rgba(239, 68, 68, 0.14);
-    --mono: ui-monospace, 'Cascadia Mono', 'Segoe UI Mono', Consolas, monospace;
+    color-scheme: dark;
+    --bg: #090e17;
+    --panel: #111a28;
+    --inset: #0c1420;
+    --border: #243245;
+    --border-strong: #354963;
+    --text: #f0f5fc;
+    --text-dim: #b3c2d7;
+    --muted: #91a6c1;
+    --accent: #77b9ff;
+    --accent-soft: #162c46;
+    --good: #4ad9af;
+    --good-soft: #10332f;
+    --warn: #ffc56a;
+    --warn-soft: #332818;
+    --bad: #ff8f98;
+    --bad-soft: #381e29;
+    --mono: ui-monospace, 'Cascadia Mono', Consolas, monospace;
     --sans: 'Segoe UI Variable', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif;
-    --radius: 12px;
-    --shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+    --radius: 14px;
+    --gap: 16px;
+    --gutter: clamp(16px, 3vw, 44px);
   }
-
-  * { box-sizing: border-box; }
-  html, body { height: 100%; }
+  * { box-sizing: border-box; scrollbar-color: var(--border-strong) transparent; scrollbar-width: thin; }
   body {
-    margin: 0;
-    font-family: var(--sans);
-    background:
-      radial-gradient(1200px 600px at 15% -10%, rgba(59, 130, 246, 0.08), transparent 60%),
-      radial-gradient(900px 500px at 90% 0%, rgba(16, 185, 129, 0.05), transparent 55%),
-      var(--bg);
-    color: var(--text);
-    -webkit-font-smoothing: antialiased;
+    margin: 0; font: 14px/1.5 var(--sans); color: var(--text);
+    font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+    background: var(--bg); -webkit-font-smoothing: antialiased;
   }
-
-  /* Top Header */
-  header {
-    position: sticky;
-    top: 0;
-    z-index: 30;
-    backdrop-filter: blur(12px);
-    background: rgba(11, 17, 28, 0.88);
-    border-bottom: 1px solid var(--border);
-    padding: 12px 24px;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 16px;
-    flex-wrap: wrap;
+  button { font: inherit; cursor: pointer; }
+  button, summary { transition: background-color .15s, border-color .15s, color .15s; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  svg { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+  header, nav, main { max-width: 1500px; margin: auto; padding-inline: var(--gutter); }
+  .masthead { background: var(--inset); border-bottom: 1px solid var(--border); }
+  header, .brand, .hdr-right, .card-header, .controls-bar {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 10px;
   }
-  .brand { display: flex; align-items: center; gap: 12px; }
+  header { justify-content: space-between; padding-block: 18px 12px; }
+  .brand { flex-wrap: nowrap; gap: 13px; }
   .logo-mark {
-    width: 34px; height: 34px; border-radius: 9px;
-    background: linear-gradient(135deg, #2563eb, #10b981);
-    display: grid; place-items: center;
-    font-weight: 800; font-size: 14px; letter-spacing: 0.04em; color: #fff;
-    box-shadow: 0 4px 14px rgba(37, 99, 235, 0.35);
+    width: 42px; height: 42px; flex: none; display: grid; place-items: center;
+    border-radius: 12px; color: white; background: linear-gradient(145deg, #438bff, #235acf);
+    box-shadow: inset 0 1px 0 #ffffff47;
   }
-  .brand h1 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
-  .brand .sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
-
-  .hdr-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-  .clock-pill {
-    font-family: var(--mono); font-size: 11px; color: var(--text-dim);
-    padding: 5px 10px; border-radius: 8px;
-    background: var(--bg-elevated); border: 1px solid var(--border);
-  }
-
+  .logo-mark svg { width: 27px; height: 27px; }
+  h1 { margin: 0; font-size: 19px; font-weight: 650; letter-spacing: -.025em; }
+  .sub, .subtext, .clock-pill { font-size: 12.5px; color: var(--muted); }
+  .subtext { margin: 8px 0 0; color: var(--text-dim); }
+  .clock-pill { margin-right: 6px; }
   .badge {
-    display: inline-flex; align-items: center; gap: 6px;
-    padding: 5px 11px; border-radius: 999px;
-    font-size: 11px; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase;
-    background: var(--panel); border: 1px solid var(--border-strong); color: var(--text-dim);
+    display: inline-flex; align-items: center; gap: 7px; max-width: 100%;
+    padding: 5px 10px; border-radius: 7px; background: var(--panel);
+    font-size: 11px; font-weight: 650; letter-spacing: .04em; text-transform: uppercase;
+    color: var(--text-dim); border: 1px solid var(--border-strong);
   }
-  .badge .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
-  .badge.good { color: var(--good); background: var(--good-soft); border-color: rgba(16, 185, 129, 0.45); }
-  .badge.warn { color: var(--warn); background: var(--warn-soft); border-color: rgba(245, 158, 11, 0.45); }
-  .badge.bad  { color: var(--bad);  background: var(--bad-soft);  border-color: rgba(239, 68, 68, 0.45); }
-  .badge.info { color: #60a5fa; background: var(--accent-soft); border-color: rgba(59, 130, 246, 0.45); }
-
-  /* Navigation Tabs */
-  nav {
-    display: flex; gap: 6px; flex-wrap: wrap;
-    padding: 10px 24px;
-    background: rgba(13, 20, 32, 0.72);
-    border-bottom: 1px solid var(--border);
-  }
+  .dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: currentColor; }
+  .badge.good { color: var(--good); background: var(--good-soft); border-color: #20574b; }
+  .badge.warn { color: var(--warn); background: var(--warn-soft); border-color: #664823; }
+  .badge.bad { color: var(--bad); background: var(--bad-soft); border-color: #723544; }
+  .badge.info { color: var(--accent); background: var(--accent-soft); border-color: #2b4f77; }
+  nav { display: flex; justify-content: space-between; overflow-x: auto; gap: 4px; }
   nav button {
-    font-family: var(--sans);
-    background: transparent; color: var(--text-dim);
-    border: 1px solid transparent; padding: 7px 13px; border-radius: 8px;
-    cursor: pointer; font-size: 12.5px; font-weight: 500;
-    transition: all 0.15s ease;
+    flex-shrink: 0; padding: 13px 10px 14px; border: none; border-bottom: 2px solid transparent;
+    font-size: 13px; font-weight: 600; background: transparent; color: var(--muted);
   }
-  nav button:hover { color: var(--text); background: rgba(255, 255, 255, 0.04); }
-  nav button.active {
-    color: #fff; background: var(--panel); border-color: var(--border-strong);
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
-  }
+  nav button:hover { color: var(--text); background: var(--panel); }
+  nav button.active { color: var(--accent); border-color: currentColor; }
+  nav button:focus-visible { outline-offset: -3px; }
 
-  /* Layout */
-  main { padding: 22px 24px 48px; max-width: 1440px; margin: 0 auto; }
-  .section { display: none; animation: fadeIn 0.18s ease-out; }
-  .section.active { display: block; }
-  @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
-
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 16px; margin-bottom: 18px; }
-  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; margin-bottom: 18px; }
-
+  /* Sections and metric cards */
+  main { padding-block: 24px 48px; }
+  .section, .grid-2:empty { display: none; }
+  .section.active, .grid, .grid-2, .kv-grid, .limits, .checks { display: grid; gap: var(--gap); }
+  .section.active { grid-template-columns: minmax(0, 1fr); }
+  .grid, .checks { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .grid-2 { grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); }
   .card {
-    background: linear-gradient(180deg, rgba(22, 34, 53, 0.45), rgba(17, 26, 41, 0.92));
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 18px;
-    box-shadow: var(--shadow);
+    min-width: 0; background: var(--panel); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 20px; box-shadow: 0 3px 10px #0001;
   }
-  .card-header {
-    display: flex; justify-content: space-between; align-items: center;
-    margin-bottom: 12px; gap: 10px; flex-wrap: wrap;
-  }
-  .card h3 {
-    margin: 0 0 10px 0; font-size: 11.5px; font-weight: 700;
-    color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em;
-  }
-  .card-header h3 { margin-bottom: 0; }
-
-  .metric {
-    font-size: 24px; font-weight: 700; letter-spacing: -0.02em;
-    font-variant-numeric: tabular-nums; line-height: 1.15;
-  }
-  .subtext { font-size: 12px; color: var(--text-dim); margin-top: 7px; line-height: 1.45; }
-
-  /* Progress Bars */
-  .progress-wrap { margin-top: 10px; }
-  .progress-meta { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-bottom: 5px; font-family: var(--mono); }
-  .progress-track { height: 7px; border-radius: 999px; background: #0a1019; border: 1px solid var(--border); overflow: hidden; }
-  .progress-fill { height: 100%; border-radius: 999px; background: var(--good); transition: width 0.3s ease; }
+  .card-header { justify-content: space-between; margin-bottom: 16px; }
+  .card h3 { margin: 0 0 14px; font-size: 16px; font-weight: 600; letter-spacing: -.01em; }
+  .card-header h3, .grid h3 { display: flex; gap: 10px; align-items: center; margin: 0; }
+  h3 svg { color: var(--accent); }
+  .grid h3 { color: var(--text-dim); font-size: 13px; font-weight: 500; justify-content: space-between; }
+  .grid .card { background: linear-gradient(115deg, #142135, var(--panel) 70%); }
+  .metric { margin-top: 12px; font-size: clamp(21px, 1.8vw, 27px); font-weight: 650; letter-spacing: -.025em; line-height: 1.2; }
+  .progress-wrap { margin-top: 12px; }
+  .progress-meta { display: flex; justify-content: space-between; gap: 6px; font-size: 12px; color: var(--text-dim); margin-bottom: 7px; }
+  .progress-track { height: 6px; border-radius: 6px; background: var(--border); overflow: hidden; }
+  .progress-fill { height: 100%; border-radius: inherit; background: var(--accent); transition: width .3s ease; }
   .progress-fill.warn { background: var(--warn); }
   .progress-fill.bad { background: var(--bad); }
 
-  /* Buttons */
-  .controls-bar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  /* Actions */
   .btn {
-    display: inline-flex; align-items: center; gap: 6px;
-    padding: 8px 14px; border-radius: 8px;
-    border: 1px solid var(--border-strong); background: #182438; color: var(--text);
-    cursor: pointer; font-weight: 600; font-size: 12.5px;
-    transition: all 0.15s ease;
+    display: inline-flex; justify-content: center; align-items: center; gap: 8px;
+    padding: 9px 14px; border-radius: 8px; border: 1px solid var(--border-strong);
+    background: #1a293d; color: var(--text); font-weight: 600; font-size: 13px;
   }
-  .btn:hover { background: #20304a; border-color: #3d567c; transform: translateY(-1px); }
-  .btn:active { transform: translateY(0); }
-  .btn.primary { background: linear-gradient(180deg, #3b82f6, #2563eb); border-color: #3b82f6; color: #fff; }
-  .btn.primary:hover { background: linear-gradient(180deg, #4f8ff8, #2e6cf0); }
-  .btn.good { background: linear-gradient(180deg, #10b981, #059669); border-color: #10b981; color: #fff; }
-  .btn.danger { background: linear-gradient(180deg, #dc2626, #991b1b); border-color: #ef4444; color: #fff; }
-  .btn.ghost { background: transparent; border-color: var(--border); color: var(--text-dim); font-size: 11.5px; padding: 5px 10px; }
+  .btn svg { width: 16px; height: 16px; }
+  .btn:hover { background: #253853; border-color: #577197; }
+  .btn.primary { background: #2461d1; border-color: #3776ed; color: white; }
+  .btn.primary:hover { background: #2c6ce2; }
+  .btn.good { background: var(--good-soft); color: var(--good); border-color: #236455; }
+  .btn.good:hover { background: #194a40; }
+  .btn.danger { background: #ad2638; border-color: #ec5367; color: white; }
+  .btn.danger:hover { background: #ce2b40; }
+  .btn.ghost { background: transparent; color: var(--accent); }
+  .btn.ghost:hover { background: var(--accent-soft); }
+  .controls-bar { margin: 16px 0; }
+  .controls-bar + .controls-bar { border-top: 1px solid var(--border); padding-top: 16px; }
 
-  /* Tables */
-  .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 9px; background: #0b111b; }
-  table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
-  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid rgba(30, 45, 68, 0.7); }
-  th { color: var(--muted); font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; background: rgba(17, 26, 41, 0.8); }
+  /* Tables and data fields */
+  .table-wrap { overflow: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--inset); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; overflow-wrap: normal; }
+  th, td { text-align: left; vertical-align: top; padding: 12px 14px; border-bottom: 1px solid var(--border); }
+  th { background: #172437; white-space: nowrap; }
+  th, .k { color: var(--text-dim); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .055em; }
   tr:last-child td { border-bottom: none; }
-  tbody tr:hover { background: rgba(59, 130, 246, 0.05); }
-  .mono { font-family: var(--mono); }
-  .num-good { color: var(--good); font-weight: 600; }
-  .num-bad { color: var(--bad); font-weight: 600; }
-
-  /* Key-Value Grids */
-  .kv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
-  .kv-item { background: #0a1019; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
-  .kv-item .k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
-  .kv-item .v { font-family: var(--mono); font-size: 14px; font-weight: 600; margin-top: 4px; color: var(--text); }
-
-  /* Raw JSON collapsible */
-  details.raw-toggle { margin-top: 14px; }
-  details.raw-toggle summary {
-    cursor: pointer; font-size: 12px; color: var(--muted); user-select: none;
-    padding: 6px 0; font-weight: 600;
+  tbody tr:hover { background: #142135; }
+  .mono, pre { font-family: var(--mono); }
+  .num-good { color: var(--good); }
+  .num-bad { color: var(--bad); }
+  .kv-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 10px; }
+  .kv-item, .limit { background: var(--inset); border: 1px solid var(--border); border-radius: 9px; padding: 13px 15px; }
+  .v { font-size: 15px; font-weight: 600; margin-top: 4px; }
+  .limits { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 18px; }
+  .limit .v { font-size: 20px; }
+  .limit small { font-size: 13px; color: var(--muted); font-weight: 400; }
+  .policy-fields { display: flex; flex-wrap: wrap; gap: 16px 26px; justify-content: space-between; }
+  .policy-fields .v { font-size: 14px; }
+  .policy-id { font: 12px var(--mono); color: var(--muted); }
+  .checks { margin-block: 12px; }
+  .checks .v { font-size: 14px; }
+  .alert {
+    margin: 10px 0; padding: 11px 14px; border-radius: 8px; border-left: 3px solid currentColor;
+    color: var(--bad); background: var(--bad-soft); font-size: 13px;
   }
-  details.raw-toggle summary:hover { color: var(--text-dim); }
-  pre {
-    background: #060a10; border: 1px solid var(--border);
-    padding: 14px; border-radius: 9px; overflow: auto;
-    font-family: var(--mono); font-size: 11.5px; line-height: 1.5;
-    max-height: 420px; color: #c7d5e8; margin: 8px 0 0;
+  .alert.pending { background: var(--warn-soft); color: var(--warn); }
+  .alert[hidden] { display: none; }
+  .empty-state { padding: 28px 16px; color: var(--muted); font-size: 13px; text-align: center;
+    border: 1px dashed var(--border-strong); border-radius: 9px; background: var(--inset); }
+  #paired-coverage { margin: 0 0 18px; white-space: pre-wrap; }
+  #hypothetical-signals { display: grid; gap: 6px; }
+  .strategy { min-width: 0; background: var(--inset); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+  .strategy h4 { margin: 0; font: 600 14px var(--mono); color: var(--accent); }
+  .strategy h4 small { font-weight: 400; color: var(--muted); }
+  .strategy .card-header { margin: 0 0 8px; }
+  .strategy p { margin: 0 0 14px; color: var(--text-dim); }
+  .strategy > div:not(.card-header) { font-size: 13px; margin-top: 6px; }
+  .strategy pre { white-space: pre-wrap; }
+  .strategy .raw-toggle { margin-top: 10px; }
+  .strategy .raw-toggle + .raw-toggle { margin-top: 0; }
+  #str-summary { margin-bottom: 16px; }
+  #str-table-wrap { align-items: start; }
+  @media (min-width: 1000px) {
+    #str-table-wrap { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 1240px) {
+    nav button { padding-inline: 7px; font-size: 12px; }
+    nav button:last-child { position: sticky; right: 0; background: var(--inset); box-shadow: -8px 0 10px var(--inset); }
+    nav { scroll-padding-right: 100px; }
+  }
+  @media (min-width: 900px) and (min-height: 650px) {
+    .masthead { position: sticky; top: 0; z-index: 10; }
+    html { scroll-padding-top: 160px; }
   }
 
-  .empty-state {
-    text-align: center; padding: 28px 16px; color: var(--muted); font-size: 13px;
-    border: 1px dashed var(--border); border-radius: 9px; background: rgba(10, 16, 25, 0.5);
+  /* Keep every disclosure consistent, including the two Overview rows. */
+  .raw-toggle { margin-top: 16px; border-top: 1px solid var(--border); }
+  .raw-toggle + .raw-toggle, .raw-toggle:first-child { margin-top: 0; }
+  .raw-toggle:first-child { border: none; }
+  .raw-toggle:last-child { margin-bottom: -10px; }
+  .raw-toggle[open] { padding-bottom: 12px; }
+  .raw-toggle summary {
+    display: flex; gap: 12px; align-items: center; padding: 13px 6px;
+    list-style: none; cursor: pointer; color: var(--text-dim); user-select: none;
+    font-size: 13px; font-weight: 600; line-height: 20px; border-radius: 6px;
   }
+  .raw-toggle summary::-webkit-details-marker { display: none; }
+  .raw-toggle summary::before {
+    content: ''; width: 6px; height: 6px; border-right: 1.5px solid; border-bottom: 1.5px solid;
+    transform: rotate(-45deg); transition: transform .15s; flex: none; margin: 0 2px;
+  }
+  .raw-toggle[open] summary::before { transform: rotate(45deg) translate(-1px, -1px); }
+  .raw-toggle[open] summary { color: var(--accent); }
+  .raw-toggle summary:hover { color: var(--accent); background: #ffffff06; }
+  .count { color: var(--text-dim); font-size: 11px; border-radius: 6px; padding-inline: 7px; background: var(--border); }
+  pre, .history {
+    background: var(--inset); border: 1px solid var(--border); border-radius: 9px;
+    overflow: auto; max-height: min(420px, 50vh); color: #ccdaed; margin: 0;
+    font-size: 12.5px; line-height: 1.6; padding: 14px;
+  }
+  .history { list-style: none; padding: 0; }
+  .history li { padding: 10px 14px; white-space: pre-wrap; }
+  .history li + li { border-top: 1px solid var(--border); }
+  .history time { font: 12px var(--mono); color: var(--muted); margin-right: 14px; }
   .toast {
-    position: fixed; right: 20px; bottom: 20px; z-index: 50;
-    padding: 10px 16px; border-radius: 9px; font-size: 12.5px; font-weight: 600;
-    background: var(--panel); border: 1px solid var(--border-strong); color: var(--text);
-    box-shadow: var(--shadow); opacity: 0; transform: translateY(10px);
-    transition: all 0.2s ease; pointer-events: none;
+    position: fixed; right: 20px; bottom: 20px; max-width: min(420px, 90vw); z-index: 50;
+    padding: 12px 16px; border-radius: 9px; font-size: 13px; font-weight: 600;
+    background: var(--panel); border: 1px solid var(--border-strong); box-shadow: 0 10px 30px #0005;
+    opacity: 0; transform: translateY(10px); transition: opacity .2s, transform .2s; pointer-events: none;
   }
   .toast.show { opacity: 1; transform: translateY(0); }
+
+  @media (max-width: 1000px) {
+    .grid, .checks, .policy-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .policy-fields { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .card { padding: 16px; }
+    .hdr-right { margin-left: auto; }
+    .limit { padding: 12px; }
+  }
+  @media (max-width: 700px) {
+    :root { --gap: 12px; }
+    main { padding-top: 16px; }
+    .brand { gap: 10px; }
+    h1 { font-size: 16px; }
+    .sub { font-size: 11px; }
+    .hdr-right { margin: 0; gap: 6px; }
+    .clock-pill { order: 1; font-size: 11px; }
+    .badge { font-size: 10px; padding: 4px 7px; }
+    .grid .card { padding: 13px; }
+    .grid h3, .subtext, .progress-meta { font-size: 12px; }
+    .grid h3 svg { display: none; }
+    .metric { font-size: 19px; }
+    .limits { grid-template-columns: 1fr; gap: 8px; }
+    .policy-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    .btn { min-height: 44px; }
+    .controls-bar .btn { flex: 1 1 165px; }
+    .history time { display: block; margin: 0 0 4px; }
+  }
+  @media (max-width: 420px) {
+    .grid { grid-template-columns: 1fr; }
+    .grid .card { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 6px; }
+    .grid .card > :is(.subtext, .progress-wrap) { width: 100%; margin: 0; }
+    .metric { margin: 0; font-size: 17px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before { transition: none !important; }
+  }
 </style>
 </head>
 <body>
 
+<div class="masthead">
 <header>
   <div class="brand">
-    <div class="logo-mark">NB</div>
+    <div class="logo-mark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6v3m0 7v3M3 9h4v7H3zM12 2v3m0 7v4M10 5h4v7h-4zM19 8v3m0 7v4m-2-11h4v7h-4z"/></svg></div>
     <div>
-      <h1>NIFTY &amp; BANKNIFTY Options — Quantitative Terminal</h1>
-      <div class="sub">Autonomous Paper Trading · Long Options Only · ₹50,000 Fixed Risk Baseline</div>
+      <h1>NIFTY &amp; BANKNIFTY Options</h1>
+      <div class="sub">Quantitative terminal · Long options only · Paper trading</div>
     </div>
   </div>
   <div class="hdr-right">
@@ -226,8 +269,8 @@
   </div>
 </header>
 
-<nav id="tabs">
-  <button class="active" data-tab="overview">1. Overview</button>
+<nav id="tabs" aria-label="Terminal sections">
+  <button class="active" aria-current="page" data-tab="overview">1. Overview</button>
   <button data-tab="intelligence">2. Market Intelligence</button>
   <button data-tab="strategies">3. Strategy Lab</button>
   <button data-tab="paper">4. Paper Trading</button>
@@ -237,40 +280,53 @@
   <button data-tab="audit">8. Audit &amp; Logs</button>
   <button data-tab="controls">9. Controls</button>
 </nav>
+</div>
 
 <main>
+  <div id="refresh-error" class="alert" role="alert" hidden>Dashboard refresh failed. Displayed values may be stale. Retrying automatically.</div>
   <!-- 1. SYSTEM OVERVIEW -->
   <section id="sec-overview" class="section active">
     <div class="grid">
       <div class="card">
-        <h3>Operating Mode &amp; Session</h3>
+        <h3>Operating mode <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 8 9-5 9 5-9 5zM3 12l9 5 9-5M3 16l9 5 9-5"/></svg></h3>
         <div class="metric" id="ov-mode">-</div>
         <div class="subtext" id="ov-session">-</div>
       </div>
       <div class="card">
-        <h3>FYERS Market Data API</h3>
+        <h3>FYERS market data <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg></h3>
         <div class="metric" id="ov-fyers">-</div>
         <div class="subtext" id="ov-fyers-detail">-</div>
       </div>
       <div class="card">
-        <h3>MegaBull Paper API</h3>
+        <h3>MegaBull paper API <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a5 5 0 0 1-.8-9.9 6 6 0 0 1 11.6 1.2A4.4 4.4 0 0 1 18 18h-1m-5 3v-9m-3 3 3-3 3 3"/></svg></h3>
         <div class="metric" id="ov-mb">-</div>
         <div class="subtext" id="ov-mb-detail">-</div>
       </div>
       <div class="card">
-        <h3>Market Status &amp; Baseline</h3>
+        <h3>Market status <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></h3>
         <div class="metric" id="ov-market">-</div>
-        <div class="subtext" id="ov-cap">Capital Baseline: ₹50,000</div>
+        <div class="subtext" id="ov-cap">—</div>
       </div>
     </div>
 
-    <div class="card" style="margin-bottom:18px;">
+    <div class="card">
       <div class="card-header">
-        <h3>Approved Risk Policy &amp; Safety Guardrails</h3>
-        <button class="btn primary" onclick="sendControl('refresh_connectivity', {})">Re-check Provider Connectivity</button>
+        <h3><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4 6v5c0 5 4 8 8 10 4-2 8-5 8-10V6zM9 12l2 2 4-4"/></svg> Risk policy</h3>
+        <span class="policy-id" id="ov-policy-hash"></span>
       </div>
-      <div class="kv-grid" id="ov-policy-grid"></div>
-      <div id="ov-warnings-box" style="margin-top:12px;"></div>
+      <div id="ov-policy-grid"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h3><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6l2 2 4-4m-6 9 2 2 4-4m-6 9 2 2 4-4M13 6h8m-8 7h8m-8 7h8"/></svg> Pre-market checks <span id="ov-check-status" class="badge">Pending</span></h3>
+        <button class="btn ghost" onclick="sendControl('refresh_connectivity', {})"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 4v6h-6M3 20v-6h6M4 9a8.5 8.5 0 0 1 16-1l1 2M3 14l1 2a8.5 8.5 0 0 0 16-1"/></svg> Re-check Provider Connectivity</button>
+      </div>
+      <div id="ov-warnings-box"></div>
+      <details class="raw-toggle" id="ov-history" hidden>
+        <summary>Warning history <span id="ov-history-count" class="count"></span></summary>
+        <ul class="history" id="ov-history-list" aria-label="Historical warnings" tabindex="0"></ul>
+      </details>
       <details class="raw-toggle">
         <summary>View Raw Overview JSON</summary>
         <pre id="ov-json">Loading...</pre>
@@ -280,7 +336,7 @@
 
   <!-- 2. MARKET INTELLIGENCE -->
   <section id="sec-intelligence" class="section">
-    <div class="card" style="margin-bottom:18px;">
+    <div class="card">
       <div class="card-header">
         <h3>Cross-Index &amp; Live Signal Summary</h3>
         <span class="badge" id="int-halt-badge">AWAITING TICKS</span>
@@ -305,7 +361,8 @@
         <h3>Registered Strategies &amp; Two-Stage Qualification</h3>
         <button class="btn ghost" onclick="refreshAll()">Refresh</button>
       </div>
-      <div id="str-table-wrap"></div>
+      <div class="subtext" id="str-summary"></div>
+      <div id="str-table-wrap" class="grid-2"></div>
       <details class="raw-toggle">
         <summary>View Raw Strategy JSON</summary>
         <pre id="str-json">Loading...</pre>
@@ -341,7 +398,7 @@
       <div class="card">
         <h3>Current Equity</h3>
         <div class="metric" id="pf-eq">-</div>
-        <div class="subtext">Baseline ₹50,000 fixed capital</div>
+        <div class="subtext" id="pf-base">—</div>
       </div>
       <div class="card">
         <h3>Realized PnL Today</h3>
@@ -363,7 +420,7 @@
         <h3>Trades Today</h3>
         <div class="metric" id="pf-cnt">-</div>
         <div class="progress-wrap">
-          <div class="progress-meta"><span>Daily Trade Cap</span><span>Max 3</span></div>
+          <div class="progress-meta"><span>Daily Trade Cap</span><span id="pf-max">—</span></div>
           <div class="progress-track"><div class="progress-fill" id="pf-cnt-bar" style="width:0%"></div></div>
         </div>
       </div>
@@ -391,7 +448,7 @@
         <h3>Discovery, Cost-Aware Backtests &amp; Stage A Qualification</h3>
         <button class="btn primary" onclick="sendControl('run_research', {allow_bsm_proxy: true})">Run Offline Discovery &amp; Qualification (Archived Sessions)</button>
       </div>
-      <div id="res-table-wrap"><div class="empty-state">Click "Run Offline Discovery &amp; Qualification" to evaluate the 7 archived March 2026 sessions.</div></div>
+      <div id="res-table-wrap"><div class="empty-state">Click "Run Offline Discovery &amp; Qualification" to evaluate archived sessions.</div></div>
       <details class="raw-toggle">
         <summary>View Raw Research JSON</summary>
         <pre id="res-json">Click above to evaluate archived sessions.</pre>
@@ -432,16 +489,20 @@
   <section id="sec-controls" class="section">
     <div class="card">
       <h3>Operational &amp; Safety Controls</h3>
-      <p class="subtext" style="margin-bottom:14px;">
+      <p class="subtext">
         Paper mode remains strictly locked to Stage-A qualified strategies with observed option evidence. Shadow mode evaluates live or archived signals without placing orders.
       </p>
       <div class="controls-bar">
         <button class="btn" onclick="sendControl('set_mode', {mode:'shadow'})">Set Shadow Mode</button>
         <button class="btn primary" onclick="sendControl('set_mode', {mode:'paper'})">Set Paper Mode</button>
+      </div>
+      <div class="controls-bar">
         <button class="btn" onclick="sendControl('pause', {})">Pause Entries</button>
         <button class="btn good" onclick="sendControl('resume', {})">Resume</button>
         <button class="btn" onclick="sendControl('clear_intervention', {note:'operator_approved'})">Clear Crash/Intervention Latch</button>
         <button class="btn primary" onclick="sendControl('refresh_connectivity', {})">Refresh Connectivity</button>
+      </div>
+      <div class="controls-bar">
         <button class="btn danger" onclick="sendControl('emergency_stop', {})">EMERGENCY SHUTDOWN</button>
       </div>
       <details class="raw-toggle" open>
@@ -452,16 +513,20 @@
   </section>
 </main>
 
-<div id="toast" class="toast"></div>
+<div id="toast" class="toast" role="status"></div>
 
 <script>
 const tabButtons = document.querySelectorAll('#tabs button');
 const sections = document.querySelectorAll('.section');
 tabButtons.forEach(btn => btn.addEventListener('click', () => {
-  tabButtons.forEach(b => b.classList.remove('active'));
-  sections.forEach(s => s.classList.remove('active'));
-  btn.classList.add('active');
-  document.getElementById('sec-' + btn.dataset.tab).classList.add('active');
+  tabButtons.forEach(b => {
+    b.classList.toggle('active', b === btn);
+    if (b === btn) b.setAttribute('aria-current', 'page');
+    else b.removeAttribute('aria-current');
+  });
+  btn.scrollIntoView({block: 'nearest', inline: 'nearest'});
+  sections.forEach(section => section.classList.toggle('active', section.id === 'sec-' + btn.dataset.tab));
+  window.scrollTo(0, 0);
 }));
 
 function esc(s) {
@@ -477,6 +542,7 @@ function showToast(msg) {
 
 async function getJson(url) {
   const r = await fetch(url);
+  if (!r.ok) throw new Error('Dashboard request failed ' + r.status);
   return await r.json();
 }
 
@@ -514,25 +580,104 @@ function renderBadge(label, cls) {
   return '<span class="badge ' + cls + '"><span class="dot"></span>' + esc(label) + '</span>';
 }
 
-function renderPolicy(policy, remaining, fingerprint) {
-  if (!policy) return '';
-  const items = [
-    ['Starting Capital', '₹' + Number(policy.starting_capital_inr).toLocaleString('en-IN')],
-    ['Max Risk / Trade', '₹' + policy.planned_trade_risk_inr + ' (' +
-        (100 * policy.planned_trade_risk_inr / policy.starting_capital_inr) + '%)'],
-    ['Remaining Daily Loss', remaining ? '₹' + remaining.daily : 'Unknown'],
-    ['Remaining Aggregate Risk', remaining ? '₹' + remaining.aggregate : 'Unknown'],
-    ['Remaining Drawdown', remaining ? '₹' + remaining.drawdown : 'Unknown'],
-    ['Aggregate Risk Limit', '₹' + policy.aggregate_open_risk_limit_inr],
-    ['Daily Loss Limit', '₹' + policy.daily_loss_limit_inr + ' (' + (100 * policy.daily_loss_limit_inr / policy.starting_capital_inr) + '%)'],
-    ['Max Drawdown', '₹' + policy.baseline_drawdown_limit_inr + ' (' + (100 * policy.baseline_drawdown_limit_inr / policy.starting_capital_inr) + '%)'],
-    ['Policy SHA-256 prefix', fingerprint?.slice(0, 12) || 'Unknown'],
-    ['Max Open Positions', policy.max_open_positions],
-    ['Max Trades / Day', policy.max_completed_trades_per_day],
-    ['Min Net R:R', '1 : ' + policy.initial_min_net_reward_per_risk],
-    ['Permitted Scope', (policy.permitted_entries || []).join(', ') + ' (Intraday)'],
+function money(value) {
+  return value == null || !Number.isFinite(Number(value)) ? 'Unknown' :
+    '₹' + Number(value).toLocaleString('en-IN', {maximumFractionDigits: 2});
+}
+
+function renderPolicy(policy, remaining) {
+  if (!policy) return '<div class="empty-state">Risk policy unavailable</div>';
+  const percent = value => (100 * value / policy.starting_capital_inr).toLocaleString('en-IN') + '%';
+  const limits = [
+    ['Daily loss limit', policy.daily_loss_limit_inr, remaining?.daily],
+    ['Baseline drawdown limit', policy.baseline_drawdown_limit_inr, remaining?.drawdown],
+    ['Aggregate open risk limit', policy.aggregate_open_risk_limit_inr, remaining?.aggregate],
+  ].map(([label, cap, left]) => {
+    const available = left != null && Number.isFinite(Number(left)) && cap > 0;
+    const pct = available ? Math.min(100, Math.max(0, 100 * left / cap)) : 0;
+    const tone = pct <= 20 ? 'bad' : pct <= 60 ? 'warn' : '';
+    return '<div class="limit"><div class="k">' + label + '</div>' +
+      '<div class="v">' + money(cap) + ' <small>· ' + percent(cap) + ' of capital</small></div>' +
+      '<div class="progress-wrap"><div class="progress-meta"><span>Remaining</span><span>' + money(left) + '</span></div>' +
+      (available ? '<div class="progress-track"><div class="progress-fill ' + tone + '" style="width:' + pct + '%"></div></div>' : '') +
+      '</div></div>';
+  });
+  const fields = [
+    ['Starting capital', money(policy.starting_capital_inr)],
+    ['Max risk / trade', money(policy.planned_trade_risk_inr) + ' · ' + percent(policy.planned_trade_risk_inr)],
+    ['Min net R:R', '1 : ' + policy.initial_min_net_reward_per_risk],
+    ['Max trades / day', policy.max_completed_trades_per_day],
+    ['Max open positions', policy.max_open_positions],
+    ['Permitted entries', (policy.permitted_entries || []).join(', ') + ' (Intraday)'],
   ];
-  return items.map(([k, v]) => '<div class="kv-item"><div class="k">' + esc(k) + '</div><div class="v">' + esc(v) + '</div></div>').join('');
+  return '<div class="limits">' + limits.join('') + '</div><div class="policy-fields">' +
+    fields.map(([k, v]) => '<div><div class="k">' + esc(k) + '</div><div class="v">' + esc(v) + '</div></div>').join('') + '</div>';
+}
+
+function statusLabel(value) {
+  const label = String(value || 'unknown').replace(/_/g, ' ');
+  return label.charAt(0).toUpperCase() + label.slice(1);
+}
+
+const ist = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric',
+  hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
+});
+
+function timestamp(value) {
+  const date = new Date(value);
+  return !value || isNaN(date) ? esc(value) :
+    '<time datetime="' + esc(value) + '" title="' + esc(value) + '">' + ist.format(date) + ' IST</time>';
+}
+
+function renderProvider(id, provider, detail) {
+  const el = document.getElementById(id);
+  const status = provider.connected ? 'connected' : provider.status;
+  const optional = status === 'not_required';
+  const pending = ['checking', 'deferred', 'token_expired'].includes(status);
+  el.textContent = statusLabel(status);
+  el.style.color = provider.connected ? 'var(--good)' : pending ? 'var(--warn)' :
+    optional || !status ? 'var(--text-dim)' : 'var(--bad)';
+  document.getElementById(id + '-detail').textContent = provider.connected ? detail :
+    provider.error || (optional ? 'Skipped in this mode' : 'Not verified');
+}
+
+function renderPreflight(ov) {
+  const checks = ov.pre_market_checks || {};
+  const checking = checks.status === 'checking';
+  const blockers = ov.pre_market_blockers || [];
+  const badge = document.getElementById('ov-check-status');
+  const passed = ov.pre_market_passed && !blockers.length;
+  badge.className = 'badge ' + (passed ? 'good' : blockers.length && !checking ? 'bad' : 'warn');
+  badge.textContent = passed ? 'Passed' : checking ? 'Checking' : blockers.length ? 'Blocked' : 'Pending';
+  const steps = [
+    ['FYERS master', checks.master, checks.master_contracts],
+    ['Account', checks.account],
+    ['Reconciliation', checks.reconciliation],
+    ['Instrument mapping', checks.mapping, checks.mapped_contracts],
+  ];
+  const verification = checks.master ? '<div class="checks">' + steps.map(([name, status, count]) => {
+    const tone = ['verified', 'connected'].includes(status) ? 'num-good' :
+      ['failed', 'overdue', 'retry_scheduled'].includes(status) ? 'num-bad' : '';
+    return '<div><div class="k">' + name + '</div><div class="v ' + tone + '">' + esc(statusLabel(status)) +
+      (count == null ? '' : ' · ' + esc(count)) + '</div></div>';
+  }).join('') + '</div>' : '';
+  const note = [checks.trigger && esc(statusLabel(checks.trigger)), timestamp(checks.checked_utc),
+    checks.mapping_retry_utc && 'Retry after ' + timestamp(checks.mapping_retry_utc)].filter(Boolean).join(' · ');
+  document.getElementById('ov-warnings-box').innerHTML = verification +
+    (note ? '<div class="subtext">' + note + '</div>' : '') +
+    blockers.map(msg => '<div class="alert' + (checking ? ' pending' : '') + '">' +
+      (checking ? 'Checking · ' : 'Pre-market blocker · ') + esc(msg) + '</div>').join('');
+
+  // Keep the disclosure and its scroll container mounted across polling cycles.
+  const history = document.getElementById('ov-history');
+  const warnings = ov.warnings || [];
+  history.hidden = !warnings.length;
+  document.getElementById('ov-history-count').textContent = warnings.length;
+  document.getElementById('ov-history-list').innerHTML = warnings.map(message => {
+    const parts = /^(\d{4}-\d\d-\d\dT\S+)\s+([\s\S]*)$/.exec(message);
+    return '<li>' + (parts ? timestamp(parts[1]) + ' ' + esc(parts[2]) : esc(message)) + '</li>';
+  }).join('');
 }
 
 function renderIntelligence(intel) {
@@ -542,6 +687,7 @@ function renderIntelligence(intel) {
   if (!intel || intel.status === 'INSUFFICIENT DATA') {
     badge.className = 'badge warn';
     badge.textContent = 'AWAITING MARKET TICKS';
+    sumGrid.innerHTML = '<div class="empty-state">Waiting for market ticks to populate multi-timeframe analytics.</div>';
     wrap.innerHTML = '';
     return;
   }
@@ -572,13 +718,19 @@ function renderIntelligence(intel) {
   }).join('');
 }
 
-function renderStrategies(str, res, ov) {
+function renderStrategies(str) {
+  const wrap = document.getElementById('str-table-wrap');
+  const summaryEl = document.getElementById('str-summary');
   const list = str.strategies || [];
   if (!list.length) {
-    document.getElementById('str-table-wrap').innerHTML = '<div class="empty-state">No strategies registered.</div>';
+    summaryEl.textContent = '';
+    wrap.innerHTML = '<div class="empty-state">No strategies registered.</div>';
     return;
   }
+  const expanded = new Map([...wrap.querySelectorAll('details[open]')].map(el =>
+    [el.dataset.key, el.querySelector('pre').scrollTop]));
   const rows = list.map(s => {
+    const key = esc(s.strategy_id + '@' + s.version);
     const q = s.qualification;
     const stageA = s.stage_a === "STAGE_A_ELIGIBLE" ? renderBadge('STAGE A ELIGIBLE', 'good') : renderBadge(s.stage_a || 'PENDING', 'warn');
     const ev = s.evaluation || {};
@@ -594,8 +746,9 @@ function renderStrategies(str, res, ov) {
       walk_forward: wf, sensitivity: q?.sensitivity, stage_b: forward,
       feasibility: grid, paper_blockers: str.paper_blockers, paper_checks: str.paper_checks, last_decision_blockers: str.last_decision_blockers,
       latest_session_blockers: str.pre_market_blockers, pending_audits: str.pending_audits};
-    return '<tr><td class="mono">' + esc(s.strategy_id) + '</td><td class="mono">' + esc(s.version) + '</td><td>' + stageA +
-      '<div>' + esc(s.assessment_status || 'pending') + ' · ' + esc(s.assessed_at || 'no assessment recorded') + '</div>' +
+    return '<article class="strategy"><div class="card-header"><h4>' + esc(s.strategy_id) + ' <small>v' +
+      esc(s.version) + '</small></h4>' + stageA + '</div><p>' + esc(s.description) + '</p>' +
+      '<div><strong>Stage A</strong> · ' + esc(statusLabel(s.assessment_status || 'pending')) + ' · ' + (timestamp(s.assessed_at) || 'No assessment recorded') + '</div>' +
       (q ? '<div>' + esc(q.evidence?.sessions?.length ?? 'unknown') + ' assessed sessions · ' + esc(s.folds ?? 'unknown') + '/' + esc(str.criteria?.min_walk_forward_folds) +
       ' folds · ' + esc(s.oos ?? 'unknown') + '/' + esc(str.criteria?.min_oos_trades_stage_a) + ' OOS trades</div>' : '') +
       '<div>' + esc(ev.evaluated ?? 'unknown') + ' evaluations · ' + esc(ev.signals ?? 'unknown') + ' signals · ' +
@@ -606,17 +759,26 @@ function renderStrategies(str, res, ov) {
       (risk ? '<div>Latest hypothetical risk ₹' + esc(risk.planned_loss_inr) + ' · reward ₹' + esc(risk.net_reward_inr) +
       ' · net ' + esc(plan.net_reward_to_risk) + '× · costs ₹' + esc(risk.loss_cost_inr) + ' loss / ₹' +
       esc(risk.win_cost_inr) + ' win</div>' : '') +
-      '<div>' + esc(ev.latest_utc || 'Waiting for data') + ' ' + esc((ev.latest_blockers || []).join(', ')) + '</div>' +
-      '<div>Paper · ' + esc(paper) + ' · Stage B ' + esc(forward?.status || 'unavailable') + ' · ' + esc(forward?.observed_paper_trades ?? 'unknown') + '/' + esc(str.criteria?.min_paper_trades_stage_b) + '</div>' +
-      '<details><summary>Metrics, thresholds and rejection reasons</summary><pre>' + esc(JSON.stringify(details, null, 2)) +
-      '</pre></details></td><td>' + esc(s.description) + '</td><td class="mono">' + esc(JSON.stringify(s.parameters)) + '</td></tr>';
+      '<div>' + (timestamp(ev.latest_utc) || 'Waiting for data') + ' ' + esc((ev.latest_blockers || []).join(', ')) + '</div>' +
+      '<div><strong>Paper</strong> · ' + esc(paper) + ' · Stage B ' + esc(forward?.status || 'unavailable') + ' · ' + esc(forward?.observed_paper_trades ?? 'unknown') + '/' + esc(str.criteria?.min_paper_trades_stage_b) + '</div>' +
+      '<details class="raw-toggle" data-key="params-' + key + '"><summary>Strategy parameters</summary><pre>' +
+      esc(JSON.stringify(s.parameters, null, 2)) + '</pre></details>' +
+      '<details class="raw-toggle" data-key="checks-' + key + '"><summary>Metrics, thresholds and rejection reasons</summary><pre>' + esc(JSON.stringify(details, null, 2)) +
+      '</pre></details></article>';
   }).join('');
   const inv = str.inventory || {};
   const summary = inv.status !== 'verified' ? 'Evidence inventory unavailable' :
     (inv.current?.expected_minutes ? inv.current.captured_minutes + '/' + inv.current.expected_minutes + ' today · ' : '') +
     inv.total + ' verified minutes · ' + inv.complete.length + ' complete sessions · ' + inv.incomplete.length +
     ' incomplete past sessions · See Research for minute gaps. ' + (str.experiment_error || str.next_check || 'Registry unavailable');
-  document.getElementById('str-table-wrap').innerHTML = '<p>' + esc(summary) + '</p><div class="table-wrap"><table><thead><tr><th>Strategy ID</th><th>Version</th><th>Qualification</th><th>Description</th><th>Parameters</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+  summaryEl.textContent = summary;
+  wrap.innerHTML = rows;
+  wrap.querySelectorAll('details').forEach(el => {
+    if (expanded.has(el.dataset.key)) {
+      el.open = true;
+      el.querySelector('pre').scrollTop = expanded.get(el.dataset.key);
+    }
+  });
 }
 
 function renderPaper(pap) {
@@ -647,8 +809,9 @@ function renderResearch(res) {
     const outcome = row.selected?.option_symbol || row.blockers.join(', ') || 'No selection';
     return row.strategy_id + ' · ' + row.signals.length + ' signals · ' + outcome;
   });
-  document.getElementById('hypothetical-signals').textContent =
-    signals.join(' | ') || study?.status || 'Waiting for paired evidence';
+  document.getElementById('hypothetical-signals').innerHTML = signals.length
+    ? signals.map(line => '<div>' + esc(line) + '</div>').join('')
+    : esc(study?.status || 'Waiting for paired evidence');
   const coverage = res.evidence_coverage || [];
   document.getElementById('paired-coverage').textContent = coverage.map(day =>
     day.session + ' · ' + day.captured_minutes + '/' + day.expected_minutes + ' verified minutes · ' +
@@ -671,11 +834,13 @@ function renderResearch(res) {
 
 function renderData(dat) {
   const disk = dat.disk || {};
+  const provider = (label, info) => [label, info?.connected ? 'Online' : statusLabel(info?.status),
+    info?.error || (info?.connected ? 'Read-only verified' : 'Not verified')];
   document.getElementById('dat-summary-grid').innerHTML = [
     ['Disk Free Space', (disk.free_gb ?? '-') + ' GB', disk.healthy ? 'Healthy' : 'Low Space'],
     ['Verified Index Series', dat.sessions_count ?? 0, (dat.archive_issues || []).length ? 'Archive Issues Found' : '0 Archive Issues'],
-    ['FYERS Live Feed', dat.connectivity?.fyers?.connected ? 'ONLINE' : (dat.connectivity?.fyers?.status || 'OFFLINE').toUpperCase(), dat.connectivity?.fyers?.error || 'Read-only verified'],
-    ['MegaBull Paper API', dat.connectivity?.megabull?.connected ? 'ONLINE' : (dat.connectivity?.megabull?.status || 'OFFLINE').toUpperCase(), dat.connectivity?.megabull?.error || 'Read-only verified'],
+    provider('FYERS live feed', dat.connectivity?.fyers),
+    provider('MegaBull paper API', dat.connectivity?.megabull),
   ].map(([t, m, s]) => '<div class="card"><h3>' + esc(t) + '</h3><div class="metric">' + esc(m) + '</div><div class="subtext">' + esc(s) + '</div></div>').join('');
 
   const sessions = dat.sessions || [];
@@ -707,7 +872,7 @@ async function refreshAll() {
       getJson('/api/data-centre'), getJson('/api/audit')
     ]);
 
-    document.getElementById('hdr-updated').textContent = 'Updated: ' + new Date().toLocaleTimeString();
+    const refreshedAt = new Date().toLocaleTimeString('en-GB', {timeZone: 'Asia/Kolkata'});
     const str = res.progress || {};
     const hdrMode = document.getElementById('hdr-mode');
     hdrMode.className = 'badge ' + (ov.mode === 'paper' ? 'good' : 'info');
@@ -718,40 +883,24 @@ async function refreshAll() {
     hdrSt.className = 'badge ' + ((ov.emergency_stop || ov.crash_uncertain) ? 'bad' : ov.paused ? 'warn' : ov.session_active ? 'good' : 'info');
     hdrSt.innerHTML = '<span class="dot"></span>STATUS: ' + esc(st);
 
-    document.getElementById('ov-mode').textContent = (ov.mode || '-').toUpperCase();
-    document.getElementById('ov-session').textContent = (ov.session_active ? 'Monitoring ' : 'Standby ') + (ov.last_phase || 'idle') + ' | Heartbeat ' + (ov.heartbeat_fresh ? ov.heartbeat_age_seconds + 's ago' : 'missing or stale') + ' | Pre-market ' + (ov.pre_market_passed ? 'passed' : 'pending or blocked');
+    document.getElementById('ov-mode').textContent = statusLabel(ov.mode);
+    document.getElementById('ov-session').textContent = (ov.session_active ? 'Monitoring' : 'Standby') +
+      ' · ' + statusLabel(ov.last_phase || 'idle') + ' · Heartbeat ' +
+      (ov.heartbeat_fresh ? ov.heartbeat_age_seconds + 's ago' : 'missing or stale');
 
     const fy = ov.connectivity?.fyers || {};
-    const fyLabels = {connected: 'CONNECTED', token_expired: 'TOKEN EXPIRED', permission_denied: 'PERMISSION DENIED', missing_credentials: 'NO CREDENTIALS', unreachable: 'UNREACHABLE'};
-    const fyEl = document.getElementById('ov-fyers');
-    fyEl.textContent = fy.connected ? 'CONNECTED' : (fyLabels[fy.status] || (fy.status || 'offline').toUpperCase());
-    fyEl.style.color = fy.connected ? 'var(--good)' : (fy.token_expired ? 'var(--warn)' : 'var(--bad)');
-    document.getElementById('ov-fyers-detail').textContent = fy.connected ? ('Verified via ' + (fy.verified_via || 'quotes') + ' (' + (fy.symbol || 'NIFTY') + (fy.ltp ? ' · ' + fy.ltp : '') + ')') : (fy.error || 'Not verified');
-
+    renderProvider('ov-fyers', fy, 'Verified via ' + (fy.verified_via || 'quotes') + ' · ' +
+      (fy.symbol || 'NIFTY') + (fy.ltp ? ' · ' + fy.ltp : ''));
     const mb = ov.connectivity?.megabull || {};
-    const mbLabels = {connected: 'CONNECTED', auth_failed: 'AUTH FAILED', missing_credentials: 'NO CREDENTIALS', unreachable: 'UNREACHABLE'};
-    const mbEl = document.getElementById('ov-mb');
-    mbEl.textContent = mb.connected ? 'CONNECTED' : (mbLabels[mb.status] || (mb.status || 'offline').toUpperCase());
-    mbEl.style.color = mb.connected ? 'var(--good)' : 'var(--bad)';
-    document.getElementById('ov-mb-detail').textContent = mb.connected ? ('Verified via ' + (mb.verified_via || 'read-only API') + ' (Open: ' + (mb.open_orders ?? 0) + ', Pos: ' + (mb.positions ?? 0) + ')') : (mb.error || 'Not verified');
+    renderProvider('ov-mb', mb, 'Verified via ' + (mb.verified_via || 'read-only API') +
+      ' · Open orders ' + (mb.open_orders ?? '—') + ' · Positions ' + (mb.positions ?? '—'));
 
     const mkt = ov.market_status || {};
-    document.getElementById('ov-market').textContent = (mkt.phase || 'unknown').replace(/_/g, ' ').toUpperCase();
-    document.getElementById('ov-cap').textContent = (mkt.reason || '') + ' · Capital ₹' + Number(ov.policy?.starting_capital_inr || 50000).toLocaleString('en-IN');
-
-    document.getElementById('ov-policy-grid').innerHTML = renderPolicy(ov.policy, ov.remaining_inr, ov.policy_sha256);
-    const checks = ov.pre_market_checks || {};
-    const checking = checks.status === 'checking';
-    const blockers = (ov.pre_market_blockers || []).map(msg => '<div class="badge ' + (checking ? 'warn' : 'bad') +
-      '">' + (checking ? 'Checking · ' : 'Pre-market blocker · ') + esc(msg) + '</div>');
-    const verification = checks.master ? '<div>FYERS master ' + esc(checks.master) + ' (' + esc(checks.master_contracts) +
-      ') · Account ' + esc(checks.account) + ' · Reconciliation ' + esc(checks.reconciliation) +
-      ' · Mapping ' + esc(checks.mapping) + (checks.mapped_contracts ? ' (' + esc(checks.mapped_contracts) + ')' : '') +
-      ' · ' + esc(checks.trigger) + ' · ' + esc(checks.checked_utc) +
-      (checks.mapping_retry_utc ? ' · Retry after ' + esc(checks.mapping_retry_utc) : '') + '</div>' : '';
-    const history = (ov.warnings || []).map(msg => '<div>' + esc(msg) + '</div>').join('');
-    document.getElementById('ov-warnings-box').innerHTML = verification + blockers.join('') +
-      (history ? '<details><summary>Warning history</summary>' + history + '</details>' : '');
+    document.getElementById('ov-market').textContent = statusLabel(mkt.phase);
+    document.getElementById('ov-cap').textContent = [mkt.reason, 'Capital ' + money(ov.policy?.starting_capital_inr)].filter(Boolean).join(' · ');
+    document.getElementById('ov-policy-hash').textContent = 'SHA-256 · ' + (ov.policy_sha256?.slice(0, 12) || 'Unknown');
+    document.getElementById('ov-policy-grid').innerHTML = renderPolicy(ov.policy, ov.remaining_inr);
+    renderPreflight(ov);
 
     document.getElementById('ov-json').textContent = JSON.stringify(ov, null, 2);
     document.getElementById('int-json').textContent = JSON.stringify(intel, null, 2);
@@ -762,6 +911,8 @@ async function refreshAll() {
     document.getElementById('dat-json').textContent = JSON.stringify(dat, null, 2);
     document.getElementById('aud-json').textContent = JSON.stringify(aud, null, 2);
 
+    document.getElementById('pf-base').textContent = 'Capital baseline · ' + money(pf.starting_capital_inr);
+    document.getElementById('pf-max').textContent = pf.max_trades_per_day ?? '—';
     document.getElementById('pf-eq').textContent = '₹' + Number(pf.current_equity_inr || 0).toLocaleString('en-IN');
     const dayPnl = Number(pf.realized_pnl_today_inr || 0);
     const dayEl = document.getElementById('pf-day');
@@ -797,12 +948,17 @@ async function refreshAll() {
     ].map(([k, v]) => '<div class="kv-item"><div class="k">' + esc(k) + '</div><div class="v">' + esc(v) + '</div></div>').join('');
 
     renderIntelligence(intel);
-    renderStrategies(str, res, ov);
+    renderStrategies(str);
     renderPaper(pap);
     renderResearch(res);
     renderData(dat);
     renderAudit(aud);
-  } catch (e) { console.error(e); }
+    document.getElementById('hdr-updated').textContent = 'Updated ' + refreshedAt + ' IST';
+    document.getElementById('refresh-error').hidden = true;
+  } catch (e) {
+    document.getElementById('refresh-error').hidden = false;
+    console.error(e);
+  }
 }
 
 refreshAll();
