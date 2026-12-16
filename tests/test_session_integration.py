@@ -15,6 +15,7 @@ from urllib.request import Request, urlopen
 
 from trading.__main__ import main
 from trading.archive import json_digest
+from trading.costs import policy_fingerprint
 from trading.config import load_project_env, save_verified_pair
 from trading.dashboard import DashboardState, serve_dashboard
 from trading.execution import MegaBullClient, MegaBullExecutionError, PaperExecutionManager
@@ -114,7 +115,7 @@ class IntegrationTests(unittest.TestCase):
         self.rt.exec_mgr = mgr
         self.rt.state.mode = "paper"
         self.rt.fyers = None
-        mgr.active_position = Mock(status="OPEN", option_symbol="TEST", units=1, instrument_token="123")
+        mgr.active_position = Mock(status="OPEN", option_symbol="TEST", units=1, instrument_token="123", planned_loss_inr=100)
         self.rt.pause()
         tick = self.rt.advance_session(NOW)
         self.assertIn("pre_market_checks_required", tick["blockers"])
@@ -172,7 +173,9 @@ class IntegrationTests(unittest.TestCase):
     def test_registry_replay_identity_and_tampering(self):
         s = self.rt.strategies[0]
         evidence = {"sessions": ["fixture"]}
+        from trading.session_evidence import ASSESSMENT_VERSION
         report = dict(strategy_id=s.strategy_id, strategy_version=s.version, parameters=s.parameters,
+                      policy_sha256=policy_fingerprint(), assessment_version=ASSESSMENT_VERSION,
                       checks={"observed_option_data": True}, stage_a_eligible=True, status="STAGE_A_ELIGIBLE",
                       data_fidelity="observed_option_series", lifecycle_state="paper_entry_eligible",
                       evidence=evidence)
@@ -283,6 +286,7 @@ class IntegrationTests(unittest.TestCase):
             rt.state.active_session = day
             rt.last_poll_minute = next(minutes).astimezone(timezone.utc)
         def assess(rt, strategies, *, changed_only):
+            rt._registry_retry = False
             calls.append((rt.last_poll_minute.astimezone(IST).strftime("%H:%M"), changed_only, current_thread().name))
         workers = []
         def worker(**options):
@@ -342,7 +346,8 @@ class IntegrationTests(unittest.TestCase):
         rt = self.rt
         rt.use_db = True
         observations = ([], [], {}, {"sha256": "new"}, {"sessions": []})
-        new = dict(assessment_version=2, evidence=observations[3], coverage=observations[4],
+        from trading.session_evidence import ASSESSMENT_VERSION
+        new = dict(assessment_version=ASSESSMENT_VERSION, policy_sha256=policy_fingerprint(), evidence=observations[3], coverage=observations[4],
                    stage_a_eligible=False, walk_forward={})
         key = (strategy.strategy_id, strategy.version)
         rows = {}
@@ -524,7 +529,7 @@ class IntegrationTests(unittest.TestCase):
             rt.exec_mgr.submit_entry.assert_not_called()
             rt.qualified_strategy_ids.add(sid)
             rt._verified[sid] = "fixture"
-            rt.qualification_reports[sid] = {"parameters": s.parameters}
+            rt.qualification_reports[sid] = {"parameters": s.parameters, "policy_sha256": policy_fingerprint()}
             rt._registry_rows = Mock(return_value={(sid, s.version): (
                 "paper_entry_eligible", s.parameters, "fixture", rt.qualification_reports[sid])})
             rt.state.pre_market_passed = False
@@ -698,7 +703,7 @@ class IntegrationTests(unittest.TestCase):
         t_entry = bars_n[35].available_at_utc
         t_exit = bars_n[36].available_at_utc
         opt_series = {
-            # Higher-confidence BANKNIFTY exceeds INR 500 risk limit; NIFTY fits cleanly!
+            # Higher-confidence BANKNIFTY exceeds INR 1,500 risk limit; NIFTY fits cleanly!
             "NSE:BANKNIFTY2631052000CE": {
                 t_entry: {"strike": 52000, "bid": 400.0, "ask": 401.0, "bid_qty": 100, "ask_qty": 100, "lot_size": 30},
                 t_exit: {"strike": 52000, "bid": 400.0, "ask": 401.0, "bid_qty": 100, "ask_qty": 100, "lot_size": 30},

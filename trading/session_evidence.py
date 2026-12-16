@@ -17,7 +17,7 @@ from .validation import DEFAULT_CRITERIA, qualify_strategy_stage_a
 
 
 MINUTE = timedelta(minutes=1)
-ASSESSMENT_VERSION = 2
+ASSESSMENT_VERSION = 4
 
 
 def validate_chains(chains, at):
@@ -25,7 +25,13 @@ def validate_chains(chains, at):
         chain = chains[name]
         if chain.get("is_proxy") or chain["underlying"] != name or not chain["contracts"]:
             raise ValueError("No observed option contracts")
+        if {c["side"] for c in chain["contracts"]} != {"CE", "PE"}:
+            raise ValueError("Incomplete call and put depth")
+        symbols = set()
         for row in chain["contracts"] + chain.get("exit_marks", []):
+            if row["symbol"] in symbols:
+                raise ValueError("Repeated contract in book")
+            symbols.add(row["symbol"])
             stamp = datetime.fromisoformat(row.get("observed_at_utc") or chain["observed_at_utc"])
             if not (timedelta() <= at - stamp < MINUTE and stamp.replace(second=0, microsecond=0) == at.replace(second=0, microsecond=0)
                     and executable_quote(row, name)):
@@ -97,8 +103,6 @@ def read_paired_minutes(root: Path, sessions=None):
                 bars[name] = Bar(start, ts, *row[1:])
                 chain = data["chains"][name]
                 contracts = chain["contracts"]
-                if {c["side"] for c in contracts} != {"CE", "PE"}:
-                    raise ValueError("Missing two-sided observations")
                 for c in contracts + chain.get("exit_marks", []):
                     capture = c["master_sha256"]
                     if master_key != (day, capture) or ts < earliest_verified:
@@ -162,6 +166,8 @@ def load_observations(root: Path, sessions=None):
     diagnostics = dict(valid_paired_minutes=sum(map(len, days.values())), rejected_snapshots=sum(rejected.values()),
                        sessions=coverage, unattributed_rejections=rejected.get(None, 0),
                        complete_sessions=len(complete))
+    diagnostics["lot_sizes"] = sorted({q["lot_size"] for minutes in days.values()
+                                        for _, _, _, quotes in minutes.values() for q in quotes.values()})
     if sessions is None:
         diagnostics["raw_chain_files"] = sum(1 for _ in root.glob("optionchain_*.json"))
     return n, b, series, evidence, diagnostics
@@ -187,4 +193,13 @@ def assess(strategy, observations, *, before_holdout=None):
             "with a verified same-day contract master every minute from open through square-off. "
             "Check missing held-contract marks and failed_checks against criteria. BSM cannot qualify."
         )
+    # jsonb normalizes negative zero and expands large integral exponents. Hash the
+    # same numeric representation on both sides of a PostgreSQL round trip.
+    def canonical_number(value):
+        number = float(value)
+        if number == 0:
+            return 0.0
+        return int(Decimal(value)) if "e+" in value else number
+
+    report = json.loads(json.dumps(report, allow_nan=False), parse_float=canonical_number)
     return {**report, "qualification_sha256": json_digest(report)}

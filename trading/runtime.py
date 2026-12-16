@@ -8,16 +8,18 @@ import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Sequence
 
 from .archive import json_digest
+from .costs import policy_fingerprint
 from .backup import backup_full_system, disk_health
 from .contracts import session_contracts
-from .execution import MegaBullExecutionError, PaperExecutionManager
+from .execution import MegaBullExecutionError, MegaBullNetworkError, PaperExecutionManager
+from .paper_ledger import evaluate_forward, record_close
 from .history import IST, SYMBOLS
 from .indicators import Bar, build_market_intelligence
 from .live_data import FyersLiveClient, LiveDataError, check_connectivity, executable_quote, read_megabull_account
@@ -25,6 +27,7 @@ from .opportunity import score_opportunities
 from .operations import operational_summary
 from .session_evidence import ASSESSMENT_VERSION, assess, load_observations, record_observation, validate_chains
 from .policy import APPROVED_POLICY
+from .progress import inventory_summary, qualification_snapshot
 from .reporting import build_eod_report
 from .schedule import market_phase
 from .shadow_research import research_tick
@@ -52,18 +55,24 @@ def session_owner(root: Path):
 VALID_MODES = ("offline", "shadow", "paper")
 
 
-def _read_paper_preflight(client, contracts):
+def _read_paper_preflight(client, contracts, progress):
     """Worker performs reads only. The session owner applies results and risk latches."""
-    health, account = read_megabull_account(client)
+    def reading(operation, attempt):
+        progress["current"] = (operation, attempt)
+
+    health, account = read_megabull_account(client, on_read=reading)
     tokens = error = None
+    retryable = False
     if contracts is not None and health["connected"]:
+        reading("instruments", 1)
         try:
             tokens = client.instrument_tokens(contracts)
         except MegaBullExecutionError as exc:
             error = str(exc)
+            retryable = isinstance(exc, MegaBullNetworkError) or exc.http_status in (429, 500, 502, 503, 504)
         except Exception:
             error = "Instrument verification failed. Check both contract masters and re-check provider connectivity."
-    return health, account, tokens, error
+    return health, account, tokens, error, retryable
 
 
 @dataclass
@@ -77,6 +86,7 @@ class RuntimeState:
     active_session: str | None = None
     pre_market_passed: bool = False
     pre_market_blockers: list[str] = field(default_factory=list)
+    pre_market_checks: dict = field(default_factory=dict)
     post_market_done: bool = False
     consecutive_data_failures: int = 0
     decision_log: list[dict] = field(default_factory=list)
@@ -98,6 +108,7 @@ class RuntimeState:
             "active_session": self.active_session,
             "pre_market_passed": self.pre_market_passed,
             "pre_market_blockers": self.pre_market_blockers.copy(),
+            "pre_market_checks": self.pre_market_checks.copy(),
             "post_market_done": self.post_market_done,
             "consecutive_data_failures": self.consecutive_data_failures,
             "execution_failures": self.execution_failures,
@@ -136,10 +147,22 @@ class TradingRuntime:
         self.instrument_tokens = {}
         self._paper_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="megabull-preflight")
         self._paper_read = None
+        self._paper_progress = {}
+        self._preflight_fyers = None
+        self._preflight_trigger = "startup"
         self._master_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fyers-contracts")
         self._master_read = None
         self._master_day = None
         self._mapping_error = None
+        self._mapping_retry_at = None
+        self._audit_pending = []
+        self._registry_retry = False
+        self.forward_reports = {}
+        self.assessment_status = {}
+        self.assessment_time = {}
+        self._ledger_count = 0
+        self._next_eod_retry = None
+        self._eod_retries = 0
         self._research_lock = threading.Lock()
         self._research_pending = {}
         self.strategies: list[Strategy] = list(strategies) if strategies is not None else default_strategies()
@@ -166,14 +189,46 @@ class TradingRuntime:
         with database() as conn:
             _schema(conn, install=True, autonomous=True)
             rows = conn.execute("""SELECT strategy_id, strategy_version, lifecycle_state, parameters,
-                                   qualification_sha256, qualification_report
+                                   qualification_sha256, qualification_report, updated_at
                                    FROM trading_audit.strategy_registry""").fetchall()
-        return {(sid, version): (state, params, sha, report) for sid, version, state, params, sha, report in rows}
+        self.assessment_time = {(r[0], r[1]): r[6].isoformat() for r in rows}
+        return {(r[0], r[1]): r[2:6] for r in rows}
+
+    def _forward_check(self, sid, version, sha):
+        if not self.use_db:
+            return True
+        from .catalog import database
+        with database() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            report = evaluate_forward(conn, sid, version, sha)
+            if self.exec_mgr:
+                recorded = conn.execute("SELECT count(*),COALESCE(sum(net_pnl_inr),0) FROM trading_audit.paper_trade_ledger").fetchone()
+                if recorded != (len(self.exec_mgr.completed_trades), self.exec_mgr.total_realized_pnl):
+                    raise ValueError("Paper checkpoint disagrees with ledger. Reconcile before entry.")
+        self.forward_reports[sid] = report
+        return report["status"] != "SUSPENDED"
+
+    def _sync_closes(self):
+        """Only broker-confirmed closes can reach Stage B. Replay is idempotent after a lost commit reply."""
+        if not self.use_db or not self.exec_mgr:
+            return
+        trades = list(self.exec_mgr.completed_trades)
+        if len(trades) == self._ledger_count:
+            return
+        from .catalog import database
+        with database() as conn:
+            for trade in trades[self._ledger_count:]:
+                record_close(conn, trade)
+        for sid, version in {(t["strategy_id"], t["strategy_version"]) for t in trades[self._ledger_count:]}:
+            if sid in self._verified and not self._forward_check(sid, version, self._verified[sid]):
+                self.qualified_strategy_ids.discard(sid)
+        self._ledger_count = len(trades)
 
     def _verify_report(self, report, strategy):
         payload = dict(report)
         sha = payload.pop("qualification_sha256", None)
-        if (not sha or sha != json_digest(payload) or report.get("strategy_id") != strategy.strategy_id
+        if (report.get("policy_sha256") != policy_fingerprint() or report.get("assessment_version") != ASSESSMENT_VERSION
+                or not sha or sha != json_digest(payload) or report.get("strategy_id") != strategy.strategy_id
                 or report.get("strategy_version") != strategy.version or report.get("parameters") != strategy.parameters
                 or report.get("data_fidelity") != "observed_option_series"
                 or report.get("stage_a_eligible") is not True or report.get("status") != "STAGE_A_ELIGIBLE"
@@ -197,18 +252,27 @@ class TradingRuntime:
             raise ValueError("Unknown strategy")
         self._verify_report(qualification_report, strategy)
         self._persist_strategy_qualification(qualification_report)
+        allowed = self._forward_check(sid, strategy.version, qualification_report["qualification_sha256"])
         with self.lock:
             self.qualification_reports[sid] = qualification_report
-            self.qualified_strategy_ids.add(sid)
+            if allowed:
+                self.qualified_strategy_ids.add(sid)
+            else:
+                self.qualified_strategy_ids.discard(sid)
 
     def load_qualifications(self):
         """A candidate, suspended, corrupt or unverifiable row never grants authorization."""
-        self._verified.clear()
-        self.qualified_strategy_ids.clear()
-        self.qualification_reports.clear()
+        with self.lock:
+            self._verified.clear()
+            self.qualified_strategy_ids.clear()
+            self.qualification_reports.clear()
+            self.forward_reports.clear()
+            self._registry_retry = False
         try:
             rows = self._registry_rows()
+            self._sync_closes()
         except Exception:
+            self._registry_retry = True
             self.state.errors.append("Qualification registry unavailable. Check local PostgreSQL.")
             return
         for strategy in self.strategies:
@@ -217,6 +281,12 @@ class TradingRuntime:
             if not row:
                 continue
             state, params, sha, report = row
+            if (report or {}).get("holdout_reserved"):
+                self.assessment_status[sid] = "interrupted_holdout_locked"
+                continue
+            if state not in ("candidate", "paper_entry_eligible"):
+                self.assessment_status[sid] = "restricted"
+                continue
             try:
                 if (params != strategy.parameters or not report or sha != report["qualification_sha256"]
                         or state != report["lifecycle_state"] or report["strategy_id"] != sid
@@ -224,16 +294,31 @@ class TradingRuntime:
                         or report["stage_a_eligible"] != (state == "paper_entry_eligible")
                         or sha != json_digest({k: v for k, v in report.items() if k != "qualification_sha256"})):
                     raise ValueError
+                if (report.get("policy_sha256") != policy_fingerprint()
+                        or report.get("assessment_version") != ASSESSMENT_VERSION):
+                    self.assessment_status[sid] = ("stale_frozen_holdout" if report.get("walk_forward", {}).get("holdout_sessions")
+                                                   else "reassessment_required")
+                    self.qualification_reports[sid] = report
+                    continue
                 if state == "paper_entry_eligible":
                     self._verify_report(report, strategy)
-                    self.qualified_strategy_ids.add(sid)
-                self.qualification_reports[sid] = report
+                allowed = state == "paper_entry_eligible" and self._forward_check(sid, strategy.version, sha)
+                with self.lock:
+                    self.qualification_reports[sid] = report
+                    if allowed:
+                        self.qualified_strategy_ids.add(sid)
+                    self.assessment_status[sid] = "completed"
             except Exception:
+                self.assessment_status[sid] = "verification_failed"
                 self.state.errors.append(f"{sid} failed registry verification. Check version, checksums and FYERS evidence.")
 
     def qualify(self, strategies, *, changed_only=False):
         """CLI and dashboard share one observed-only qualification and registry writer."""
         with self._research_lock:
+            if self._registry_retry:
+                self.load_qualifications()
+                if self._registry_retry:
+                    raise ValueError("Waiting for the qualification registry and paper ledger")
             observations = load_observations(self.var_root / "live")
             results = {}
             rows = self._registry_rows()
@@ -243,45 +328,94 @@ class TradingRuntime:
                 sid = strategy.strategy_id
                 existing = rows.get((sid, strategy.version))
                 if existing and existing[0] not in ("candidate", "paper_entry_eligible"):
+                    self.assessment_status[sid] = "restricted"
+                    self.qualified_strategy_ids.discard(sid)
                     if changed_only:
                         continue
                     raise ValueError(f"{sid} registry lifecycle is restricted")
                 prior = (existing[3] or {}) if existing else {}
                 if prior.get("holdout_reserved"):
+                    self.assessment_status[sid] = "interrupted_holdout_locked"
+                    self.qualified_strategy_ids.discard(sid)
                     if changed_only:
                         continue
                     raise ValueError(f"{sid} holdout already reserved. Inspect the interrupted assessment.")
                 if prior.get("walk_forward", {}).get("holdout_sessions"):
+                    if (prior.get("policy_sha256") != policy_fingerprint()
+                            or prior.get("assessment_version") != ASSESSMENT_VERSION):
+                        self.qualified_strategy_ids.discard(sid)
+                        self.assessment_status[sid] = "stale_frozen_holdout"
+                        if changed_only:
+                            continue
+                        raise ValueError(f"{sid} frozen holdout belongs to an older policy or evaluation")
                     # A completed holdout is frozen for this registered version.
-                    if sid not in self.qualification_reports:
+                    if (sid not in self.qualification_reports or prior != self.qualification_reports[sid]
+                            or existing[2] != prior.get("qualification_sha256")):
+                        self.qualified_strategy_ids.discard(sid)
+                        self.assessment_status[sid] = "verification_failed"
+                        if changed_only:
+                            continue
                         raise ValueError(f"{sid} frozen report failed verification")
                     results[sid] = self.qualification_reports[sid]
                     continue
-                if (changed_only and prior.get("assessment_version") == ASSESSMENT_VERSION
+                if (changed_only and prior.get("policy_sha256") == policy_fingerprint()
+                        and prior.get("assessment_version") == ASSESSMENT_VERSION
                         and prior.get("evidence") == observations[3] and prior.get("coverage") == observations[4]):
                     continue
 
                 def reserve(days):
                     self._reserve_holdout(strategy, observations[3], days)
 
-                report = assess(strategy, observations, before_holdout=reserve)
-                if report["stage_a_eligible"]:
-                    self.register_qualified_strategy(report)
-                else:
-                    with self.lock:
-                        self.qualified_strategy_ids.discard(sid)
-                        self.qualification_reports[sid] = report
-                    if self.use_db:
-                        self._persist_strategy_qualification(report)
+                self.assessment_status[sid] = "running"
+                try:
+                    report = assess(strategy, observations, before_holdout=reserve)
+                    if report["stage_a_eligible"]:
+                        self.register_qualified_strategy(report)
+                    else:
+                        if self.use_db:
+                            self._persist_strategy_qualification(report)
+                        with self.lock:
+                            self.qualified_strategy_ids.discard(sid)
+                            self.qualification_reports[sid] = report
+                except Exception as exc:
+                    self.assessment_status[sid] = "experiment_error"
+                    self.state.errors.append(f"{sid} Stage A failed ({type(exc).__name__}). Inspect reservation and storage.")
+                    self._registry_retry = True
+                    raise
+                self.assessment_time[sid, strategy.version] = datetime.now(timezone.utc).isoformat()
+                self.assessment_status[sid] = "completed"
                 results[sid] = report
             return results
+
+    def _archive_previous(self, conn, sid, version):
+        """Keep the prior signed assessment before the registry replaces a candidate."""
+        row = conn.execute("""SELECT qualification_sha256, qualification_report, updated_at
+                              FROM trading_audit.strategy_registry
+                              WHERE strategy_id=%s AND strategy_version=%s FOR UPDATE""", (sid, version)).fetchone()
+        if not row or not row[1] or row[1].get("holdout_reserved"):
+            return
+        sha, report, stamp = row
+        if not sha or sha != report.get("qualification_sha256") or sha != json_digest(
+                {k: v for k, v in report.items() if k != "qualification_sha256"}):
+            raise ValueError("Cannot supersede a damaged qualification record")
+        folder = self.var_root / "qualification_history"
+        folder.mkdir(parents=True, exist_ok=True)
+        dest = folder / (sha + ".json")
+        if dest.exists():
+            if json.loads(dest.read_bytes())["report"] != report:
+                raise ValueError("Conflicting qualification history")
+            return
+        tmp = dest.with_suffix(".tmp")
+        tmp.write_text(json.dumps(dict(assessed_at=stamp.isoformat(), report=report)), encoding="utf-8")
+        tmp.replace(dest)
 
     def _reserve_holdout(self, strategy, evidence, days):
         """Commit before reading holdout results. Interrupted attempts remain locked to this version."""
         from psycopg.types.json import Jsonb
         from .catalog import database
-        reservation = dict(holdout_reserved=True, evidence=evidence, sessions=days)
+        reservation = dict(holdout_reserved=True, evidence=evidence, sessions=days, policy_sha256=policy_fingerprint())
         with database() as conn:
+            self._archive_previous(conn, strategy.strategy_id, strategy.version)
             saved = conn.execute("""
                 INSERT INTO trading_audit.strategy_registry
                     (strategy_id,strategy_version,lifecycle_state,parameters,qualification_report)
@@ -305,6 +439,7 @@ class TradingRuntime:
 
             with database() as conn:
                 _schema(conn, install=True, autonomous=True)
+                self._archive_previous(conn, report["strategy_id"], report["strategy_version"])
                 saved = conn.execute(
                     """INSERT INTO trading_audit.strategy_registry
                        (strategy_id, strategy_version, lifecycle_state, parameters, qualification_sha256, qualification_report)
@@ -318,7 +453,8 @@ class TradingRuntime:
                        WHERE strategy_registry.lifecycle_state IN ('candidate','paper_entry_eligible')
                          AND strategy_registry.qualification_report #> '{walk_forward,holdout_sessions}' IS NULL
                          AND (NOT COALESCE(strategy_registry.qualification_report ? 'holdout_reserved',false)
-                              OR (strategy_registry.qualification_report->'evidence'=EXCLUDED.qualification_report->'evidence'
+                              OR (strategy_registry.qualification_report->'policy_sha256'=EXCLUDED.qualification_report->'policy_sha256'
+                                  AND strategy_registry.qualification_report->'evidence'=EXCLUDED.qualification_report->'evidence'
                                   AND strategy_registry.qualification_report->'sessions'=EXCLUDED.qualification_report #> '{walk_forward,holdout_sessions}'))
                        RETURNING strategy_id""",
                     (
@@ -344,18 +480,12 @@ class TradingRuntime:
 
             with database() as conn:
                 _schema(conn, install=True, autonomous=True)
-                conn.execute(
-                    """INSERT INTO trading_audit.decision_audit
+                with conn.cursor() as cursor:
+                    cursor.executemany("""INSERT INTO trading_audit.decision_audit
                        (decision_sha256, as_of_utc, mode, decision, payload)
                        VALUES (%s, %s, %s, %s, %s) ON CONFLICT (decision_sha256) DO NOTHING""",
-                    (
-                        audit_entry["decision_sha256"],
-                        datetime.fromisoformat(audit_entry["as_of_utc"]),
-                        audit_entry["mode"],
-                        audit_entry["decision"],
-                        Jsonb(audit_entry),
-                    ),
-                )
+                       [(d["decision_sha256"], datetime.fromisoformat(d["as_of_utc"]), d["mode"], d["decision"], Jsonb(d))
+                        for d in [*self._audit_pending, audit_entry]])
                 conn.execute(
                     """UPDATE trading_audit.runtime_control
                        SET operating_mode=%s, paused=%s, emergency_stop=%s, crash_uncertain=%s,
@@ -372,9 +502,13 @@ class TradingRuntime:
                         Jsonb(self.state.to_dict()),
                     ),
                 )
+            self._audit_pending.clear()
         except Exception as exc:
-            self.state.pre_market_passed = False
-            self.state.errors.append("Audit DB sync failed. Check local PostgreSQL.")
+            self.invalidate_preflight("audit_sync_failed", clear_mapping=False,
+                                      at=datetime.fromisoformat(audit_entry["as_of_utc"]))
+            if not self._audit_pending:
+                self.state.errors.append(f"Audit DB sync failed ({type(exc).__name__}). Local decisions pending retry.")
+            self._audit_pending.append(audit_entry)
 
     def save_state(self) -> None:
         self.var_root.mkdir(parents=True, exist_ok=True)
@@ -390,12 +524,15 @@ class TradingRuntime:
         }
         payload = {
             "state": self.state.to_dict(),
+            "policy_sha256": policy_fingerprint(),
             "operational_events": self.state.operational_events,
             "provider_health": self.state.provider_health,
             "research_pending": self._research_pending,
             "risk": risk if mgr else getattr(self, "_saved_risk", None),
             "decisions": self.state.decision_log,
+            "audit_pending": self._audit_pending,
             "last_entry_minute": self.last_entry_minute,
+            "last_poll_minute": self.last_poll_minute.isoformat() if self.last_poll_minute else None,
             "pending_order": self._pending_order,
             "open_position": (
                 self.exec_mgr.active_position.option_symbol if (self.exec_mgr and self.exec_mgr.active_position) else None
@@ -435,8 +572,13 @@ class TradingRuntime:
                     if sha != json_digest(report):
                         raise ValueError("Daily report digest mismatch")
                     self.state.daily_reports[self.state.active_session] = {**report, "report_sha256": sha}
+                    if self.exec_mgr and report.get("report_status") == "PROVISIONAL_RECONCILIATION_INCOMPLETE":
+                        self._next_eod_retry = datetime.now(timezone.utc)
             self.state.decision_log = prior.get("decisions", [])
+            self._audit_pending = prior.get("audit_pending", [])
             self.last_entry_minute = prior.get("last_entry_minute")
+            if prior.get("last_poll_minute"):
+                self.last_poll_minute = datetime.fromisoformat(prior["last_poll_minute"])
             self._saved_risk = prior.get("risk")
             if self._saved_risk and self.exec_mgr:
                 for key in ("session_day", "completed_today", "daily_stop", "intervention_required", "completed_trades"):
@@ -476,14 +618,20 @@ class TradingRuntime:
                     if info.get("configured") is False and not prev:
                         # An optional provider that was never configured has no measured outage.
                         continue
+                details = {k: info[k] for k in ("attempts", "category", "operation", "http_status", "code")
+                           if info.get(k) is not None}
                 self.state.provider_health[provider] = dict(connected=connected, checked_utc=at, down_since=since,
-                                                          status=info.get("status"))
-                if prev and connected == prev["connected"]:
+                                                          status=info.get("status"), **details)
+                retried = connected and info.get("attempts", 1) > 1
+                if prev and connected == prev["connected"] and not retried:
                     continue
                 kind = "outage"
                 if connected:
                     kind = "baseline" if prev is None else "recovery"
-                event = dict(kind=kind, provider=provider, at_utc=at, status=info.get("status"), mode=self.state.mode)
+                if retried and (not prev or prev["connected"]):
+                    kind = "retry_recovered"
+                event = dict(kind=kind, provider=provider, at_utc=at, status=info.get("status"), mode=self.state.mode,
+                             session=stamp.astimezone(IST).date().isoformat(), **details)
                 if kind == "recovery":
                     event["downtime_seconds"] = (stamp - datetime.fromisoformat(prev["down_since"])).total_seconds()
                 changes.append(event)
@@ -496,12 +644,16 @@ class TradingRuntime:
         if self.state.crash_uncertain and not self.exec_mgr:
             raise ValueError("MegaBull reconciliation required to clear uncertainty")
         if self.exec_mgr is not None:
-            rec = self.exec_mgr.reconcile()
+            if self.exec_mgr.active_position or self._pending_order:
+                raise ValueError("Cannot clear intervention with a tracked position or pending order")
+            # The original manager retains its latch. Verify flatness independently
+            # during the explicit operator action before clearing any local state.
+            rec = PaperExecutionManager(self.exec_mgr.client).reconcile()
             if not rec["reconciled"]:
                 raise ValueError("Cannot clear uncertainty while MegaBull reconciliation disagrees")
             self.exec_mgr.uncertain = False
             self.exec_mgr.intervention_required = False
-        self.state.pre_market_passed = False
+        self.invalidate_preflight("operator_clearance", clear_mapping=False)
         self.state.crash_uncertain = False
         self.state.emergency_stop = False
         self.state.paused = False
@@ -545,91 +697,210 @@ class TradingRuntime:
                 pass
         return {"emergency_stop": True, "actions": actions}
 
-    def invalidate_preflight(self):
-        """Discard results belonging to a previous mode, session or explicit recheck."""
+    def invalidate_preflight(self, reason="explicit_recheck", *, clear_mapping=True, at=None):
+        """A failed health probe revokes readiness, not the verified session master."""
         self.state.pre_market_passed = False
-        self.state.pre_market_blockers = []
+        self._preflight_trigger = reason
+        self._preflight_fyers = None
+        self.state.pre_market_blockers = [f"Pre-market verification required ({reason})."]
+        self.state.pre_market_checks = dict(status="recheck_required", trigger=reason)
         self._prepared_mode = None
-        self.instrument_tokens = {}
-        self._mapping_error = None
+        if clear_mapping:
+            self.instrument_tokens = {}
+            self._mapping_error = None
+            self._mapping_retry_at = None
         if self._paper_read is not None:
             self._paper_read.cancel()
             self._paper_read = None
+        stamp = (at or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        self.state.operational_events.append(dict(kind="preflight_invalidated", at_utc=stamp.isoformat(),
+                                                  session=stamp.astimezone(IST).date().isoformat(),
+                                                  mode=self.state.mode, reason=reason, mapping_cleared=clear_mapping))
 
-    def run_pre_market(self, at: datetime | None = None, *, background=False) -> dict:
+    def resume_preflight(self, future, at=None):
+        """Apply a completed worker during idle time without taking another quote or polling a tick."""
+        now = (at or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        with self.lock:
+            phase = market_phase(now)
+            if (future not in (self._master_read, self._paper_read) or not future.done()
+                    or self._prepared_mode != self.state.mode or self.state.active_session != phase["session"]
+                    or phase["phase"] not in ("pre_market", "open", "late_session")
+                    or (self.exec_mgr and self.exec_mgr.active_position) or not self._preflight_fyers
+                    or now.replace(second=0, microsecond=0) != self._preflight_fyers[0]):
+                return False
+            self.run_pre_market(now, background=True, _resume=True)
+            self.state.last_phase = phase["phase"]
+            return True
+
+    def _check_master(self, now, phase, checks, blockers, pending, background):
+        master_error = None
+        if self.fyers and self.fyers._managed and phase["is_trading_day"] and not self.contracts:
+            today = now.astimezone(IST).date()
+            try:
+                if self._master_read is None or self._master_day != today:
+                    self._master_day = today
+                    self._master_started = now
+                    self._master_read = self._master_worker.submit(session_contracts, self.var_root / "contracts", today)
+                if not background or self._master_read.done():
+                    if self._master_day == today:
+                        verified = self._master_read.result()
+                        if not verified:
+                            raise ValueError("Empty master")
+                        self.contracts = verified
+                    self._master_read = None
+            except Exception as exc:
+                self._master_read = None
+                master_error = (f"FYERS contract master verification failed for {phase['session']} IST "
+                                f"({type(exc).__name__}). Check public download and archive access. Retrying next cycle.")
+        checks["master"] = ("verified" if self.contracts else "failed" if master_error else
+                            "checking" if self._master_read else "unavailable")
+        checks["master_contracts"] = len(self.contracts)
+        if self.contracts:
+            checks["master_sha256"] = next(iter(self.contracts.values())).get("master_sha256")
+        if master_error:
+            blockers.append(master_error)
+        elif self._master_read and now - self._master_started >= timedelta(minutes=2):
+            checks["master"] = "overdue"
+            blockers.append("FYERS master read overdue. Check public download and local archive access.")
+        elif self._master_read:
+            pending.append(f"Checking FYERS contract master for {phase['session']} IST. Verified books need this file.")
+
+    def _check_paper(self, now, phase, conn, checks, blockers, pending, background):
+        broker = self.exec_mgr.client if self.exec_mgr else None
+        reconcile_info = None
+        checks.update(account="deferred", reconciliation="deferred", mapping="deferred")
+        if not broker:
+            checks["account"] = "missing_credentials"
+            blockers.append(conn["megabull"]["error"])
+        elif not self.contracts or not conn["ready_for_shadow"] or not phase["is_trading_day"]:
+            if self._paper_read:
+                self._paper_read.cancel()
+                self._paper_read = None
+            conn["megabull"] = dict(configured=True, connected=None, status="deferred", error=None)
+            if not self.contracts and checks["master"] == "unavailable":
+                blockers.append(f"No verified FYERS contracts for {phase['session']} IST. Check master access.")
+        else:
+            reconcile_info = self._check_account(now, phase, broker, conn, checks, blockers, pending, background)
+        if self._mapping_error:
+            checks["mapping"] = "retry_scheduled" if self._mapping_retry_at else "failed"
+            blockers.append(self._mapping_error)
+            if self._mapping_retry_at:
+                checks["mapping_retry_utc"] = self._mapping_retry_at.isoformat()
+        elif self.instrument_tokens:
+            checks["mapping"] = "verified"
+            checks["mapping_sha256"] = json_digest(self.instrument_tokens)
+        checks["mapped_contracts"] = len(self.instrument_tokens)
+        return reconcile_info
+
+    def _check_account(self, now, phase, broker, conn, checks, blockers, pending, background):
+        reconcile_info = None
+        if (self._paper_read and self._paper_read.done()
+                and now - self._paper_progress["started"] >= timedelta(minutes=2)):
+            self._paper_read = None
+            self.state.errors.append("Discarded overdue MegaBull account snapshot. Checking current orders and positions.")
+        if self._mapping_retry_at and now >= self._mapping_retry_at:
+            self._mapping_retry_at = self._mapping_error = None
+        if self._paper_read is None:
+            contracts = None
+            if not self.instrument_tokens and not self._mapping_error:
+                contracts = {ticker: spec for ticker, spec in self.contracts.items()
+                             if spec["expiry"] >= phase["session"]}
+            self._paper_progress = {"current": ("orders", 1), "started": now}
+            self._paper_read = self._paper_worker.submit(
+                _read_paper_preflight, broker, contracts, self._paper_progress)
+        if background and not self._paper_read.done():
+            message = self._paper_pending_message(checks)
+            if now - self._paper_progress["started"] >= timedelta(minutes=2):
+                blockers.append(f"Overdue check. {message} Inspect provider connectivity before rechecking.")
+            else:
+                pending.append(message)
+            conn["megabull"] = dict(configured=True, connected=None, status="checking", error=None)
+        else:
+            future = self._paper_read
+            self._paper_read = None
+            health, account, tokens, mapping_error, retryable = future.result()
+            conn["megabull"] = health
+            checks["account"] = health["status"]
+            checks["account_attempts"] = health.get("attempts", 1)
+            if not health["connected"]:
+                checks.update({k: health[k] for k in ("operation", "http_status", "category") if health.get(k)})
+                blockers.append(health["error"])
+            else:
+                checks["reconciliation"] = "failed"
+                try:
+                    reconcile_info = self.exec_mgr.reconcile(now, account_reads=account)
+                    if reconcile_info["reconciled"]:
+                        checks["reconciliation"] = "verified"
+                        checks["account_evidence_sha256"] = reconcile_info["evidence_sha256"]
+                    else:
+                        self.state.crash_uncertain = True
+                        blockers.append("MegaBull account has unresolved orders, positions or uncertainty.")
+                except MegaBullExecutionError as exc:
+                    blockers.append(str(exc))
+                except Exception:
+                    blockers.append("MegaBull reconciliation failed. Verify today's orders and positions.")
+                if tokens:
+                    self.instrument_tokens = tokens
+                elif mapping_error:
+                    self._mapping_error = mapping_error
+                    if retryable:
+                        self._mapping_retry_at = now + timedelta(minutes=2)
+                elif not self.instrument_tokens and not self._mapping_error:
+                    blockers.append("No verified MegaBull option tokens. Recheck both instrument masters.")
+        return reconcile_info
+
+    def _paper_pending_message(self, checks):
+        operation, attempt = self._paper_progress["current"]
+        checks.update(account="read" if operation == "instruments" else "checking",
+                      operation=operation, attempt=attempt)
+        if operation == "instruments":
+            checks["mapping"] = "checking"
+            return "Verifying MegaBull CSV identities and tokens against the FYERS master."
+        return f"Reading MegaBull {operation} (attempt {attempt}) for account reconciliation."
+
+    def preflight_snapshot(self):
+        """Refresh the displayed worker step without authorizing or consuming results."""
+        with self.lock:
+            checks = self.state.pre_market_checks.copy()
+            blockers = self.state.pre_market_blockers.copy()
+            if self._paper_read and checks.get("status") == "checking":
+                if self._paper_read.done():
+                    blockers = ["MegaBull reads returned. The session controller must validate the result."]
+                else:
+                    blockers = [self._paper_pending_message(checks)]
+            return checks, blockers
+
+    def run_pre_market(self, at: datetime | None = None, *, background=False, _resume=False) -> dict:
         now = (at or datetime.now(timezone.utc)).astimezone(timezone.utc)
         phase = market_phase(now)
+        crash_flagged = self.detect_uncertain_restart()
+        if self.state.active_session and self.state.active_session != phase["session"]:
+            self._roll_session(phase["session"], now)
         self.state.pre_market_passed = False
         disk = disk_health(self.var_root)
         paper = self.state.mode == "paper"
-        broker = self.exec_mgr.client if paper and self.exec_mgr else None
-        conn = check_connectivity(self.fyers, now=now)
-        crash_flagged = self.detect_uncertain_restart()
+        if _resume:
+            conn = dict(self._preflight_fyers[1])
+        else:
+            conn = check_connectivity(self.fyers, now=now)
+            self._preflight_fyers = (now.replace(second=0, microsecond=0), dict(conn))
 
         reconcile_info = None
         blockers = []
+        pending = []
+        checks = dict(trigger=self._preflight_trigger, session=phase["session"], fyers_quote=conn["fyers"]["status"],
+                      account="not_required", reconciliation="not_required", mapping="not_required")
         if not phase["is_trading_day"]:
             blockers.append("Outside a scheduled trading session.")
         if not disk["healthy"]:
             blockers.append("Insufficient disk space for session evidence.")
         if self.state.mode != "offline" and not conn["ready_for_shadow"]:
             blockers.append(conn["fyers"]["error"])
-        if self.fyers and self.fyers._managed and phase["is_trading_day"] and not self.contracts:
-            today = now.astimezone(IST).date()
-            try:
-                if self._master_read is None or self._master_day != today:
-                    self._master_day = today
-                    self._master_read = self._master_worker.submit(session_contracts, self.var_root / "contracts", today)
-                if not background or self._master_read.done():
-                    if self._master_day == today:
-                        self.contracts = self._master_read.result()
-                    self._master_read = None
-            except Exception:
-                self._master_read = None
-                self.state.errors.append("Verified FYERS contract master unavailable. Qualification blocked.")
-        account = None
-        if not paper:
-            conn["megabull"] = dict(configured=bool(self.exec_mgr), connected=None, status="not_required", error=None)
-        if paper and broker:
-            if self._paper_read is None:
-                contracts = None
-                if (self.contracts and conn["ready_for_shadow"] and phase["is_trading_day"]
-                        and not self.instrument_tokens and not self._mapping_error):
-                    contracts = {ticker: spec for ticker, spec in self.contracts.items()
-                                 if spec["expiry"] >= phase["session"]}
-                self._paper_read = self._paper_worker.submit(_read_paper_preflight, broker, contracts)
-            if background and not self._paper_read.done():
-                conn["megabull"] = dict(configured=True, connected=False, status="checking",
-                                        error="Waiting for MegaBull account and instrument checks.")
-            else:
-                health, account, tokens, mapping_error = self._paper_read.result()
-                self._paper_read = None
-                conn["megabull"] = health
-                conn["ready_for_paper"] = conn["ready_for_shadow"] and health["connected"]
-                if tokens:
-                    self.instrument_tokens = tokens
-                if mapping_error:
-                    self._mapping_error = mapping_error
+        self._check_master(now, phase, checks, blockers, pending, background)
         if paper:
-            if not conn["megabull"]["connected"]:
-                blockers.append(conn["megabull"]["error"])
-            else:
-                try:
-                    reconcile_info = self.exec_mgr.reconcile(now, account_reads=account)
-                    if not reconcile_info["reconciled"]:
-                        self.state.crash_uncertain = True
-                except MegaBullExecutionError as exc:
-                    blockers.append(str(exc))
-                except Exception:
-                    blockers.append("MegaBull reconciliation failed. Verify today's orders and positions.")
-
-        if paper and phase["is_trading_day"]:
-            if not self.contracts:
-                blockers.append("Paper mapping requires the verified FYERS contract master for this session.")
-            elif self._mapping_error:
-                blockers.append(self._mapping_error)
-            elif conn["ready_for_paper"] and not self.instrument_tokens:
-                blockers.append("Waiting for a verified MegaBull option mapping for this session.")
+            reconcile_info = self._check_paper(now, phase, conn, checks, blockers, pending, background)
+        else:
+            conn["megabull"] = dict(configured=bool(self.exec_mgr), connected=None, status="not_required", error=None)
         if self.state.crash_uncertain:
             blockers.append("Reconcile the paper account and clear the uncertainty latch.")
         if self.state.emergency_stop:
@@ -637,17 +908,27 @@ class TradingRuntime:
         for message in blockers:
             if message not in self.state.pre_market_blockers:
                 self.state.errors.append(f"{now.isoformat()} [{self.state.mode}] {message}")
-        self.state.pre_market_blockers = blockers
+        checks["status"] = "blocked" if blockers else "checking" if pending else "passed"
+        blockers.extend(pending)
         ready = not blockers
+        # A probe can be healthy before reconciliation or mapping has passed.
+        conn["ready_for_paper"] = paper and ready
+        if (self.state.pre_market_blockers != blockers
+                or self.state.pre_market_checks.get("status") != checks["status"]):
+            self.state.operational_events.append(dict(kind="preflight", at_utc=now.isoformat(),
+                                                      mode=self.state.mode, checks=checks.copy(), blockers=blockers.copy()))
+        self.state.pre_market_checks = dict(**checks, checked_utc=now.isoformat())
+        self.state.pre_market_blockers = blockers
         self.state.active_session = phase["session"]
         self.state.pre_market_passed = ready
         self._prepared_mode = self.state.mode
-        self.state.last_phase = "pre_market"
+        self.state.last_phase = phase["phase"] if background else "pre_market"
         self.state.last_heartbeat_utc = now.isoformat()
         self.save_state()
         return {
             "phase": "pre_market",
             "ready": ready,
+            "checks": self.state.pre_market_checks.copy(),
             "blockers": blockers.copy(),
             "schedule": phase,
             "disk": disk,
@@ -703,6 +984,7 @@ class TradingRuntime:
         portfolio_state = None
         if self.state.mode == "paper" and self.exec_mgr is not None:
             portfolio_state = {
+                "limits": self.exec_mgr.risk_limits(),
                 "uncertain": self.exec_mgr.uncertain or self.state.crash_uncertain,
                 "daily_stop": self.exec_mgr.daily_stop,
                 "intervention_required": self.exec_mgr.intervention_required,
@@ -718,6 +1000,15 @@ class TradingRuntime:
         if self.state.mode == "offline":
             block_reasons.append("offline")
         if self.state.mode == "paper":
+            if self._audit_pending:
+                block_reasons.append("audit_database_sync_pending")
+            if self._registry_retry:
+                block_reasons.append("registry_recovery_pending")
+            if self.use_db and self.exec_mgr and self._ledger_count != len(self.exec_mgr.completed_trades):
+                try:
+                    self._sync_closes()
+                except Exception:
+                    block_reasons.append("paper_ledger_sync_pending")
             if (not self.state.pre_market_passed or self._prepared_mode != "paper"
                     or self.state.active_session != phase["session"]):
                 block_reasons.append("pre_market_checks_required")
@@ -768,19 +1059,24 @@ class TradingRuntime:
             try:
                 row = self._registry_rows()[(sid, sel["strategy_version"])]
                 if (row[0] != "paper_entry_eligible" or row[2] != self._verified[sid]
+                        or row[3].get("policy_sha256") != policy_fingerprint()
                         or row[3] != self.qualification_reports[sid] or row[1] != row[3]["parameters"]
                         or not any(s.strategy_id == sid and s.version == sel["strategy_version"]
                                    and s.parameters == row[1] for s in eligible_strats)):
                     raise ValueError
+                if not self._forward_check(sid, sel["strategy_version"], self._verified[sid]):
+                    block_reasons.append("stage_b_suspended")
+                    self.qualified_strategy_ids.discard(sid)
             except Exception:
                 block_reasons.append("strategy_registry_reverification_failed")
+                self._registry_retry = True
                 self.qualified_strategy_ids.discard(sid)
             if not block_reasons:
                 try:
                     if not self.exec_mgr.reconcile(now)["reconciled"]:
                         raise ValueError
                 except Exception:
-                    self.state.pre_market_passed = False
+                    self.invalidate_preflight("entry_reconciliation_failed", clear_mapping=False, at=now)
                     block_reasons.append("paper_reconciliation_required")
             token = self.instrument_tokens.get(sel["option_symbol"])
             spec = self.contracts.get(sel["option_symbol"])
@@ -802,6 +1098,8 @@ class TradingRuntime:
             self.save_state()
             try:
                 exec_receipt = self.exec_mgr.submit_entry(opp, intent_id=intent, at=now)
+                if exec_receipt["status"] == "SUBMITTED" and self.exec_mgr.active_position:
+                    self.exec_mgr.active_position.stage_a_sha256 = self._verified[opp["selected_opportunity"]["strategy_id"]]
             except Exception:
                 self.exec_mgr.uncertain = True
                 self.state.crash_uncertain = True
@@ -812,6 +1110,7 @@ class TradingRuntime:
             exec_receipt = {"status": "SHADOW_ONLY_NO_ORDER", "note": "Stage 3 shadow mode blocks order submission"}
 
         audit_entry = {
+            "policy_sha256": policy_fingerprint(),
             "as_of_utc": now.isoformat(),
             "mode": self.state.mode,
             "decision": opp["decision"],
@@ -850,12 +1149,12 @@ class TradingRuntime:
             try:
                 self.on_tick_event(audit_entry)
             except Exception:
-                pass
+                self.state.errors.append("Tick notification failed. Decision retained in the audit log.")
         if self.on_risk_event is not None:
             try:
                 self.on_risk_event(self.state.to_dict(), self.exec_mgr)
             except Exception:
-                pass
+                self.state.errors.append("Risk notification failed. Verify the local position and risk status.")
         return audit_entry
 
     def monitor_position(self, now):
@@ -869,8 +1168,12 @@ class TradingRuntime:
         if not mandatory and self.fyers and self.fyers.has_credentials:
             try:
                 with self.fyers.lock:
-                    bid = self.fyers.get_depth(pos.option_symbol)["bid"]
-                if not bid or float(bid) <= 0:
+                    depth = self.fyers.get_depth(pos.option_symbol)
+                bid = depth["bid"]
+                received = datetime.fromisoformat(depth["observed_at_utc"])
+                if (not bid or not 0 < float(bid) < float("inf") or depth["symbol"] != pos.option_symbol
+                        or received.replace(second=0, microsecond=0) != now.replace(second=0, microsecond=0)
+                        or type(depth["bid_qty"]) is not int or depth["bid_qty"] < pos.units):
                     raise ValueError
             except Exception:
                 bid = None
@@ -890,7 +1193,22 @@ class TradingRuntime:
             if pos.status == "EXIT_UNCERTAIN":
                 mgr.reconcile(now)
                 return {"action": "operator_reconciliation_required"}
+            if not mandatory and pos.status == "OPEN" and bid is None:
+                self.invalidate_preflight("position_price_unavailable", clear_mapping=False, at=now)
+                return {"action": "position_price_unavailable"}
             return mgr.manage_open_position(bid, now)
+        except (MegaBullNetworkError, OSError, MegaBullExecutionError) as exc:
+            self.invalidate_preflight("position_reconciliation_failed", clear_mapping=False, at=now)
+            if (not mgr.uncertain and pos.status != "EXIT_UNCERTAIN" and getattr(pos, "cancel_requested", False) is not True
+                    and (isinstance(exc, (MegaBullNetworkError, OSError))
+                         or exc.http_status in (429, 500, 502, 503, 504))):
+                self.state.errors.append("Paper reconciliation read failed. Position retained for the next check.")
+                return {"action": "reconciliation_retry_pending"}
+            mgr.uncertain = True
+            self.state.crash_uncertain = True
+            self.state.execution_failures += 1
+            self.state.errors.append("Paper risk action uncertain. Reconcile MegaBull immediately.")
+            return {"action": "operator_reconciliation_required"}
         except Exception:
             mgr.uncertain = True
             self.state.crash_uncertain = True
@@ -899,14 +1217,21 @@ class TradingRuntime:
             return {"action": "operator_reconciliation_required"}
         finally:
             self.save_state()
+            if self.use_db and self._ledger_count != len(mgr.completed_trades):
+                try:
+                    self._sync_closes()
+                except Exception:
+                    self.invalidate_preflight("ledger_sync_pending", clear_mapping=False, at=now)
+                    self.state.errors.append("Paper ledger sync pending. Verify local PostgreSQL and fill records.")
 
-    def _follow_research_depth(self, chains, now):
+    def _follow_research_depth(self, chains, now, *, snapshot=None):
         """Follow up to two unique selected strikes per tick after they move out of the nearest chain."""
         if now.second >= 45:
             return
-        with self.lock:
-            pending = list(self._research_pending.values())
-            contracts = dict(self.contracts)
+        if snapshot is None:
+            with self.lock:
+                snapshot = list(self._research_pending.values()), dict(self.contracts)
+        pending, contracts = snapshot
         observed = {row["symbol"] for chain in chains.values() for row in chain["contracts"]}
         tracked = {row["symbol"] for chain in chains.values() for row in chain.get("exit_marks", [])}
         prior_minute = now.replace(second=0, microsecond=0) - timedelta(minutes=1)
@@ -940,6 +1265,10 @@ class TradingRuntime:
         with self.lock:
             action = self.monitor_position(now)
             mode = self.state.mode
+            contracts_snap = dict(self.contracts)
+            tokens_snap = dict(self.instrument_tokens)
+            pending = list(self._research_pending.values())
+        bars = None
         minute = now.replace(second=0, microsecond=0)
         chains = {}
         error = None
@@ -953,12 +1282,6 @@ class TradingRuntime:
                 bars = {name: self.fyers.completed_bars(name, now) for name in SYMBOLS}
                 if any(not history for history in bars.values()):
                     raise LiveDataError("Waiting for first completed session minute")
-                with self.lock:
-                    self.nifty_bars = bars["NIFTY"][-240:]
-                    self.banknifty_bars = bars["BANKNIFTY"][-240:]
-                    contracts_snap = dict(self.contracts)
-                    tokens_snap = dict(self.instrument_tokens)
-                    has_pending = bool(self._research_pending)
                 chains = {name: self.fyers.executable_chain(name, bars[name][-1].close) for name in SYMBOLS}
                 for name, chain in chains.items():
                     for contract in chain["contracts"]:
@@ -970,8 +1293,8 @@ class TradingRuntime:
                                 and spec["fy_token"] == str(contract["fy_token"])):
                             contract.update(spec)
                             contract["instrument_token"] = tokens_snap.get(symbol)
-                if has_pending and self.last_poll_minute != minute:
-                    self._follow_research_depth(chains, now)
+                if pending and self.last_poll_minute != minute:
+                    self._follow_research_depth(chains, now, snapshot=(pending, contracts_snap))
                 # Use actual receipt time in production, never the request start time.
                 if at is None:
                     now = datetime.now(timezone.utc)
@@ -986,6 +1309,7 @@ class TradingRuntime:
                             if {c["side"] for c in verified} != {"CE", "PE"}:
                                 raise LiveDataError(f"{name} lacks verified CE and PE depth from the session master")
                             paired[name] = {**chain, "contracts": verified}
+                        chains = paired
                     record_observation(self.fyers, bars, paired, now)
                     self.last_poll_minute = minute
                 else:
@@ -995,17 +1319,43 @@ class TradingRuntime:
             chains = {}
             self.state.consecutive_data_failures += 1
             error = "live_evidence_missing_or_stale"
-            failure = str(exc) if isinstance(exc, LiveDataError) else "Invalid FYERS candle history or option book. Check gaps and permissions."
+            failure = str(exc) if isinstance(exc, LiveDataError) else (
+                f"FYERS observation failed ({type(exc).__name__}). Check candle order, book timestamps and archive access.")
             self.state.errors.append(failure)
         with self.lock:
+            if bars and all(bars.values()):
+                self.nifty_bars = bars["NIFTY"][-240:]
+                self.banknifty_bars = bars["BANKNIFTY"][-240:]
             if mode != self.state.mode:
                 error = "mode_changed_during_poll"
             if at is None:
                 now = datetime.now(timezone.utc)
             return self.step_market_tick(at=now, option_chains=chains, data_error=error,
-                                         observation_attempt=dict(started_utc=started.isoformat(), requested_minute=minute.isoformat(),
+                                         observation_attempt=dict(attempt=self._attempt_count or 1,
+                                                                  started_utc=started.isoformat(), requested_minute=minute.isoformat(),
                                                                   finished_utc=now.isoformat(), failure=failure),
                                          risk_action=action, risk_checked=True, realtime=at is None)
+
+    def _roll_session(self, session, now):
+        self.state.active_session = session
+        self.state.pre_market_passed = self.state.post_market_done = False
+        self.state.consecutive_data_failures = 0
+        self.state.execution_failures = self.state.risk_interventions = 0
+        self._next_eod_retry = None
+        self._eod_retries = 0
+        self.state.decision_log.clear()
+        self._research_pending.clear()
+        self.nifty_bars.clear()
+        self.banknifty_bars.clear()
+        self.latest_intel = None
+        self.latest_option_chains.clear()
+        self.last_poll_minute = None
+        self.contracts = {}
+        if self._master_read is not None:
+            self._master_read.cancel()
+            self._master_read = None
+        self._master_day = None
+        self.invalidate_preflight("session_start", at=now)
 
     def advance_session(self, at: datetime | None = None, *, create_backup=True):
         """Run one calendar cycle. The live loop calls this even on idle days."""
@@ -1015,21 +1365,7 @@ class TradingRuntime:
         self.detect_uncertain_restart()
         with self.lock:
             if self.state.active_session != session:
-                self.state.active_session = session
-                self.state.pre_market_passed = self.state.post_market_done = False
-                self.state.consecutive_data_failures = 0
-                self.state.decision_log.clear()
-                self._research_pending.clear()
-                self.nifty_bars.clear()
-                self.banknifty_bars.clear()
-                self.latest_intel = None
-                self.latest_option_chains.clear()
-                self.contracts.clear()
-                if self._master_read is not None:
-                    self._master_read.cancel()
-                    self._master_read = None
-                self._master_day = None
-                self.invalidate_preflight()
+                self._roll_session(session, now)
             if self.exec_mgr:
                 self.exec_mgr._roll_session_if_needed(now)
             self.state.last_phase = name
@@ -1045,6 +1381,9 @@ class TradingRuntime:
                     if not self.exec_mgr.active_position:
                         return self.run_post_market(now, create_backup=False)
                     return result
+                if self._next_eod_retry and now >= self._next_eod_retry:
+                    self._eod_retries += 1
+                    return self.run_post_market(now, create_backup=False)
                 return None
             active = bool(self.exec_mgr and self.exec_mgr.active_position)
             minute = now.replace(second=0, microsecond=0)
@@ -1056,9 +1395,9 @@ class TradingRuntime:
                 return self.monitor_position(now)
             try:
                 if self.fyers and self.fyers.refresh_credentials():
-                    self.state.pre_market_passed = False
+                    self.invalidate_preflight("fyers_credentials_changed", clear_mapping=False, at=now)
             except Exception:
-                self.state.pre_market_passed = False
+                self.invalidate_preflight("fyers_refresh_failed", clear_mapping=False, at=now)
                 self.state.errors.append("FYERS credentials could not be refreshed.")
             if (not active and name != "square_off_window"
                     and (not self.state.pre_market_passed or self._prepared_mode != self.state.mode
@@ -1066,9 +1405,9 @@ class TradingRuntime:
                 try:
                     self.run_pre_market(now, background=True)
                     self.state.last_phase = name
-                except Exception:
-                    self.state.pre_market_passed = False
-                    self.state.pre_market_blockers = ["Pre-market checks interrupted. Re-check provider connectivity."]
+                except Exception as exc:
+                    self.invalidate_preflight("verification_interrupted", clear_mapping=False, at=now)
+                    self.state.pre_market_blockers = [f"Pre-market checks interrupted ({type(exc).__name__}). Retrying next cycle."]
                     self.state.errors.extend(self.state.pre_market_blockers)
             if name == "pre_market":
                 return None
@@ -1118,7 +1457,8 @@ class TradingRuntime:
                 backup_info = backup_full_system(self.var_root, b_dest, db_conn_factory=database if self.use_db else None)
                 self.clear_stale_backup_warnings()
             except Exception as exc:
-                self.state.errors.append("Daily backup failed. Check disk and local PostgreSQL.")
+                backup_info = {"status": "failed", "category": type(exc).__name__}
+                self.state.errors.append(f"Daily backup failed ({type(exc).__name__}, OS code {getattr(exc, 'errno', None)}). Check disk and local PostgreSQL.")
 
         dest = self.var_root / f"daily_report_{day}.json"
         if dest.is_file() and not self.state.decision_log and not trades_today and open_pos_dict is None:
@@ -1142,6 +1482,32 @@ class TradingRuntime:
         ops = operational_summary(self.state.operational_events, day, now)
         evidence = load_observations(self.var_root / "live", [day])[-1]
         studies = [d.get("research", {}) for d in self.state.decision_log]
+        try:
+            _, _, _, complete, inventory = load_observations(self.var_root / "live")
+            inventory.update(evidence_sha256=complete["sha256"], as_of=now.isoformat())
+            progress = qualification_snapshot(self, inventory_summary(inventory, now, "closed"),
+                                              inventory.get("lot_sizes", []))
+            evaluations = {row["strategy_id"]: row["evaluation"] for row in progress["strategies"]}
+            for row in progress["strategies"]:
+                # Retain the digest and check summaries. The registry holds the full replay.
+                q = row.pop("qualification", None) or {}
+                row["qualification_sha256"] = q.get("qualification_sha256")
+                row["adjusted_t_threshold"] = q.get("adjusted_t_threshold")
+        except Exception as exc:
+            progress = dict(status="unavailable", category=type(exc).__name__)
+            evaluations = {}
+            self.state.errors.append("End-of-day assessment summary unavailable. Inspect evidence and registry.")
+        blockers = ["entries_closed"]
+        if self.state.mode != "paper":
+            blockers.append("mode_disables_entries")
+        if not any(s["paper_authorized"] for s in progress.get("strategies", [])):
+            blockers.append("no_verified_strategy_authorization")
+        if not self.state.pre_market_passed:
+            blockers.append("pre_market_checks_required")
+        if not reconcile_info or not reconcile_info.get("reconciled"):
+            blockers.append("reconciliation_unverified")
+        progress.update(paper_ready=False, paper_blockers=blockers,
+                        last_decision_blockers=self.state.decision_log[-1]["blockers"] if studies else [])
         eod = build_eod_report(
             session_date=day,
             mode=self.state.mode,
@@ -1163,10 +1529,15 @@ class TradingRuntime:
         # Preserve top-level summary fields expected by existing runtime/test consumers.
         report = {
             **eod,
+            "policy": asdict(APPROVED_POLICY),
+            "policy_sha256": policy_fingerprint(),
+            "remaining_inr": {k: str(v) for k, v in self.exec_mgr.risk_limits().items()} if self.exec_mgr else None,
             "provider_operations": ops,
+            "qualification_progress": progress,
+            "strategy_evaluations": evaluations,
             "evidence_coverage": evidence,
             "hypothetical_research": dict(
-                evaluations=sum(len(r.get("strategies", [])) for r in studies),
+                evaluations=sum(r["evaluated"] for r in evaluations.values()) if evaluations else None,
                 signals=sum(len(s["signals"]) for r in studies for s in r.get("strategies", [])),
                 selected=sum(bool(s["selected"]) for r in studies for s in r.get("strategies", [])),
                 outcomes=[o for r in studies for o in r.get("outcomes", [])],
@@ -1199,12 +1570,15 @@ class TradingRuntime:
             except Exception:
                 self.state.errors.append("Daily report saved locally. PostgreSQL sync failed.")
         self.state.daily_reports[day] = report
+        retry = self.exec_mgr and not self.exec_mgr.active_position and not self.exec_mgr.uncertain and (
+            report["report_status"] == "PROVISIONAL_RECONCILIATION_INCOMPLETE")
+        self._next_eod_retry = now + timedelta(minutes=2 ** self._eod_retries) if retry and self._eod_retries < 3 else None
         self.state.post_market_done = True
         self.state.last_phase = "post_market"
         self.save_state()
-        if self.on_eod_report is not None:
+        if self.on_eod_report is not None and (self._eod_retries == 0 or not retry):
             try:
                 self.on_eod_report(report)
             except Exception:
-                pass
+                self.state.errors.append("End-of-day notification failed. Review the local daily report.")
         return report

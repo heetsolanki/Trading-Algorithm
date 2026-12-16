@@ -170,6 +170,7 @@ def discover_candidates(
         {
             "strategy_id": r["strategy_id"],
             "strategy_version": r["strategy_version"],
+            "policy_sha256": r["policy_sha256"],
             "status": r["status"],
             "data_fidelity": r.get("data_fidelity"),
             "trade_count": r.get("trade_count", 0),

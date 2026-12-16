@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import threading
 import time
 import webbrowser
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
@@ -26,10 +27,12 @@ from .operations import operational_summary
 from .indicators import parse_bars
 from .live_data import FyersLiveClient, check_connectivity
 from .policy import APPROVED_POLICY
+from .costs import policy_fingerprint
+from .progress import inventory_summary, qualification_snapshot
 from .replay import replay_index_prices
 from .runtime import TradingRuntime, session_owner
 from .schedule import DEFAULT_SQUARE_OFF, market_phase, session_schedule
-from .session_evidence import load_observations, session_coverage
+from .session_evidence import load_observations
 from .telegram import TelegramConfig, TelegramService
 
 
@@ -51,14 +54,16 @@ class DashboardState:
         self.archive_root = archive_root
         self.lock = runtime.lock
         self.last_discovery: dict | None = None
-        self.last_qualifications = runtime.qualification_reports
         self.connectivity_ttl_seconds = connectivity_ttl_seconds
         self.auto_clients = auto_clients
         self.last_connectivity: dict | None = None
         self.telegram: TelegramService | None = None
         self._coverage_lock = threading.Lock()
         self._coverage_checked = float("-inf")
-        self._coverage = []
+        self._coverage = None
+        self._coverage_key = None
+        self._health_lock = threading.Lock()
+        self.assessment_error = None
 
     def _load_archived_bars(self) -> tuple[list, list]:
         audit = coverage(self.archive_root)
@@ -99,6 +104,10 @@ class DashboardState:
         return fyers, mb
 
     def refresh_connectivity(self, *, reload_env: bool = True) -> dict:
+        with self._health_lock:
+            return self._probe(reload_env)
+
+    def _probe(self, reload_env):
         if reload_env and self.auto_clients:
             load_project_env(reload_if_changed=True)
         fyers, mb = self._connectivity_clients()
@@ -107,30 +116,73 @@ class DashboardState:
         with self.lock:
             if self.last_connectivity and self.last_connectivity["checked_utc"] > conn["checked_utc"]:
                 return self.last_connectivity
-            if changed or not conn.get("ready_for_" + self.runtime.state.mode):
-                self.runtime.state.pre_market_passed = False
+            mode = self.runtime.state.mode
+            reason = None
+            if changed:
+                reason = "fyers_credentials_changed"
+            elif mode != "offline" and not conn["ready_for_shadow"]:
+                reason = "fyers_" + conn["fyers"]["status"]
+            elif mode == "paper" and not conn["ready_for_paper"]:
+                reason = "megabull_" + conn["megabull"]["status"]
+            if reason and (self.runtime.state.pre_market_passed or self.runtime._paper_read or changed):
+                self.runtime.invalidate_preflight(reason, clear_mapping=False)
             self.last_connectivity = conn
             events = self.runtime.record_connectivity(conn)
         if self.telegram is not None:
             try:
                 self.telegram.observe_connectivity(conn, events)
             except Exception:
-                pass
+                self.runtime.state.errors.append("Telegram provider notification failed. Check delivery status.")
         return conn
 
-    def _current_connectivity(self) -> dict:
+    def _current_connectivity(self, *, allow_probe=True) -> dict:
         with self.lock:
             cached = self.last_connectivity
-        if cached is not None:
-            return cached
-        return self.refresh_connectivity(reload_env=False)
+            failures = self.runtime.state.consecutive_data_failures
+            last = self.runtime.last_poll_minute
+            mode = self.runtime.state.mode
+        if cached is None and not allow_probe:
+            return dict(fyers=dict(status="unknown"), megabull=dict(status="unknown"),
+                        ready_for_shadow=False, ready_for_paper=False)
+        if cached is None:
+            cached = self.refresh_connectivity(reload_env=False)
+        # Preserve the transport probe for outage accounting. A successful quote
+        # alone cannot establish the freshness of completed history and books.
+        now = datetime.now(timezone.utc)
+        phase = market_phase(now)
+        active = phase["phase"] in ("open", "late_session", "square_off_window")
+        age = (now - datetime.fromisoformat(cached["checked_utc"])).total_seconds()
+        result = dict(cached)
+        for name in ("fyers", "megabull"):
+            info = dict(cached[name])
+            if info["connected"]:
+                reason = None
+                if age > max(120 if active else 360, 2 * self.connectivity_ttl_seconds):
+                    reason = "Provider health check overdue."
+                elif name == "fyers" and active and mode != "offline":
+                    if failures:
+                        reason = "Quote reachable. Latest completed history or option depth failed validation."
+                    elif now >= datetime.fromisoformat(phase["open_ist"]) + timedelta(minutes=2) and (
+                            not last or now - last >= timedelta(minutes=2)):
+                        reason = "Waiting for fresh paired market data."
+                if reason:
+                    info.update(connected=False, transport_connected=True, status="degraded" if failures and name == "fyers"
+                                else "stale_data", error=reason)
+            result[name] = info
+        result["ready_for_shadow"] = result["fyers"]["connected"]
+        result["ready_for_paper"] = result["ready_for_shadow"] and result["megabull"]["connected"]
+        return result
 
-    def overview(self) -> dict:
-        conn = self._current_connectivity()
+    def overview(self, *, allow_probe=True) -> dict:
+        conn = self._current_connectivity(allow_probe=allow_probe)
         now = datetime.now(timezone.utc)
         mkt = market_phase(now)
+        registry_ok = True
+        if allow_probe and self.runtime.qualified_strategy_ids:
+            registry_ok = any(item["paper_authorized"] for item in self.strategies()["strategies"])
         with self.lock:
             rt = self.runtime.state.to_dict()
+            verification, blockers = self.runtime.preflight_snapshot()
             heartbeat = rt["last_heartbeat_utc"]
             age = (now - datetime.fromisoformat(heartbeat)).total_seconds() if heartbeat else None
             fresh = age is not None and 0 <= age <= 120
@@ -138,16 +190,32 @@ class DashboardState:
                               and rt["last_phase"] == mkt["phase"]
                               and mkt["phase"] in ("open", "late_session", "square_off_window"))
             mgr = self.runtime.exec_mgr
-            ready = bool(session_active and rt["mode"] == "paper" and mkt["entries_window_open"]
-                         and rt["pre_market_passed"] and conn["ready_for_paper"]
-                         and not any(rt[k] for k in ("paused", "emergency_stop", "crash_uncertain",
-                                                    "consecutive_data_failures"))
-                         and self.runtime.qualified_strategy_ids and mgr and not mgr.uncertain
-                         and not mgr.intervention_required and not mgr.daily_stop and not mgr.active_position
-                         and mgr.completed_today < APPROVED_POLICY.max_completed_trades_per_day
-                         and self.runtime.last_poll_minute == now.replace(second=0, microsecond=0)
-                         and any(c.get("instrument_token") for chain in self.runtime.latest_option_chains.values()
-                                 for c in chain["contracts"]))
+            runtime = self.runtime
+            minute = now.replace(second=0, microsecond=0)
+            decisions = runtime.state.decision_log if rt["active_session"] == mkt["session"] else []
+            last_decision = decisions[-1] if decisions else {}
+            checks = dict(
+                paper_mode=rt["mode"] == "paper", session_active=session_active,
+                entry_window=mkt["entries_window_open"], current_probes=conn["ready_for_paper"],
+                preflight=rt["pre_market_passed"] and runtime._prepared_mode == "paper",
+                registry_verified=registry_ok and any(runtime.qualification_reports.get(sid, {}).get("policy_sha256") == policy_fingerprint()
+                                      for sid in runtime.qualified_strategy_ids.intersection(runtime._verified))
+                                  and not runtime._registry_retry,
+                current_pair=runtime.last_poll_minute == minute and not rt["consecutive_data_failures"],
+                mapped_book=any(c.get("instrument_token") for chain in runtime.latest_option_chains.values()
+                                for c in chain["contracts"]),
+                no_duplicate=runtime.last_entry_minute != minute.isoformat(),
+                shock_clear=not (runtime.latest_intel or {}).get("halt_entries"),
+                account_configured=bool(mgr),
+                reconciled=bool(mgr and not mgr.uncertain and not rt["crash_uncertain"]),
+                daily_loss_clear=bool(mgr and not mgr.daily_stop and mgr.risk_limits()["daily"] > 0),
+                drawdown_clear=bool(mgr and not mgr.intervention_required and mgr.risk_limits()["drawdown"] > 0),
+                no_open_position=bool(mgr and not mgr.active_position),
+                controls_clear=not rt["paused"] and not rt["emergency_stop"],
+                daily_trade_capacity=bool(mgr and mgr.completed_today < APPROVED_POLICY.max_completed_trades_per_day),
+                ledger_synced=bool(mgr and runtime._ledger_count == len(mgr.completed_trades)),
+                audit_synced=not runtime._audit_pending,
+            )
             return {
                 "application": "Trading-Algorithm Autonomous Options System",
                 "mode": rt["mode"],
@@ -155,8 +223,11 @@ class DashboardState:
                 "heartbeat_fresh": fresh,
                 "heartbeat_age_seconds": int(age) if age is not None else None,
                 "pre_market_passed": rt["pre_market_passed"],
-                "pre_market_blockers": rt["pre_market_blockers"],
-                "paper_ready": ready,
+                "pre_market_blockers": blockers,
+                "pre_market_checks": verification,
+                "paper_ready": all(checks.values()),
+                "paper_checks": checks,
+                "last_decision_blockers": last_decision.get("blockers", []),
                 "qualified_strategy_ids": sorted(self.runtime.qualified_strategy_ids),
                 "paused": rt["paused"],
                 "emergency_stop": rt["emergency_stop"],
@@ -167,6 +238,8 @@ class DashboardState:
                 "connectivity": conn,
                 "telegram": self.telegram.config.safe_summary() if self.telegram else TelegramConfig.from_env().safe_summary(),
                 "policy": asdict(APPROVED_POLICY),
+                "policy_sha256": policy_fingerprint(),
+                "remaining_inr": {k: str(v) for k, v in mgr.risk_limits().items()} if mgr else None,
                 "warnings": rt["errors"],
             }
 
@@ -174,19 +247,37 @@ class DashboardState:
         with self.lock:
             return self.runtime.latest_intel or {"status": "INSUFFICIENT DATA", "reason": "no_market_ticks_yet"}
 
+    def _inventory(self, now, phase):
+        root = self.runtime.var_root / "live"
+        with self._coverage_lock:
+            try:
+                key = (root.stat().st_mtime_ns, now.astimezone(IST).date(), self.runtime.last_poll_minute)
+                if self._coverage_key != key or time.monotonic() - self._coverage_checked >= 60:
+                    _, _, _, evidence, self._coverage = load_observations(root)
+                    self._coverage["evidence_sha256"] = evidence["sha256"]
+                    self._coverage["as_of"] = datetime.now(timezone.utc).isoformat()
+                    self._coverage_checked = time.monotonic()
+                    self._coverage_key = key
+                return inventory_summary(self._coverage, now, phase), self._coverage.get("lot_sizes", [])
+            except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
+                self._coverage_key = None
+                return inventory_summary(None, now, phase), []
+
     def strategies(self) -> dict:
-        with self.lock:
-            items = [
-                {
-                    "strategy_id": s.strategy_id,
-                    "version": s.version,
-                    "description": s.description,
-                    "parameters": s.parameters,
-                    "qualification": self.last_qualifications.get(s.strategy_id),
-                }
-                for s in self.runtime.strategies
-            ]
-            return {"strategies": items}
+        """Read-only progress shared by Strategy Lab, Research and the Telegram supervisor."""
+        rt = self.runtime
+        now = datetime.now(timezone.utc)
+        inventory, sizes = self._inventory(now, market_phase(now)["phase"])
+        progress = qualification_snapshot(rt, inventory, sizes, self.assessment_error)
+        items = progress["strategies"]
+        ov = self.overview(allow_probe=False)
+        gates = ov["paper_checks"].copy()
+        gates["registry_verified"] = gates["registry_verified"] and any(i["paper_authorized"] for i in items)
+        return dict(**progress, policy=ov["policy"], policy_sha256=ov["policy_sha256"],
+                    paper_checks=gates,
+                    remaining_inr=ov["remaining_inr"], mode=ov["mode"], paper_ready=all(gates.values()),
+                    paper_blockers=[k for k, passed in gates.items() if not passed],
+                    pre_market_blockers=ov["pre_market_blockers"], last_decision_blockers=ov["last_decision_blockers"])
 
     def paper_trading(self) -> dict:
         with self.lock:
@@ -225,28 +316,23 @@ class DashboardState:
                 "daily_loss_limit_inr": APPROVED_POLICY.daily_loss_limit_inr,
                 "completed_today": mgr.completed_today if mgr else 0,
                 "max_trades_per_day": APPROVED_POLICY.max_completed_trades_per_day,
+                "remaining_inr": {k: str(v) for k, v in mgr.risk_limits().items()} if mgr else None,
                 "daily_stop": mgr.daily_stop if mgr else False,
                 "intervention_required": mgr.intervention_required if mgr else False,
                 "uncertain": mgr.uncertain if mgr else self.runtime.state.crash_uncertain,
             }
 
     def research(self) -> dict:
-        with self._coverage_lock:
-            if time.monotonic() - self._coverage_checked >= 60:
-                self._coverage = load_observations(self.runtime.var_root / "live")[-1]["sessions"]
-                today = datetime.now(IST).date()
-                if not any(r["session"] == today.isoformat() for r in self._coverage):
-                    detail = session_coverage(today, {})
-                    if detail["expected_minutes"]:
-                        self._coverage.append(detail)
-                self._coverage_checked = time.monotonic()
+        status = self.strategies()
         with self.lock:
             return {
-                "evidence_coverage": self._coverage,
+                "progress": status,
+                "evidence_coverage": status["inventory"]["sessions"],
                 "latest_hypothetical_research": (self.runtime.state.decision_log[-1].get("research")
                                                  if self.runtime.state.decision_log else None),
                 "discovery": self.last_discovery,
-                "qualifications": self.last_qualifications,
+                "qualifications": {s["strategy_id"]: s["qualification"] for s in status["strategies"]
+                                   if s["qualification"]},
             }
 
     def data_centre(self) -> dict:
@@ -287,21 +373,25 @@ class DashboardState:
                     raise ValueError("Unsupported operating mode")
                 if self.runtime.exec_mgr and self.runtime.exec_mgr.active_position:
                     raise ValueError("Cannot change mode while a position or order is active")
-                self.runtime.invalidate_preflight()
                 if self.runtime.state.mode != mode:
                     self.runtime.state.mode = mode
                     self.runtime.record_mode_change()
+                    self.runtime.invalidate_preflight("mode_change")
                 self.runtime.save_state()
             elif action == "run_research":
                 pass
             elif action == "refresh_connectivity":
-                self.runtime.invalidate_preflight()
+                self.runtime.invalidate_preflight("dashboard_recheck")
+                self.runtime.save_state()
             else:
                 raise ValueError(f"Unknown control action: {action}")
         if action == "run_research":
             return self.run_offline_research(allow_bsm_proxy=bool(payload.get("allow_bsm_proxy", True)))
         if action == "refresh_connectivity":
-            return {"ok": True, "connectivity": self.refresh_connectivity(reload_env=True)}
+            probe = self.refresh_connectivity(reload_env=True)
+            with self.lock:
+                return {"ok": True, "connectivity": probe, "pre_market_passed": self.runtime.state.pre_market_passed,
+                        "pre_market_checks": self.runtime.state.pre_market_checks.copy()}
         return {"ok": True, "state": self.runtime.state.to_dict()}
 
 
@@ -385,6 +475,28 @@ def serve_dashboard(*, var_root: Path = PROJECT_ROOT / "var", **kwargs):
         return _serve_dashboard(var_root=var_root, **kwargs)
 
 
+def _wait_for_cycle(rt, delay):
+    """Consume the master and paper reads during the existing sleep budget only."""
+    deadline = time.monotonic() + delay
+    for _ in range(2):
+        with rt.lock:
+            future = rt._master_read or rt._paper_read
+        if not future:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not wait([future], timeout=remaining).done:
+            return
+        try:
+            if not rt.resume_preflight(future):
+                break
+        except Exception as exc:
+            with rt.lock:
+                rt.invalidate_preflight("worker_failed", clear_mapping=False)
+                rt.state.errors.append(f"Pre-market worker failed ({type(exc).__name__}). Retrying next cycle.")
+            break
+    time.sleep(max(0, deadline - time.monotonic()))
+
+
 def _serve_dashboard(
     *,
     host: str = "127.0.0.1",
@@ -414,7 +526,9 @@ def _serve_dashboard(
         var_root=var_root,
     )
     rt.detect_uncertain_restart()
-    rt.load_qualifications()
+    # Startup replay can span many complete sessions. Keep authorization empty
+    # until the assessment worker has verified the registry and local evidence.
+    rt._registry_retry = rt.use_db
     state = DashboardState(
         rt,
         archive_root=archive_root,
@@ -451,7 +565,7 @@ def _serve_dashboard(
             state.refresh_connectivity()
         except Exception:
             with rt.lock:
-                rt.state.pre_market_passed = False
+                rt.invalidate_preflight("health_worker_failed", clear_mapping=False)
                 rt.state.errors.append("Provider health check interrupted. Re-check connectivity.")
 
     try:
@@ -470,12 +584,14 @@ def _serve_dashboard(
                     if assessment is not None and assessment.done():
                         try:
                             assessment.result()
+                            state.assessment_error = None
                         except Exception:
+                            state.assessment_error = "Automatic Stage A assessment failed. Retry after five minutes."
                             assessed_checkpoint = None
                             next_assessment = time.monotonic() + 300
                             rt.state.errors.append("Automatic Stage A assessment failed. Inspect the registry and evidence access.")
                         assessment = None
-                    if assessment is None and checkpoint != assessed_checkpoint and time.monotonic() >= next_assessment:
+                    if assessment is None and (checkpoint != assessed_checkpoint or rt._registry_retry) and time.monotonic() >= next_assessment:
                         assessment = assessment_worker.submit(rt.qualify, rt.strategies, changed_only=True)
                         assessed_checkpoint = checkpoint
                 tg.observe_market_phase()
@@ -485,8 +601,9 @@ def _serve_dashboard(
                     idle = rt.state.last_phase in ("non_trading_day", "before_open", "closed", "post_market")
                     next_check = time.monotonic() + max(300 if idle else 10, connectivity_interval_seconds)
             except Exception as exc:
-                rt.state.pre_market_passed = False
-                rt.state.errors.append(f"Session cycle failed ({type(exc).__name__}). Entries blocked.")
+                with rt.lock:
+                    rt.invalidate_preflight("session_cycle_failed", clear_mapping=False)
+                    rt.state.errors.append(f"Session cycle failed ({type(exc).__name__}). Entries blocked.")
             count += 1
             if ticks is None or count < ticks:
                 # Keep minute polling aligned despite network latency and long-running sessions.
@@ -497,9 +614,9 @@ def _serve_dashboard(
                         and schedule.open_dt() + timedelta(minutes=1) <= current_minute < schedule.close_dt()
                         and current_minute != rt.last_poll_minute and current_minute != retried_minute):
                     # One fresh attempt after a transient read failure or an overrun of the scheduled tick.
-                    delay = min(delay, 5)
+                    delay = min(delay, 5 + random.uniform(0, 1))
                     retried_minute = current_minute
-                time.sleep(delay)
+                _wait_for_cycle(rt, delay)
     except KeyboardInterrupt:
         pass
     finally:

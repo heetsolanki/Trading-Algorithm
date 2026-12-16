@@ -75,8 +75,8 @@ class ValidationTests(unittest.TestCase):
 
     def test_approved_limits(self):
         self.assertEqual(asdict(APPROVED_POLICY), dict(starting_capital_inr=50000,
-            planned_trade_risk_inr=500, daily_loss_limit_inr=1000, baseline_drawdown_limit_inr=5000,
-            aggregate_open_risk_limit_inr=1000, max_open_positions=1, max_completed_trades_per_day=3,
+            planned_trade_risk_inr=1500, daily_loss_limit_inr=3000, baseline_drawdown_limit_inr=7500,
+            aggregate_open_risk_limit_inr=1500, max_open_positions=1, max_completed_trades_per_day=3,
             initial_min_net_reward_per_risk=2, overnight_permitted=False,
             permitted_entries=("BUY CE", "BUY PE")))
         with self.assertRaises(FrozenInstanceError):

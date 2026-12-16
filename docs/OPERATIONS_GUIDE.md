@@ -87,8 +87,20 @@ The local dashboard (`http://127.0.0.1:8765/`) exposes all 9 control & visibilit
 
 ## 5. Strategy Qualification & Anti-Overfitting Methodology
 
-- **Stage A (Paper-Entry Eligible)** requires: observed option execution data (disclosed BSM proxies are automatically blocked from Stage A), chronological walk-forward folds (`>= 3`), out-of-sample trade sample (`>= 20`), positive net expectancy after realistic NSE brokerage/STT/GST/stamp/slippage, multiple-testing adjusted t-statistic, parameter sensitivity stability, max drawdown `< ₹5,000`, and positive untouched holdout performance.
-- **Stage B (Paper-Qualified)** requires verified MegaBull forward paper trades (`>= 20`), positive realized net expectancy, profit factor `>= 1.15`, and controlled drawdown.
+- **Stage A** requires full observed sessions, complete held-contract marks, at least 3 chronological folds and 20 out-of-sample trades, net expectancy of at least ₹15 per trade, at least half the folds profitable, and a t-statistic at least `1.65 + 0.5 × sqrt(2 × ln(trials))`. Seven trials currently produce a threshold of about 2.6364. Development profit factor must reach 1.15, drawdown must stay below ₹5,000 without a baseline breach, and parameter sensitivity must pass. The reserved final quarter must contain a trade and finish net positive. A completed holdout freezes the version even when it fails. Leave interrupted reservations locked for review.
+- **Stage B** requires Stage A and at least 20 verified closed forward MegaBull trades for that strategy version, realized net expectancy of at least ₹10, profit factor at least 1.15, t-statistic at least 1.65 and drawdown below ₹5,000. The runtime derives this status from the reconciled journal and ledger on restart, after closes and before entry. A failed assessment suspends further entries. The immutable Stage A report in the registry remains separate.
+
+### Reading the controls
+
+The launcher starts in Shadow. Run one instance and use its dashboard at `http://127.0.0.1:8765/`. Keep Shadow selected for collection. Reopening the dashboard in a browser does not change the mode of an existing process. Avoid restarting during a session. Confirm flat paper orders and positions before stopping. A crash involving an open or pending position requires operator reconciliation.
+
+The Strategy Lab shows session research counts and the last persisted experiment separately. Expand the metrics for per-check results, criteria, rejection counts, forward results and current entry barriers. Each signal can have multiple rejected contract alternatives. A hypothetical selection cannot count as a simulated qualification trade or a broker fill. Compare the current coverage in Research with the sessions used by the experiment. Readiness remains blocked while startup verification is pending. `doctor` reports core launch health separately from qualification storage and degraded components.
+
+FYERS history is requested from the open on each poll. It can recover completed underlying candles after an interruption. Only a fresh verified book within the same minute can complete a missing option receipt. A successful quote with missing current evidence is shown as degraded or stale. Renew invalid FYERS credentials through `scripts/Connect-Fyers.ps1`. A renewed MegaBull key requires a controlled restart after confirming account state. Never paste credentials into incident reports.
+
+MegaBull health reads retry transient transport and server failures up to three attempts. HTTP 429 imposes a read cooldown. Temporary mapping failure schedules a recheck after two minutes. Schema, identity and host failures require inspection and an explicit recheck. The application never retries an ambiguous order submission. Review `provider_operations.events` in the audit API or daily report for operation, error category, available status code, attempts and recovery time. Durations measure the interval between probes. They cannot establish the exact start and end of a provider outage.
+
+PostgreSQL downtime leaves decisions queued in the local checkpoint until a successful tick commits them. Keep the checkpoint and database together. Backups now include local risk state and existing daily reports. Restore into a separate empty directory and an isolated database. Verify all evidence and broker state before considering any mode change.
 
 ### Collect and inspect Stage A evidence
 
@@ -98,7 +110,7 @@ Start `.\scripts\Start-TradingApp.ps1` by 09:00 IST in the archive owner's Windo
 
 The dashboard schedules observed-only assessments at startup and after the square-off observation, with an end-of-day fallback. PostgreSQL stores assessment results. A holdout reservation survives interruption and a completed report freezes its strategy version. Review registry errors before acting on a missing report. The **Audit & Logs** panel shows measured provider outages and the subset overlapping the Paper entry window. The EOD JSON includes the intervals, observation gaps and hypothetical outcomes.
 
-Use `.\.venv\Scripts\python.exe -m trading replay-paired-research` to inspect incomplete sessions without changing the registry. The replay restarts indicator history at gaps. Hypothetical selections are individual signal studies, can overlap, and carry gross price changes only when the same verified contract has continuous sufficient bid depth. A follow-up depth request can track one missing selected symbol per minute for exit evidence alone. Missing exit evidence leaves the result unresolved. Paper performance and Stage B use the broker ledger.
+Use `.\.venv\Scripts\python.exe -m trading replay-paired-research` to inspect incomplete sessions without changing the registry. The replay restarts indicator history at gaps. Hypothetical selections are individual signal studies, can overlap, and carry gross price changes only when the same verified contract has continuous sufficient bid depth. Follow-up depth can track up to two missing selected symbols per minute for exit evidence alone. Missing exit evidence leaves the result unresolved. Paper performance and Stage B use the broker ledger.
 
 1. Run shadow continuously before open through close. The application captures the public FYERS derivatives master under `var/contracts` and paired observations under `var/live`. Keep both protected. The [FYERS history timestamp](https://support.fyers.in/portal/en/kb/articles/does-the-timestamp-in-the-history-api-for-each-candle-indicate-its-start-time) identifies a candle start. Only completed, consecutive session minutes enter the rolling history. Higher timeframes align to 09:15 IST. The archive records when both the book and index data were available.
 2. Each required minute through 15:15 must have both indices and valid CE and PE bids, asks and quantities. When chain quantities are absent, the collector requests the nearest call and put depth per index. Coverage can be lost when strikes change. A held contract missing a usable bid invalidates qualification. A normal session needs 360 paired observations through square-off. Partial days, chain-only files, daily option prices and LTP snapshots cannot supply this evidence.
@@ -109,20 +121,39 @@ Use `.\.venv\Scripts\python.exe -m trading replay-paired-research` to inspect in
 
 Shadow records FYERS evidence independently of MegaBull. Switching to Paper schedules a fresh account reconciliation and instrument check on the next eligible session cycle. The dashboard shows current pre-market blockers above a collapsed warning history. A passed pre-market check still requires an eligible strategy and the per-entry checks.
 
-Paper reads the instrument URL from the authenticated endpoint and downloads that exact file without credentials. Accepted filenames on the verified S3 host are `Instrument.csv`, `Instrument-prod.csv` and `Instrument-default.csv`. HTTP 503 and network interruptions get up to three attempts in the background. After exhaustion, use **Re-check Provider Connectivity** to start a fresh check. For API HTTP 401, verify the monthly key and restart the application after replacing it. An identity or duplicate-token error requires checking the indicated CSV record against the current FYERS derivatives master. [MegaBull OpenAPI](https://megabull.in/api/megabull-openapi.json)
+Read the current pre-market status and its timestamp before consulting historical warnings. During startup, the FYERS master may still be loading. Check the session date in IST and the verified contract count. An unavailable master prevents verified option books. Paper then checks MegaBull orders, positions, reconciliation and mapping. An overdue read or failed verification keeps entries blocked. Recent transitions and the reason for rechecking are in the local runtime checkpoint. The database control snapshot updates on decision ticks. Restarting requires fresh verification.
+
+Paper reads the instrument URL from the authenticated endpoint and downloads that exact file without credentials. Accepted filenames on the verified S3 host are `Instrument.csv`, `Instrument-prod.csv` and `Instrument-default.csv`. HTTP 503 and network interruptions get up to three attempts in the background. Exhausted transient mapping reads automatically recheck after a two-minute cooldown on an eligible cycle. Account and master failures retry on subsequent eligible cycles. A recovered connectivity probe alone cannot restore Paper readiness. **Re-check Provider Connectivity** explicitly discards the cached mapping and requests fresh verification. Its response reports provider status separately from pre-market verification. For API HTTP 401, verify the monthly key and restart the application after replacing it. An identity or duplicate-token error requires checking the indicated CSV record against the current FYERS derivatives master before rechecking. Never clear uncertainty without reconciling the account. [MegaBull OpenAPI](https://megabull.in/api/megabull-openapi.json)
 
 Use shadow first. Check fresh heartbeats at open and through close, actual FYERS history and depth permissions, credential rotation, observation counts, duplicate-launch refusal, controls from both interfaces, zero submissions, EOD report status and a verified backup. Check the date and receipt times in IST. Confirm the day has no unresolved positions or orders in MegaBull. Keep paper disabled until qualification and operational requirements are met. Validate actual paper order acknowledgements, fills, cancellations, square-off and reconciliation separately when eligible.
 
 ## 6. Approved Risk Policy (Non-Overridable)
 
 - Starting capital baseline: **₹50,000** (`BUY CE` / `BUY PE` long options only)
-- Max planned risk per trade: **₹500** (including statutory charges & slippage)
-- Daily maximum loss: **₹1,000** (halts new entries for the day)
-- Maximum baseline drawdown: **₹5,000** (disables entries and requires explicit operator intervention)
+- Maximum planned risk per trade is **₹1,500 (3%)** including brokerage, taxes and slippage
+- Aggregate open risk is capped at **₹1,500**
+- Daily maximum loss is **₹3,000 (6%)** (halts new entries for the day)
+- Maximum operating drawdown from baseline is **₹7,500 (15%)** (disables entries and requires explicit operator intervention)
 - Max simultaneous open positions: **1**
 - Max completed trades per day: **3**
 - Minimum net reward-to-risk: **2:1**
 - Overnight positions: **Prohibited** (mandatory intraday square-off window starting `15:15 IST`)
+
+The selector buys at most one whole contract lot. A ₹1,500 planned loss needs ₹3,000 net potential reward. A ₹600 planned loss needs ₹1,200. Losses, costs, cash, exposure, liquidity and drawdown may restrict the available budget further. Gaps and failed exits can exceed a planned loss. Keep the strategy-specific gross targets at 2.2× or 2.5×.
+
+The operating drawdown ceiling of ₹7,500 is separate from the unchanged Stage A and B performance tests, which require drawdown strictly below ₹5,000. With no other constraints, daily net losses of ₹1,500, ₹2,000 and ₹2,500 leave room for at most ₹1,500, ₹1,000 and ₹500 of planned risk respectively. Once the daily stop is triggered, it stays latched for that IST session. A baseline intervention survives rollover.
+
+### Explicit Paper selection
+
+Start one process in Shadow. Open `http://127.0.0.1:8765/`, select **9. Controls** and click **Set Paper Mode** while flat. Verify Paper on the overview and inspect the new pre-market checks. A mode change invalidates any old authorization to use the previous preflight. A successful control response alone cannot permit entry.
+
+With no Stage A strategy, expect `no_stage_a_eligible_strategies`, no new order and continued research. The scheduled worker refreshes eligibility after assessment. Once a verified pass exists, the next eligible signal may proceed automatically if all execution checks pass. Stage B uses the resulting confirmed closes. Leave the process running through 15:30 IST and verify reconciliation, report and backup. On a new launch the default is Shadow again.
+
+### Reading qualification progress
+
+Use **Strategy Lab**, Telegram `/research` or `.\.venv\Scripts\python.exe -m trading research-status` while the local dashboard runs on port 8765. Each reads the same session decisions, verified archive inventory and read-only registry and ledger snapshot. No command starts a new assessment. The inventory shows its scan time. A changed minute, archive directory or trading date invalidates the cache, with a 60-second maximum between scans on request. An unavailable archive or registry cannot establish progress. The hypothetical selection count is independent of the count of forward trades. The mathematical grid uses verified lot sizes and the configured cost model. It makes no claim about actual liquidity or performance.
+
+After updating, start in Shadow. The next scheduled assessment refreshes unfrozen candidates. A previous-policy assessment is stale. A reserved or completed holdout remains locked. Investigate any conflicting digest or missing input before considering Paper. Earlier candidate reports are preserved under `var/qualification_history` and included in backups. See [the comparison and next-session checks](FINAL_RISK_2026-12-16.md).
 
 ## 7. Backup, Recovery, Updates & Rollback
 

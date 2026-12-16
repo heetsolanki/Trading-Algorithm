@@ -9,12 +9,11 @@ from typing import Sequence
 from .archive import json_digest
 from .costs import CostSchedule, DEFAULT_COST_SCHEDULE, build_costed_long_lot
 from .history import SYMBOLS
-from .policy import APPROVED_POLICY, assess_long_position
+from .policy import APPROVED_POLICY, OPTION_TICK as TICK, assess_long_position
 from .schedule import market_phase
 from .strategies import Strategy, StrategySignal
 
 
-TICK = Decimal("0.05")
 LOT_SIZES = {"NIFTY": 65, "BANKNIFTY": 30}
 
 
@@ -32,8 +31,9 @@ def _select_strikes_for_signal(
     lot_size: int,
     max_spread_pct: float = 0.03,
     cost_schedule: CostSchedule = DEFAULT_COST_SCHEDULE,
+    limits=None,
 ) -> tuple[list[dict], list[dict]]:
-    """Filter liquid contracts matching the signal side and screen each against the ₹500 one-lot risk policy."""
+    """Filter liquid contracts matching the signal side and screen each against the configured one-lot risk policy."""
     eligible: list[dict] = []
     rejected: list[dict] = []
 
@@ -49,7 +49,10 @@ def _select_strikes_for_signal(
         bid = c.get("bid")
         ask = c.get("ask")
         ask_qty = int(c.get("ask_qty") or 0)
-        c_lot = int(c.get("lot_size") or lot_size)
+        c_lot = c.get("lot_size", lot_size)
+        if type(c_lot) is not int or c_lot <= 0:
+            rejected.append(dict(symbol=sym, reason="invalid_lot_size"))
+            continue
 
         if bid is None or ask is None or float(bid) <= 0 or float(ask) < float(bid):
             rejected.append({"symbol": sym, "reason": "missing_or_crossed_executable_quote"})
@@ -63,6 +66,10 @@ def _select_strikes_for_signal(
             rejected.append({"symbol": sym, "reason": f"insufficient_ask_depth ({ask_qty} < {c_lot})"})
             continue
 
+        if (Decimal(str(ask)) % TICK or Decimal(str(bid)) % TICK
+                or Decimal(str(ask)) <= TICK):
+            rejected.append(dict(symbol=sym, reason="invalid_lot_or_tick"))
+            continue
         entry_ask = _round_tick(float(ask))
         stop_bid = _round_tick(float(bid) * (1.0 - signal.stop_loss_pct))
         if stop_bid >= entry_ask:
@@ -81,7 +88,7 @@ def _select_strikes_for_signal(
             ask=Decimal(str(ask)),
             schedule=cost_schedule,
         )
-        screen = assess_long_position(lot, 1)
+        screen = assess_long_position(lot, 1, limits=limits)
         if screen["status"] != "WITHIN LOT LIMITS":
             rejected.append({
                 "symbol": sym,
@@ -89,6 +96,7 @@ def _select_strikes_for_signal(
                 "reason": "risk_policy_rejected",
                 "checks": screen["checks"],
                 "planned_loss_inr": screen["planned_loss_inr"],
+                "net_reward_inr": screen["net_reward_inr"],
             })
             continue
 
@@ -171,6 +179,7 @@ def score_opportunities(
         if snap.get("completed_today", 0) >= APPROVED_POLICY.max_completed_trades_per_day:
             blockers.append("max_daily_trades_reached")
 
+    eligible_options = 0
     signals_considered: list[dict] = []
     scored_candidates: list[dict] = []
     rejected_alternatives: list[dict] = []
@@ -227,7 +236,9 @@ def score_opportunities(
                     spot,
                     lot_size=lots_map[underlying],
                     cost_schedule=cost_schedule,
+                    limits=(portfolio_state or {}).get("limits"),
                 )
+                eligible_options += len(eligible_strikes)
                 rejected_alternatives.extend(rej_strikes)
 
                 for opt in eligible_strikes:
@@ -286,6 +297,7 @@ def score_opportunities(
             "halt_entries": intel.get("halt_entries"),
         },
         "signals_considered": signals_considered,
+        "eligible_options": eligible_options,
         "selected_opportunity": (
             {
                 "opportunity_score": selected["score"],
@@ -299,6 +311,10 @@ def score_opportunities(
                 "expiry": selected["option"]["expiry"],
                 "lots": selected["option"]["lots"],
                 "lot_size": selected["option"]["lot_size"],
+                "bid": selected["option"]["bid"],
+                "ask_qty": selected["option"]["ask_qty"],
+                "gross_target_rr": max(selected["signal"].target_rr, 2.2),
+                "risk_screen": selected["option"]["risk_screen"],
                 "entry_ask": selected["option"]["entry_ask"],
                 "stop_bid": selected["option"]["stop_bid"],
                 "target_bid": selected["option"]["target_bid"],

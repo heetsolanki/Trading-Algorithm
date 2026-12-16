@@ -19,10 +19,10 @@ class LotEvidenceTests(unittest.TestCase):
         identity = (self.symbol, "42", self.at.date())
         self.terms = LotTerms(*identity, self.at - timedelta(hours=4), "1"*64, "NIFTY", "PE",
                               date(2026, 3, 10), 10)
-        self.quote = BookQuote(*identity, self.at, "2"*64, self.at, Decimal("98"), Decimal("100"), 10)
+        self.quote = BookQuote(*identity, self.at, "2"*64, self.at, Decimal("148"), Decimal("150"), 10)
         cost = LegCosts(Decimal("6.50"), Decimal("3.50"), self.at.date(), self.at, "4"*64)
         self.plan = CostedExitPlan(*identity, self.at, "3"*64, self.quote.receipt_sha256, self.at, 10,
-                                   self.quote.ask, Decimal("52"), Decimal("202"), cost, cost, cost)
+                                   self.quote.ask, Decimal("2"), Decimal("452"), cost, cost, cost)
 
     def screen(self, **overrides):
         records = dict(terms=self.terms, quote=self.quote, plan=self.plan)
@@ -31,9 +31,9 @@ class LotEvidenceTests(unittest.TestCase):
     def test_buy_ask_and_all_leg_costs_use_existing_policy(self):
         actual = self.screen()
         self.assertEqual(actual["status"], "WITHIN LOT LIMITS")
-        self.assertEqual(Decimal(actual["capital_required_inr"]), 1010)
-        self.assertEqual(Decimal(actual["planned_loss_inr"]), 500)
-        self.assertEqual(Decimal(actual["net_reward_inr"]), 1000)
+        self.assertEqual(Decimal(actual["capital_required_inr"]), 1510)
+        self.assertEqual(Decimal(actual["planned_loss_inr"]), 1500)
+        self.assertEqual(Decimal(actual["net_reward_inr"]), 3000)
         self.assertEqual(set(actual["source_receipts"].values()), {"1"*64, "2"*64, "3"*64, "4"*64})
         for leg, key in [("stop_cost", "trade_risk"), ("target_cost", "net_reward_to_risk")]:
             cost = replace(getattr(self.plan, leg), charges=Decimal("6.51"))
@@ -64,7 +64,7 @@ class LotEvidenceTests(unittest.TestCase):
                 self.assertEqual(result["status"], "INSUFFICIENT DATA")
                 self.assertNotIn("planned_loss_inr", result)
         for changes in [dict(quote=replace(self.quote, instrument_id="43")), dict(plan=replace(self.plan, symbol="other")),
-                        dict(quote=replace(self.quote, bid=Decimal("101"))), dict(terms=replace(self.terms, lot_size=True)),
+                        dict(quote=replace(self.quote, bid=self.quote.ask + Decimal("0.05"))), dict(terms=replace(self.terms, lot_size=True)),
                         dict(plan=replace(self.plan, target_cost=replace(self.plan.target_cost, charges=Decimal("-1"))))]:
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.screen(**changes)

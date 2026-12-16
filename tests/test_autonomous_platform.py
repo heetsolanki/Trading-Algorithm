@@ -422,6 +422,7 @@ class AutonomousPlatformTests(unittest.TestCase):
                 use_db=False,
             )
             dash_state = DashboardState(rt, archive_root=Path(tmp) / "history")
+            rt.last_poll_minute = datetime.now(timezone.utc).replace(second=0, microsecond=0)
             dash_state.refresh_connectivity(reload_env=False)
             ov = dash_state.overview()
             self.assertTrue(ov["connectivity"]["fyers"]["connected"])
@@ -439,7 +440,8 @@ class AutonomousPlatformTests(unittest.TestCase):
         as_of = n_bars[-1].available_at_utc
 
         # 1. Paper runtime blocks entries without genuine Stage A eligibility.
-        rt = TradingRuntime(mode="paper", use_db=False)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        rt = TradingRuntime(mode="paper", var_root=root, use_db=False)
         for nb, bb in zip(n_bars, b_bars):
             last_entry = rt.step_market_tick(at=nb.available_at_utc, nifty_bar=nb, banknifty_bar=bb)
         self.assertEqual(last_entry["decision"], "NO TRADE")

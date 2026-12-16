@@ -65,6 +65,7 @@ def research_tick(at, intel, strategies, chains, pending):
         selected = opp["selected_opportunity"]
         result["strategies"].append(dict(strategy_id=strategy.strategy_id, version=strategy.version,
                                          signals=opp.get("signals_considered", []), selected=selected,
+                                         eligible_options=opp.get("eligible_options"),
                                          blockers=opp["blockers"], rejections=opp.get("rejected_alternatives", [])))
         if selected:
             q = quotes[selected["option_symbol"]]

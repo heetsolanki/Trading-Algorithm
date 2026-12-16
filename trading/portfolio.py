@@ -10,6 +10,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from .catalog import _schema, database
+from .costs import policy_fingerprint
 from .calendar import march_fo_phase
 from .history import IST
 from .policy import APPROVED_POLICY as POLICY, LongLot, assess_long_position
@@ -205,7 +206,7 @@ class PortfolioLedger:
         if not re.fullmatch(r"NSE:(?:BANKNIFTY|NIFTY)[0-9][A-Z0-9]*(?:CE|PE)", symbol) or lot.side != "BUY " + symbol[-2:]:
             raise ValueError("Expected a matching long NIFTY or BANKNIFTY option")
         sizing = assess_long_position(lot, lots)
-        request = dict(evidence_id=evidence_id, symbol=symbol, lots=lots, at=at.astimezone(timezone.utc).isoformat(),
+        request = dict(policy_sha256=policy_fingerprint(), evidence_id=evidence_id, symbol=symbol, lots=lots, at=at.astimezone(timezone.utc).isoformat(),
                        lot={k: str(v) if isinstance(v, Decimal) else v for k, v in asdict(lot).items()})
         with database() as conn:
             state = _control(conn, lock=True)
@@ -243,6 +244,11 @@ class PortfolioLedger:
                     reasons.append("insufficient cash")
                 if Decimal(sizing["planned_loss_inr"]) + Decimal(snapshot["open_risk"]) > POLICY.aggregate_open_risk_limit_inr:
                     reasons.append("aggregate risk limit")
+                planned = Decimal(sizing["planned_loss_inr"])
+                if planned + Decimal(snapshot["daily_loss"]) > POLICY.daily_loss_limit_inr:
+                    reasons.append("remaining daily loss limit")
+                if planned + Decimal(snapshot["baseline_drawdown"]) > POLICY.baseline_drawdown_limit_inr:
+                    reasons.append("remaining baseline drawdown limit")
             result = dict(status="REJECTED" if reasons else "RESERVED", reasons=reasons, sizing=sizing,
                           intent_id=str(intent_id), decision="NO TRADE", entries_enabled=False)
             conn.execute("INSERT INTO trading_audit.portfolio_check VALUES (%s,%s,%s)",

@@ -12,7 +12,7 @@ from pathlib import Path
 from .archive import digest, publish_directory
 
 
-ARCHIVE_DIRS = ("history", "contracts", "expired-options", "listings", "live")
+ARCHIVE_DIRS = ("history", "contracts", "expired-options", "listings", "live", "qualification_history")
 _BACKUP_RENAME_DELAYS = (0.1, 0.2, 0.4, 0.8, 1.0, 1.5, 2.0, 2.0, 2.0)
 _TABLE_RESTORE_ORDER = (
     "index_capture",
@@ -111,9 +111,18 @@ def backup_full_system(
                 target.write_bytes(data)
                 file_hashes[rel] = digest(data)
 
+        # Risk latches, pending audit writes and receipt progress are local checkpoints.
+        # A database dump alone cannot reconstruct them after a restore.
+        for item in [var_root / "runtime_state.json", *var_root.glob("daily_report_*.json")]:
+            if item.is_file() and not item.is_symlink():
+                data = item.read_bytes()
+                (arch_dest / item.name).write_bytes(data)
+                file_hashes[item.name] = digest(data)
+
         db_dump = {"schema_present": False, "tables": {}}
         if db_conn_factory is not None:
             with db_conn_factory() as conn:
+                conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
                 db_dump = _export_postgres_tables(conn)
         db_bytes = json.dumps(db_dump, sort_keys=True, indent=2).encode("utf-8")
         (stage / "postgres_audit.json").write_bytes(db_bytes)
@@ -267,6 +276,12 @@ def verify_and_restore_backup(
     arch_src = backup_dir / "archives"
     for rel, expected_hash in manifest["archive_files"].items():
         fpath = arch_src / rel
+        dst = restore_var_root / rel
+        if (not fpath.resolve().is_relative_to(arch_src.resolve())
+                or not dst.resolve().is_relative_to(restore_var_root.resolve())):
+            raise ValueError("Backup archive path outside restore root")
+        if dst.exists() and (not dst.is_file() or digest(dst.read_bytes()) != expected_hash):
+            raise ValueError("Choose an empty restore directory. Existing data differs from backup.")
         if not fpath.is_file() or digest(fpath.read_bytes()) != expected_hash:
             raise ValueError(f"Backup archive checksum mismatch for {rel}")
 
@@ -274,7 +289,9 @@ def verify_and_restore_backup(
     for rel in manifest["archive_files"]:
         dst = restore_var_root / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_bytes((arch_src / rel).read_bytes())
+        if not dst.exists():
+            with dst.open("xb") as stream:
+                stream.write((arch_src / rel).read_bytes())
 
     db_res = {"postgres_restored": False, "restored_tables": [], "restored_rows": 0}
     if db_conn_factory is not None:

@@ -167,10 +167,10 @@ The following limits are mandatory for the initial system.
 | Parameter | Approved limit |
 |---|---:|
 | Starting capital | ₹50,000 |
-| Risk budget per trade | ₹500 |
-| Daily maximum loss | ₹1,000 |
-| Maximum portfolio drawdown | ₹5,000 |
-| Aggregate open risk | ₹1,000 |
+| Risk budget per trade | ₹1,500 (3%) |
+| Daily maximum loss | ₹3,000 (6%) |
+| Maximum portfolio drawdown | ₹7,500 (15%) |
+| Aggregate open risk | ₹1,500 |
 | Simultaneous open positions | 1 |
 | Maximum completed trades per day | 3 |
 | Initial risk-to-reward benchmark | 1:2 |
@@ -180,7 +180,7 @@ These values must be centrally configured and protected against unauthorized cha
 
 ### 5.1 Per-trade risk
 
-The system should target a maximum planned loss of ₹500 per trade.
+The maximum planned loss is ₹1,500 per trade (3% of initial capital), including fees and slippage. Require net reward of at least twice the actual planned loss. Remaining daily loss, aggregate exposure and baseline drawdown constrain each proposed trade. The full ₹1,500 risk requires at least ₹3,000 net potential reward.
 
 Calculate position size using:
 
@@ -193,11 +193,11 @@ Calculate position size using:
 
 Never exceed the approved risk budget through incorrect lot sizing.
 
-The ₹500 amount is a planned risk budget, not a guarantee of maximum realized loss. Gaps, liquidity problems and execution failures may cause larger losses.
+The ₹1,500 ceiling applies to planned risk. Gaps, liquidity problems and execution failures may cause larger losses.
 
 ### 5.2 Daily loss limit
 
-Stop accepting new entries when daily losses reach ₹1,000.
+Stop accepting new entries when daily losses reach ₹3,000.
 
 Use a documented calculation incorporating realized and relevant unrealized losses and trading costs.
 
@@ -205,7 +205,7 @@ Existing positions must still be managed safely.
 
 ### 5.3 Maximum drawdown
 
-The maximum permitted drawdown from the approved initial capital baseline is ₹5,000.
+The maximum permitted drawdown from the approved initial capital baseline is ₹7,500. The separate Stage A and Stage B qualification gates still require measured drawdown below ₹5,000.
 
 When reached:
 
@@ -228,7 +228,7 @@ Do not bypass this restriction through strategy switching, multiple signals or p
 
 ### 5.6 Risk-to-reward
 
-Use adaptive risk-to-reward calculations with 1:2 as the initial benchmark.
+Apply a minimum net reward-to-risk of 2.0 to actual planned risk after costs. Retain the existing gross strategy targets.
 
 Different ratios are permitted only when supported by independently validated strategy evidence.
 

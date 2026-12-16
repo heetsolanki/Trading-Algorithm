@@ -273,6 +273,91 @@ def _chunk_text(text: str, limit: int) -> list[str]:
     return chunks
 
 
+def format_research(status):
+    """Render the read-only Strategy Lab snapshot, keeping every line independently HTML-safe."""
+    p, c, inv = status["policy"], status["criteria"], status["inventory"]
+    cap, base = p["planned_trade_risk_inr"], p["starting_capital_inr"]
+    lines = ["<b>Research status · read only</b>",
+             f"₹{base:,} capital · up to ₹{cap:,} per trade ({100*cap/base:g}%) · net reward/risk ≥ {p['initial_min_net_reward_per_risk']}×"]
+    lines += [f"Daily ₹{p['daily_loss_limit_inr']:,} ({100*p['daily_loss_limit_inr']/base:g}%) · "
+              f"baseline drawdown ₹{p['baseline_drawdown_limit_inr']:,} ({100*p['baseline_drawdown_limit_inr']/base:g}%) · "
+              f"aggregate ₹{p['aggregate_open_risk_limit_inr']:,}",
+              f"Policy <code>{_h(status['policy_sha256'])}</code>"]
+    remaining = status["remaining_inr"]
+    if remaining:
+        lines.append(f"Remaining ₹ · daily {remaining['daily']} · aggregate {remaining['aggregate']} · drawdown {remaining['drawdown']}")
+    else:
+        lines.append("Remaining account allowances unavailable")
+    if inv["status"] == "verified":
+        day = inv["current"]
+        coverage = (f"{day['captured_minutes']}/{day['expected_minutes']} paired minutes"
+                    if day["expected_minutes"] else "no scheduled session")
+        lines += [f"{inv['session']} IST · {coverage}",
+                  f"{inv['total']} verified total · {inv['historical']} prior · {inv['rejected']} rejected snapshots",
+                  f"{len(inv['complete'])} complete · {len(inv['incomplete'])} incomplete ended sessions",
+                  f"Inventory as of {_h(inv['as_of'])}"]
+    else:
+        lines.append("Evidence inventory unavailable. Check archive access.")
+    lines.append(f"Paper ({_h(status['mode'])}) · " + ("ready for entry checks" if status["paper_ready"]
+                 else "blocked · " + _h(", ".join(status["paper_blockers"]))))
+    if status["pre_market_blockers"]:
+        lines.append(_h(" · ".join(status["pre_market_blockers"])))
+    if status["last_decision_blockers"]:
+        lines.append("Last decision · " + _h(", ".join(status["last_decision_blockers"])))
+    if status["experiment_error"]:
+        lines.append("Operational status · " + _h(status["experiment_error"]))
+
+    def show(number):
+        return "unavailable" if number is None else str(number)
+
+    for item in status["strategies"]:
+        ev, grid = item["evaluation"], item["feasibility"]
+        forward = item["stage_b"] or {}
+        sizes = ", ".join(map(str, grid["feasible_sizes"])) or ("none" if grid["lot_sizes"] else "unknown")
+        tested = ", ".join(map(str, grid["lot_sizes"])) or "unknown"
+        lines += ["", f"<b>{_h(item['strategy_id'])} · {_h(item['version'])}</b>",
+                  (f"{ev['evaluated']} evaluations · {ev['signals']} signals · {ev['selected']} hypothetical selections"
+                   if ev["status"] == "observed" else "No current session evaluation records"),
+                  f"Screened eligible options {show(ev['eligible_options'])} · gross {grid['gross_target']:g}×",
+                  f"Grid {_h(grid['status'])} · lot sizes {tested} · passing {sizes}"]
+        if ev["prior_or_unknown_policy"]:
+            lines.append(f"{ev['prior_or_unknown_policy']} evaluations under previous or unknown settings")
+        if ev["rejection_reasons"]:
+            lines.append("Rejections · " + _h(", ".join(f"{k} {v}" for k, v in ev["rejection_reasons"].items())))
+        plan = ev["latest_plan"]
+        if plan and plan.get("risk_screen"):
+            r = plan["risk_screen"]
+            lines.append(f"Latest hypothetical · risk ₹{r['planned_loss_inr']} · reward ₹{r['net_reward_inr']} · "
+                         f"net {plan['net_reward_to_risk']}× · costs ₹{r['loss_cost_inr']} loss / ₹{r['win_cost_inr']} win")
+        assessed = item["assessed_at"] or "unavailable"
+        lines.append(f"Stage A · {_h(item['stage_a'])} · assessed {_h(assessed)}")
+        if item["stale"]:
+            lines.append("Stale assessment · cannot authorize entry")
+        if item["qualification"]:
+            q = item["qualification"]
+            lines.append(f"{item['passed_checks']}/{len(q['checks'])} checks passed · adjusted t ≥ {q['adjusted_t_threshold']}")
+            if item["insufficient"]:
+                lines.append("Insufficient evidence · " + _h(", ".join(item["insufficient"])))
+            if item["failed"]:
+                lines.append("Failed checks · " + _h(", ".join(item["failed"])))
+        lines.append(f"Folds {show(item['folds'])}/{c['min_walk_forward_folds']} · OOS trades "
+                     f"{show(item['oos'])}/{c['min_oos_trades_stage_a']}")
+        lines.append(f"Stage B · {_h(forward.get('status', 'unavailable'))} · "
+                     f"{show(forward.get('observed_paper_trades'))}/{c['min_paper_trades_stage_b']} paper trades")
+        if forward.get("checks"):
+            failed = [k for k, passed in forward["checks"].items() if not passed]
+            if failed:
+                lines.append("Failed forward checks · " + _h(", ".join(failed)))
+        lines.append("Paper authorization · " + ("verified" if item["paper_authorized"] else "blocked"))
+    lines += ["", "<b>Requirements</b>",
+              f"A · Complete observed sessions, {c['min_walk_forward_folds']} folds, {c['min_oos_trades_stage_a']} OOS trades, "
+              f"expectancy ≥ ₹{c['min_oos_expectancy_inr']:g}, positive folds ≥ {100*c['min_positive_fold_ratio']:g}%, "
+              "adjusted t, profitable traded holdout and stable sensitivity.",
+              f"B · {c['min_paper_trades_stage_b']} verified forward trades, expectancy ≥ ₹{c['min_paper_expectancy_inr']:g}, "
+              f"t ≥ {c['min_t_stat_base']}. Both require PF ≥ {c['min_profit_factor']} and drawdown &lt; ₹{c['max_drawdown_inr']:g}."]
+    return "\n".join(lines)
+
+
 class TelegramService:
     """Thread-safe, non-blocking Telegram notification worker & secure command supervisor."""
 
@@ -719,7 +804,7 @@ class TelegramService:
         if not self.active:
             return
         for event in events:
-            if event["kind"] == "baseline":
+            if event["kind"] in ("baseline", "retry_recovered"):
                 continue
             comp = event["provider"]
             info = conn.get(comp) or {}
@@ -806,6 +891,7 @@ class TelegramService:
             header,
             "",
             f"<b>Mode:</b> <b>{_h(str(report.get('mode', 'unknown')).upper())}</b>",
+            f"Policy <code>{_h(report.get('policy_sha256', 'unavailable'))}</code>",
             f"<b>Reconciliation:</b> <code>{_h(ops.get('reconciliation_status'))}</code>\n<i>(Paper simulator only, not exchange settlement)</i>",
         ]
         if report.get("unresolved_issues"):
@@ -816,6 +902,8 @@ class TelegramService:
         lines.extend([
             "",
             "<b>Financial Performance</b>",
+            f"• Planned risk cap ₹{_h((report.get('policy') or {}).get('planned_trade_risk_inr', 'unknown'))} · "
+            f"net reward/risk ≥ {_h((report.get('policy') or {}).get('initial_min_net_reward_per_risk', 'unknown'))}×",
             f"• <b>Starting Capital:</b> ₹{_h(fin.get('starting_capital_inr', 'unavailable'))}",
             f"• <b>Ending Equity:</b> <b>₹{_h(fin.get('ending_equity_inr', 'unavailable'))}</b>",
             f"• <b>Gross P&amp;L:</b> ₹{_h(fin.get('gross_realized_pnl_inr', '0.00'))} | <b>Costs:</b> ₹{_h(fin.get('recorded_costs_inr', '0.00'))}",
@@ -834,6 +922,28 @@ class TelegramService:
             f"• <b>Risk Interventions:</b> <b>{_h(ops.get('risk_interventions', 0))}</b> | <b>Open Positions:</b> <b>{_h(ops.get('remaining_open_positions', 0))}</b>",
             f"• <b>Backup:</b> {_h(ops.get('backup_status'))}",
         ])
+        policy = report.get("policy")
+        if policy:
+            lines.append(f"Daily cap ₹{policy['daily_loss_limit_inr']:,} · drawdown ₹{policy['baseline_drawdown_limit_inr']:,} "
+                         f"· aggregate ₹{policy['aggregate_open_risk_limit_inr']:,}")
+        remaining = report.get("remaining_inr")
+        if remaining:
+            lines.append(f"Remaining ₹ · daily {remaining['daily']} · aggregate {remaining['aggregate']} "
+                         f"· drawdown {remaining['drawdown']}")
+        progress = report.get("qualification_progress") or {}
+        if progress.get("inventory"):
+            inv = progress["inventory"]
+            lines.append(f"Verified {inv['total']} · complete {len(inv['complete'])} · incomplete {len(inv['incomplete'])}")
+            lines.append("Paper blocked · " + _h(", ".join(progress["paper_blockers"])))
+            for item in progress["strategies"]:
+                counts = item["evaluation"]
+                lines.append(f"{_h(item['strategy_id'])} · {counts['evaluated']} evaluations · {counts['signals']} signals "
+                             f"· {counts['selected']} hypothetical · {_h(item['feasibility']['status'])}")
+                lines.append(f"A {_h(item['stage_a'])} · {_h(item['assessed_at'] or 'unassessed')} · "
+                             f"OOS {_h(item['oos'] if item['oos'] is not None else 'unknown')} · "
+                             f"B {_h((item['stage_b'] or {}).get('observed_paper_trades', 'unknown'))} forward")
+        elif progress:
+            lines.append("Qualification progress unavailable")
         for detail in report.get("evidence_coverage", {}).get("sessions", []):
             lines.append(f"• Verified minutes {_h(detail['captured_minutes'])}/{_h(detail['expected_minutes'])} "
                          f"| Rejected {_h(detail['rejected_observations'])}")
@@ -1063,10 +1173,14 @@ class TelegramService:
 
         if cmd == "/risk":
             pf = self.dashboard_state.portfolio()
+            limits = pf.get("remaining_inr") or {}
             return (
                 "🛡️ <b>[RISK &amp; LIMITS]</b>\n\n"
                 f"<b>Capital Baseline:</b> ₹{_h(APPROVED_POLICY.starting_capital_inr)}\n"
                 f"<b>Max Risk / Trade:</b> ₹{_h(APPROVED_POLICY.planned_trade_risk_inr)}\n\n"
+                f"Aggregate open risk limit ₹{APPROVED_POLICY.aggregate_open_risk_limit_inr:,}\n"
+                f"Minimum net reward/risk ≥ {APPROVED_POLICY.initial_min_net_reward_per_risk}×\n"
+                f"Remaining ₹ · daily {limits.get('daily', 'unknown')} · aggregate {limits.get('aggregate', 'unknown')} · drawdown {limits.get('drawdown', 'unknown')}\n"
                 f"<b>Daily Loss Limit:</b> ₹{_h(APPROVED_POLICY.daily_loss_limit_inr)}\n"
                 f"<b>Daily Stop Latched:</b> <b>{_h(pf.get('daily_stop'))}</b>\n\n"
                 f"<b>Max Drawdown:</b> ₹{_h(APPROVED_POLICY.baseline_drawdown_limit_inr)}\n"
@@ -1077,23 +1191,7 @@ class TelegramService:
             )
 
         if cmd == "/research":
-            res = self.dashboard_state.research()
-            disc = res.get("discovery")
-            quals = res.get("qualifications") or {}
-            if not disc and not quals:
-                return "🔬 <b>[RESEARCH STATUS (READ-ONLY)]</b>\n\nNo cached research run loaded in memory. Run offline discovery via dashboard or CLI."
-            lines = ["🔬 <b>[RESEARCH STATUS (READ-ONLY)]</b>", ""]
-            for c in (disc or {}).get("candidates", [])[:5]:
-                m = c.get("metrics") or {}
-                lines.append(
-                    f"• <code>{_h(c['strategy_id'])}@{_h(c['strategy_version'])}</code>\n"
-                    f"   trades=<b>{_h(c.get('trade_count'))}</b> | net=<b>₹{_h(m.get('net_pnl_inr'))}</b> | fidelity=<code>{_h(c.get('data_fidelity'))}</code>"
-                )
-            if quals:
-                lines.append("")
-                for sid, q in quals.items():
-                    lines.append(f"• <b>Qual</b> <code>{_h(sid)}</code>: <b>{_h(q.get('status'))}</b> (StageA=<b>{_h(q.get('stage_a_eligible'))}</b>)")
-            return "\n".join(lines)
+            return format_research(self.dashboard_state.strategies())
 
         if cmd == "/report":
             aud = self.dashboard_state.audit_logs()

@@ -347,7 +347,7 @@
         <h3>Realized PnL Today</h3>
         <div class="metric" id="pf-day">-</div>
         <div class="progress-wrap">
-          <div class="progress-meta"><span>Daily Loss Limit</span><span id="pf-day-limit">₹1,000</span></div>
+          <div class="progress-meta"><span>Daily Loss Limit</span><span id="pf-day-limit">—</span></div>
           <div class="progress-track"><div class="progress-fill" id="pf-day-bar" style="width:0%"></div></div>
         </div>
       </div>
@@ -355,7 +355,7 @@
         <h3>Baseline Drawdown</h3>
         <div class="metric" id="pf-dd">-</div>
         <div class="progress-wrap">
-          <div class="progress-meta"><span>Max Drawdown</span><span id="pf-dd-limit">₹5,000</span></div>
+          <div class="progress-meta"><span>Max Drawdown</span><span id="pf-dd-limit">—</span></div>
           <div class="progress-track"><div class="progress-fill" id="pf-dd-bar" style="width:0%"></div></div>
         </div>
       </div>
@@ -480,6 +480,20 @@ async function getJson(url) {
   return await r.json();
 }
 
+function controlResult(action, data) {
+  if (data.error) return 'Error · ' + data.error;
+  if (action === 'refresh_connectivity') {
+    const conn = data.connectivity || {};
+    const status = provider => provider?.status || 'unknown';
+    return 'FYERS ' + status(conn.fyers) + ' · MegaBull ' + status(conn.megabull) +
+      ' · Pre-market ' + (data.pre_market_passed ? 'passed' : 'verification still required');
+  }
+  if (action === 'set_mode') return 'Mode ' + data.state.mode + ' · ' +
+    (data.state.pre_market_passed ? 'pre-market checks passed' : 'pre-market checks required');
+  if (action === 'run_research') return data.status || 'Research returned no status';
+  return 'Control applied · ' + action;
+}
+
 async function sendControl(action, payload) {
   showToast('Executing ' + action + '...');
   const r = await fetch('/api/controls', {
@@ -492,7 +506,7 @@ async function sendControl(action, payload) {
   if (action === 'run_research') {
     document.getElementById('res-json').textContent = JSON.stringify(data, null, 2);
   }
-  showToast(data.error ? ('Error: ' + data.error) : ('Completed: ' + action));
+  showToast(controlResult(action, data));
   await refreshAll();
 }
 
@@ -500,13 +514,19 @@ function renderBadge(label, cls) {
   return '<span class="badge ' + cls + '"><span class="dot"></span>' + esc(label) + '</span>';
 }
 
-function renderPolicy(policy) {
+function renderPolicy(policy, remaining, fingerprint) {
   if (!policy) return '';
   const items = [
     ['Starting Capital', '₹' + Number(policy.starting_capital_inr).toLocaleString('en-IN')],
-    ['Max Risk / Trade', '₹' + policy.planned_trade_risk_inr],
-    ['Daily Loss Limit', '₹' + policy.daily_loss_limit_inr],
-    ['Max Drawdown', '₹' + policy.baseline_drawdown_limit_inr],
+    ['Max Risk / Trade', '₹' + policy.planned_trade_risk_inr + ' (' +
+        (100 * policy.planned_trade_risk_inr / policy.starting_capital_inr) + '%)'],
+    ['Remaining Daily Loss', remaining ? '₹' + remaining.daily : 'Unknown'],
+    ['Remaining Aggregate Risk', remaining ? '₹' + remaining.aggregate : 'Unknown'],
+    ['Remaining Drawdown', remaining ? '₹' + remaining.drawdown : 'Unknown'],
+    ['Aggregate Risk Limit', '₹' + policy.aggregate_open_risk_limit_inr],
+    ['Daily Loss Limit', '₹' + policy.daily_loss_limit_inr + ' (' + (100 * policy.daily_loss_limit_inr / policy.starting_capital_inr) + '%)'],
+    ['Max Drawdown', '₹' + policy.baseline_drawdown_limit_inr + ' (' + (100 * policy.baseline_drawdown_limit_inr / policy.starting_capital_inr) + '%)'],
+    ['Policy SHA-256 prefix', fingerprint?.slice(0, 12) || 'Unknown'],
     ['Max Open Positions', policy.max_open_positions],
     ['Max Trades / Day', policy.max_completed_trades_per_day],
     ['Min Net R:R', '1 : ' + policy.initial_min_net_reward_per_risk],
@@ -552,7 +572,7 @@ function renderIntelligence(intel) {
   }).join('');
 }
 
-function renderStrategies(str) {
+function renderStrategies(str, res, ov) {
   const list = str.strategies || [];
   if (!list.length) {
     document.getElementById('str-table-wrap').innerHTML = '<div class="empty-state">No strategies registered.</div>';
@@ -560,10 +580,43 @@ function renderStrategies(str) {
   }
   const rows = list.map(s => {
     const q = s.qualification;
-    const stageA = q?.stage_a_eligible ? renderBadge('STAGE A ELIGIBLE', 'good') : renderBadge(q?.status || 'CANDIDATE', 'warn');
-    return '<tr><td class="mono">' + esc(s.strategy_id) + '</td><td class="mono">' + esc(s.version) + '</td><td>' + stageA + esc(q?.reason || '') + esc((q?.failed_checks || []).join(', ')) + '</td><td>' + esc(s.description) + '</td><td class="mono">' + esc(JSON.stringify(s.parameters)) + '</td></tr>';
+    const stageA = s.stage_a === "STAGE_A_ELIGIBLE" ? renderBadge('STAGE A ELIGIBLE', 'good') : renderBadge(s.stage_a || 'PENDING', 'warn');
+    const ev = s.evaluation || {};
+    const grid = s.feasibility || {};
+    const plan = ev.latest_plan;
+    const risk = plan?.risk_screen;
+    const wf = q?.walk_forward;
+    const forward = s.stage_b;
+    const paper = !s.paper_authorized ? (forward?.status === 'SUSPENDED' ? 'Stage B suspended' : 'No verified authorization')
+      : str.paper_ready ? 'Eligible for entry checks' : 'Blocked by operating mode or session safeguards';
+    const details = {policy: str.policy, policy_sha256: str.policy_sha256, remaining_inr: str.remaining_inr, session: s.session, research: ev, experiment: s.assessed_at, criteria: str.criteria,
+      adjusted_t: q?.adjusted_t_threshold, checks: q?.check_status, development: q?.backtest_metrics,
+      walk_forward: wf, sensitivity: q?.sensitivity, stage_b: forward,
+      feasibility: grid, paper_blockers: str.paper_blockers, paper_checks: str.paper_checks, last_decision_blockers: str.last_decision_blockers,
+      latest_session_blockers: str.pre_market_blockers, pending_audits: str.pending_audits};
+    return '<tr><td class="mono">' + esc(s.strategy_id) + '</td><td class="mono">' + esc(s.version) + '</td><td>' + stageA +
+      '<div>' + esc(s.assessment_status || 'pending') + ' · ' + esc(s.assessed_at || 'no assessment recorded') + '</div>' +
+      (q ? '<div>' + esc(q.evidence?.sessions?.length ?? 'unknown') + ' assessed sessions · ' + esc(s.folds ?? 'unknown') + '/' + esc(str.criteria?.min_walk_forward_folds) +
+      ' folds · ' + esc(s.oos ?? 'unknown') + '/' + esc(str.criteria?.min_oos_trades_stage_a) + ' OOS trades</div>' : '') +
+      '<div>' + esc(ev.evaluated ?? 'unknown') + ' evaluations · ' + esc(ev.signals ?? 'unknown') + ' signals · ' +
+      esc(ev.selected ?? 'unknown') + ' hypothetical selections · ' + esc(ev.eligible_options ?? 'unknown') + ' eligible options</div>' +
+      (ev.prior_or_unknown_policy ? '<div>' + esc(ev.prior_or_unknown_policy) + ' evaluations under previous or unknown settings</div>' : '') +
+      '<div>Gross ' + esc(grid.gross_target) + '× · ' + esc(grid.status) + ' · passing lot sizes ' +
+      esc(grid.feasible_sizes?.join(', ') || 'none') + '</div>' +
+      (risk ? '<div>Latest hypothetical risk ₹' + esc(risk.planned_loss_inr) + ' · reward ₹' + esc(risk.net_reward_inr) +
+      ' · net ' + esc(plan.net_reward_to_risk) + '× · costs ₹' + esc(risk.loss_cost_inr) + ' loss / ₹' +
+      esc(risk.win_cost_inr) + ' win</div>' : '') +
+      '<div>' + esc(ev.latest_utc || 'Waiting for data') + ' ' + esc((ev.latest_blockers || []).join(', ')) + '</div>' +
+      '<div>Paper · ' + esc(paper) + ' · Stage B ' + esc(forward?.status || 'unavailable') + ' · ' + esc(forward?.observed_paper_trades ?? 'unknown') + '/' + esc(str.criteria?.min_paper_trades_stage_b) + '</div>' +
+      '<details><summary>Metrics, thresholds and rejection reasons</summary><pre>' + esc(JSON.stringify(details, null, 2)) +
+      '</pre></details></td><td>' + esc(s.description) + '</td><td class="mono">' + esc(JSON.stringify(s.parameters)) + '</td></tr>';
   }).join('');
-  document.getElementById('str-table-wrap').innerHTML = '<div class="table-wrap"><table><thead><tr><th>Strategy ID</th><th>Version</th><th>Qualification</th><th>Description</th><th>Parameters</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+  const inv = str.inventory || {};
+  const summary = inv.status !== 'verified' ? 'Evidence inventory unavailable' :
+    (inv.current?.expected_minutes ? inv.current.captured_minutes + '/' + inv.current.expected_minutes + ' today · ' : '') +
+    inv.total + ' verified minutes · ' + inv.complete.length + ' complete sessions · ' + inv.incomplete.length +
+    ' incomplete past sessions · See Research for minute gaps. ' + (str.experiment_error || str.next_check || 'Registry unavailable');
+  document.getElementById('str-table-wrap').innerHTML = '<p>' + esc(summary) + '</p><div class="table-wrap"><table><thead><tr><th>Strategy ID</th><th>Version</th><th>Qualification</th><th>Description</th><th>Parameters</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
 }
 
 function renderPaper(pap) {
@@ -609,7 +662,8 @@ function renderResearch(res) {
     const cls = pnl > 0 ? 'num-good' : pnl < 0 ? 'num-bad' : '';
     const report = (res.qualifications || {})[c.strategy_id];
     const q = report?.strategy_version === c.strategy_version ? report : null;
-    const st = q ? renderBadge(q.status, q.stage_a_eligible ? 'good' : 'warn') : renderBadge('CANDIDATE', 'warn');
+    const progress = res.progress?.strategies?.find(s => s.strategy_id === c.strategy_id && s.version === c.strategy_version);
+    const st = q ? renderBadge(q.status, q.stage_a_eligible ? 'good' : 'warn') : renderBadge(progress?.stage_a || 'CANDIDATE', 'warn');
     return '<tr><td class="mono">' + esc(c.strategy_id) + '@' + esc(c.strategy_version) + '</td><td>' + st + '</td><td class="mono">' + esc(c.trade_count) + '</td><td class="mono">' + ((m.win_rate || 0) * 100).toFixed(1) + '%</td><td class="mono ' + cls + '">₹' + esc(m.net_pnl_inr || '0.00') + '</td><td class="mono">' + esc(m.profit_factor ?? 0) + '</td><td class="mono">' + esc(m.max_drawdown_inr || '0.00') + '</td><td class="mono">' + esc(c.data_fidelity) + '</td></tr>';
   }).join('');
   document.getElementById('res-table-wrap').innerHTML = '<div class="table-wrap"><table><thead><tr><th>Candidate</th><th>Stage A</th><th>Trades</th><th>Win %</th><th>Net PnL</th><th>Profit Factor</th><th>Max DD</th><th>Data Fidelity</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
@@ -647,13 +701,14 @@ function renderAudit(aud) {
 
 async function refreshAll() {
   try {
-    const [ov, intel, str, pap, pf, res, dat, aud] = await Promise.all([
-      getJson('/api/overview'), getJson('/api/intelligence'), getJson('/api/strategies'),
+    const [ov, intel, pap, pf, res, dat, aud] = await Promise.all([
+      getJson('/api/overview'), getJson('/api/intelligence'),
       getJson('/api/paper-trading'), getJson('/api/portfolio'), getJson('/api/research'),
       getJson('/api/data-centre'), getJson('/api/audit')
     ]);
 
     document.getElementById('hdr-updated').textContent = 'Updated: ' + new Date().toLocaleTimeString();
+    const str = res.progress || {};
     const hdrMode = document.getElementById('hdr-mode');
     hdrMode.className = 'badge ' + (ov.mode === 'paper' ? 'good' : 'info');
     hdrMode.innerHTML = '<span class="dot"></span>MODE: ' + esc((ov.mode || 'unknown').toUpperCase());
@@ -669,14 +724,14 @@ async function refreshAll() {
     const fy = ov.connectivity?.fyers || {};
     const fyLabels = {connected: 'CONNECTED', token_expired: 'TOKEN EXPIRED', permission_denied: 'PERMISSION DENIED', missing_credentials: 'NO CREDENTIALS', unreachable: 'UNREACHABLE'};
     const fyEl = document.getElementById('ov-fyers');
-    fyEl.textContent = fy.connected ? 'CONNECTED' : (fyLabels[fy.status] || 'OFFLINE');
+    fyEl.textContent = fy.connected ? 'CONNECTED' : (fyLabels[fy.status] || (fy.status || 'offline').toUpperCase());
     fyEl.style.color = fy.connected ? 'var(--good)' : (fy.token_expired ? 'var(--warn)' : 'var(--bad)');
     document.getElementById('ov-fyers-detail').textContent = fy.connected ? ('Verified via ' + (fy.verified_via || 'quotes') + ' (' + (fy.symbol || 'NIFTY') + (fy.ltp ? ' · ' + fy.ltp : '') + ')') : (fy.error || 'Not verified');
 
     const mb = ov.connectivity?.megabull || {};
     const mbLabels = {connected: 'CONNECTED', auth_failed: 'AUTH FAILED', missing_credentials: 'NO CREDENTIALS', unreachable: 'UNREACHABLE'};
     const mbEl = document.getElementById('ov-mb');
-    mbEl.textContent = mb.connected ? 'CONNECTED' : (mbLabels[mb.status] || 'OFFLINE');
+    mbEl.textContent = mb.connected ? 'CONNECTED' : (mbLabels[mb.status] || (mb.status || 'offline').toUpperCase());
     mbEl.style.color = mb.connected ? 'var(--good)' : 'var(--bad)';
     document.getElementById('ov-mb-detail').textContent = mb.connected ? ('Verified via ' + (mb.verified_via || 'read-only API') + ' (Open: ' + (mb.open_orders ?? 0) + ', Pos: ' + (mb.positions ?? 0) + ')') : (mb.error || 'Not verified');
 
@@ -684,10 +739,18 @@ async function refreshAll() {
     document.getElementById('ov-market').textContent = (mkt.phase || 'unknown').replace(/_/g, ' ').toUpperCase();
     document.getElementById('ov-cap').textContent = (mkt.reason || '') + ' · Capital ₹' + Number(ov.policy?.starting_capital_inr || 50000).toLocaleString('en-IN');
 
-    document.getElementById('ov-policy-grid').innerHTML = renderPolicy(ov.policy);
-    const blockers = (ov.pre_market_blockers || []).map(msg => '<div class="badge bad">Pre-market blocker · ' + esc(msg) + '</div>');
+    document.getElementById('ov-policy-grid').innerHTML = renderPolicy(ov.policy, ov.remaining_inr, ov.policy_sha256);
+    const checks = ov.pre_market_checks || {};
+    const checking = checks.status === 'checking';
+    const blockers = (ov.pre_market_blockers || []).map(msg => '<div class="badge ' + (checking ? 'warn' : 'bad') +
+      '">' + (checking ? 'Checking · ' : 'Pre-market blocker · ') + esc(msg) + '</div>');
+    const verification = checks.master ? '<div>FYERS master ' + esc(checks.master) + ' (' + esc(checks.master_contracts) +
+      ') · Account ' + esc(checks.account) + ' · Reconciliation ' + esc(checks.reconciliation) +
+      ' · Mapping ' + esc(checks.mapping) + (checks.mapped_contracts ? ' (' + esc(checks.mapped_contracts) + ')' : '') +
+      ' · ' + esc(checks.trigger) + ' · ' + esc(checks.checked_utc) +
+      (checks.mapping_retry_utc ? ' · Retry after ' + esc(checks.mapping_retry_utc) : '') + '</div>' : '';
     const history = (ov.warnings || []).map(msg => '<div>' + esc(msg) + '</div>').join('');
-    document.getElementById('ov-warnings-box').innerHTML = blockers.join('') +
+    document.getElementById('ov-warnings-box').innerHTML = verification + blockers.join('') +
       (history ? '<details><summary>Warning history</summary>' + history + '</details>' : '');
 
     document.getElementById('ov-json').textContent = JSON.stringify(ov, null, 2);
@@ -704,16 +767,22 @@ async function refreshAll() {
     const dayEl = document.getElementById('pf-day');
     dayEl.textContent = (dayPnl >= 0 ? '+₹' : '-₹') + Math.abs(dayPnl).toFixed(2);
     dayEl.style.color = dayPnl > 0 ? 'var(--good)' : dayPnl < 0 ? 'var(--bad)' : 'var(--text)';
-    const dayLossPct = Math.min(100, Math.max(0, (-dayPnl / (pf.daily_loss_limit_inr || 1000)) * 100));
+    const dailyCap = Number(pf.daily_loss_limit_inr);
+    document.getElementById('pf-day-limit').textContent = dailyCap > 0 ? '₹' + dailyCap.toLocaleString('en-IN') : 'Unknown';
+    const dayLossPct = dailyCap > 0 ? Math.min(100, Math.max(0, -dayPnl / dailyCap * 100)) : null;
     const dayBar = document.getElementById('pf-day-bar');
-    dayBar.style.width = dayLossPct + '%';
+    dayBar.hidden = dayLossPct === null;
+    dayBar.style.width = (dayLossPct ?? 0) + '%';
     dayBar.className = 'progress-fill ' + (dayLossPct >= 80 ? 'bad' : dayLossPct >= 40 ? 'warn' : '');
 
     const dd = Number(pf.drawdown_from_baseline_inr || 0);
     document.getElementById('pf-dd').textContent = '₹' + dd.toFixed(2);
-    const ddPct = Math.min(100, Math.max(0, (dd / (pf.max_drawdown_limit_inr || 5000)) * 100));
+    const drawdownCap = Number(pf.max_drawdown_limit_inr);
+    document.getElementById('pf-dd-limit').textContent = drawdownCap > 0 ? '₹' + drawdownCap.toLocaleString('en-IN') : 'Unknown';
+    const ddPct = drawdownCap > 0 ? Math.min(100, Math.max(0, dd / drawdownCap * 100)) : null;
     const ddBar = document.getElementById('pf-dd-bar');
-    ddBar.style.width = ddPct + '%';
+    ddBar.hidden = ddPct === null;
+    ddBar.style.width = (ddPct ?? 0) + '%';
     ddBar.className = 'progress-fill ' + (ddPct >= 80 ? 'bad' : ddPct >= 40 ? 'warn' : '');
 
     document.getElementById('pf-cnt').textContent = (pf.completed_today ?? 0) + ' / ' + (pf.max_trades_per_day ?? 3);
@@ -728,7 +797,7 @@ async function refreshAll() {
     ].map(([k, v]) => '<div class="kv-item"><div class="k">' + esc(k) + '</div><div class="v">' + esc(v) + '</div></div>').join('');
 
     renderIntelligence(intel);
-    renderStrategies(str);
+    renderStrategies(str, res, ov);
     renderPaper(pap);
     renderResearch(res);
     renderData(dat);

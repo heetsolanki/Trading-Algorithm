@@ -5,28 +5,21 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
-from decimal import Decimal, ROUND_HALF_EVEN
+from decimal import Decimal
 from typing import Callable, Sequence
 
 from .archive import json_digest
-from .costs import CostSchedule, DEFAULT_COST_SCHEDULE, build_costed_long_lot, leg_charges, leg_slippage
+from .costs import CostSchedule, DEFAULT_COST_SCHEDULE, build_costed_long_lot, leg_charges, leg_slippage, policy_fingerprint
 from .history import IST, SYMBOLS
 from .indicators import Bar, build_market_intelligence
 from .options_analytics import bsm_price
-from .policy import APPROVED_POLICY, assess_long_position
+from .opportunity import LOT_SIZES, TICK, _round_tick, score_opportunities
+from .policy import remaining_limits, APPROVED_POLICY, assess_long_position
 from .schedule import DEFAULT_SQUARE_OFF, NO_NEW_ENTRIES_AFTER
 from .strategies import Strategy, StrategySignal
 
 
-LOT_SIZES = {"NIFTY": 65, "BANKNIFTY": 30}
 STRIKE_STEPS = {"NIFTY": 50, "BANKNIFTY": 100}
-TICK = Decimal("0.05")
-
-
-def _round_tick(price: float) -> Decimal:
-    d = Decimal(str(max(price, 0.05)))
-    ticks = (d / TICK).quantize(Decimal("1"), rounding=ROUND_HALF_EVEN)
-    return max(TICK, ticks * TICK)
 
 
 @dataclass
@@ -108,6 +101,10 @@ def precompute_intel_timeline(
     b_hist: list[Bar] = []
     out: dict[datetime, dict] = {}
     for ts in timeline:
+        if n_hist and n_hist[-1].start_utc.astimezone(IST).date() != ts.astimezone(IST).date():
+            # Live history and individual walk-forward folds warm up from this session's open.
+            n_hist.clear()
+            b_hist.clear()
         n_hist.append(n_by_t[ts])
         b_hist.append(b_by_t[ts])
         out[ts] = build_market_intelligence(n_hist[-240:], b_hist[-240:], ts)
@@ -145,6 +142,7 @@ def run_backtest(
             "reason": "no_aligned_index_bars",
             "strategy_id": strategy.strategy_id,
             "strategy_version": strategy.version,
+            "policy_sha256": policy_fingerprint(cost_schedule),
             "trade_count": 0,
             "trades": [],
             "metrics": {},
@@ -156,6 +154,7 @@ def run_backtest(
             "reason": "executable_option_data_unavailable_and_proxy_disabled",
             "strategy_id": strategy.strategy_id,
             "strategy_version": strategy.version,
+            "policy_sha256": policy_fingerprint(cost_schedule),
             "data_fidelity": "missing_option_quotes",
             "trade_count": 0,
             "trades": [],
@@ -186,6 +185,12 @@ def run_backtest(
     for ts in timeline:
         nb = n_by_t[ts]
         bb = b_by_t[ts]
+        if n_hist and n_hist[-1].start_utc.astimezone(IST).date() != ts.astimezone(IST).date():
+            n_hist.clear()
+            b_hist.clear()
+            if open_pos is not None:
+                missing_marks += 1
+                open_pos = None
         n_hist.append(nb)
         b_hist.append(bb)
 
@@ -300,64 +305,55 @@ def run_backtest(
         if local_t >= entry_cutoff_ist or local_t < time(9, 20):
             continue
 
-        # 3. Evaluate candidate signals for each underlying.
-        candidates: list[StrategySignal] = []
-        for u in underlyings:
-            sig = strategy.evaluate(intel, u)
-            if sig is not None:
-                candidates.append(sig)
-        if not candidates:
-            continue
-        candidates.sort(key=lambda s: s.confidence, reverse=True)
-
-        chosen = None
-        selected_sig = None
-        last_reject_reason = "lot_risk_policy_rejected"
-        for sig in candidates:
-            u = sig.underlying
-            spot = nb.close if u == "NIFTY" else bb.close
-            step = STRIKE_STEPS[u]
-            atm_strike = round(spot / step) * step
-            default_lot_size = lots_map[u]
-            expiry_dt = datetime.combine(local_dt.date() + timedelta(days=3), time(15, 30), IST)
-
-            if option_series is not None:
-                matched = [
-                    (sym, rows[ts])
-                    for sym, rows in option_series.items()
-                    if sym.startswith(f"NSE:{u}") and sym.endswith(sig.option_side) and ts in rows
-                    and not rows[ts].get("exit_only")
-                ]
-                if not matched:
-                    last_reject_reason = "no_option_quote_at_timestamp"
+        limits = remaining_limits(equity - day_opening_equity, equity - APPROVED_POLICY.starting_capital_inr)
+        # Replay actual books through the identical scoring, spread, stop, target and
+        # costed risk screens used by the runtime. Proxy discovery remains isolated.
+        if option_series is not None:
+            chains = {u: {"contracts": []} for u in underlyings}
+            for symbol, rows in option_series.items():
+                quote = rows.get(ts)
+                if not quote or quote.get("exit_only") or quote.get("is_proxy"):
                     continue
-                matched.sort(key=lambda item: abs(float(item[1].get("strike") or atm_strike) - spot))
-                for sym, q in matched:
-                    c_lot = int(q.get("lot_size") or default_lot_size)
-                    ask_raw = q.get("ask")
-                    bid_raw = q.get("bid")
-                    if (not ask_raw or not bid_raw or q.get("is_proxy")
-                            or not 0 < float(bid_raw) <= float(ask_raw)
-                            or int(q.get("ask_qty", 0)) < c_lot):
-                        continue
-                    mid = 0.5 * (float(bid_raw) + float(ask_raw))
-                    if mid <= 0 or (float(ask_raw) - float(bid_raw)) / mid > 0.03:
-                        continue
-                    ep = _round_tick(float(ask_raw))
-                    bd = _round_tick(float(bid_raw))
-                    sp = _round_tick(float(ep) * (1.0 - sig.stop_loss_pct))
-                    if sp >= ep:
-                        sp = max(TICK, ep - TICK)
-                    tp = _round_tick(float(ep) + float(ep - sp) * max(sig.target_rr, 2.5))
-                    lot, _ = build_costed_long_lot(
-                        option_type=sig.option_side, lot_size=c_lot, lots=1,
-                        entry_price=ep, stop_price=sp, target_price=tp, bid=bd, ask=ep, schedule=cost_schedule,
-                    )
-                    chk = assess_long_position(lot, 1)
-                    if chk["status"] == "WITHIN LOT LIMITS" and Decimal(chk["capital_required_inr"]) <= equity:
-                        chosen = (sym, float(q.get("strike") or atm_strike), ep, sp, tp, bd, ep, chk, proxy_iv, c_lot)
-                        break
-            else:
+                for name in chains:
+                    if symbol.startswith("NSE:" + name) and symbol.endswith(("CE", "PE")):
+                        chains[name]["contracts"].append({**quote, "symbol": symbol, "side": symbol[-2:]})
+            decision = score_opportunities(as_of=ts, intel=intel, strategies=[strategy], option_chains=chains,
+                                           lot_sizes=lots_map, cost_schedule=cost_schedule, portfolio_state={"limits": limits})
+            selected = decision["selected_opportunity"]
+            if not selected or Decimal(selected["capital_required_inr"]) > equity:
+                if decision["signals_considered"]:
+                    rejected_signals.append(dict(time_utc=ts.isoformat(), reasons=decision["blockers"] if not selected
+                                                 else ["insufficient_equity"], alternatives=decision["rejected_alternatives"]))
+                continue
+            u, opt_sym, lot_size = selected["underlying"], selected["option_symbol"], selected["lot_size"]
+            chosen_strike = selected["strike"]
+            entry_price, stop_price, target_price = (Decimal(selected[k]) for k in ("entry_ask", "stop_bid", "target_bid"))
+            bid_dec, ask_dec = Decimal(str(option_series[opt_sym][ts]["bid"])), entry_price
+            check, chosen_vol, expiry_dt = selected, None, None
+            side = selected["side"]
+            regime = intel["indices"][SYMBOLS[u]]["regime"].get("primary_regime", "unknown")
+        else:
+            # 3. Evaluate candidate signals for each underlying.
+            candidates: list[StrategySignal] = []
+            for u in underlyings:
+                sig = strategy.evaluate(intel, u)
+                if sig is not None:
+                    candidates.append(sig)
+            if not candidates:
+                continue
+            candidates.sort(key=lambda s: s.confidence, reverse=True)
+
+            chosen = None
+            selected_sig = None
+            last_reject_reason = "lot_risk_policy_rejected"
+            for sig in candidates:
+                u = sig.underlying
+                spot = nb.close if u == "NIFTY" else bb.close
+                step = STRIKE_STEPS[u]
+                atm_strike = round(spot / step) * step
+                default_lot_size = lots_map[u]
+                expiry_dt = datetime.combine(local_dt.date() + timedelta(days=3), time(15, 30), IST)
+
                 iv_est = intel["indices"][SYMBOLS[u]]["regime"].get("realized_vol_15m")
                 vol = max(proxy_iv, float(iv_est) * math.sqrt(252.0 * 375.0)) if iv_est else proxy_iv
                 vol = min(vol, 0.45)
@@ -371,41 +367,43 @@ def run_backtest(
                     sp = _round_tick(float(ep) * (1.0 - sig.stop_loss_pct))
                     if sp >= ep:
                         sp = max(TICK, ep - TICK)
-                    tp = _round_tick(float(ep) + float(ep - sp) * max(sig.target_rr, 2.5))
+                    tp = _round_tick(float(ep) + float(ep - sp) * max(sig.target_rr, 2.2))
                     lot, _ = build_costed_long_lot(
                         option_type=sig.option_side, lot_size=default_lot_size, lots=1,
                         entry_price=ep, stop_price=sp, target_price=tp, bid=None, ask=None, schedule=cost_schedule,
                     )
-                    chk = assess_long_position(lot, 1)
+                    chk = assess_long_position(lot, 1, limits=limits)
                     if chk["status"] == "WITHIN LOT LIMITS" and Decimal(chk["capital_required_inr"]) <= equity:
                         sym = f"SIM:{u}{local_dt.strftime('%y%m%d')}{int(strike)}{sig.option_side}"
                         chosen = (sym, strike, ep, sp, tp, None, None, chk, vol, default_lot_size)
                         break
 
-            if chosen is not None:
-                selected_sig = sig
-                break
+                if chosen is not None:
+                    selected_sig = sig
+                    break
 
-        if chosen is None or selected_sig is None:
-            sig0 = candidates[0]
-            rejected_signals.append({
-                "time_utc": ts.isoformat(),
-                "underlying": sig0.underlying,
-                "side": sig0.option_side,
-                "reason": last_reject_reason,
-            })
-            continue
+            if chosen is None or selected_sig is None:
+                sig0 = candidates[0]
+                rejected_signals.append({
+                    "time_utc": ts.isoformat(),
+                    "underlying": sig0.underlying,
+                    "side": sig0.option_side,
+                    "reason": last_reject_reason,
+                })
+                continue
 
-        sig = selected_sig
-        u = sig.underlying
-        opt_sym, chosen_strike, entry_price, stop_price, target_price, bid_dec, ask_dec, check, chosen_vol, lot_size = chosen
+            sig = selected_sig
+            u = sig.underlying
+            opt_sym, chosen_strike, entry_price, stop_price, target_price, bid_dec, ask_dec, check, chosen_vol, lot_size = chosen
+
+            side, regime = sig.option_side, sig.regime
 
         entry_chg = leg_charges(entry_price, lot_size, "BUY", schedule=cost_schedule)["total_charges"]
         entry_slip = leg_slippage(entry_price, lot_size, bid=bid_dec, ask=ask_dec, schedule=cost_schedule)
         open_pos = {
             "underlying": u,
             "option_symbol": opt_sym,
-            "side": sig.option_side,
+            "side": side,
             "strike": chosen_strike,
             "expiry_dt": expiry_dt,
             "iv": chosen_vol,
@@ -419,7 +417,7 @@ def run_backtest(
             "entry_charges": entry_chg,
             "entry_slippage": entry_slip,
             "planned_loss": Decimal(check["planned_loss_inr"]),
-            "regime": sig.regime,
+            "regime": regime,
         }
 
     metrics = summarize_trades(
@@ -435,6 +433,7 @@ def run_backtest(
         "strategy_id": strategy.strategy_id,
         "strategy_version": strategy.version,
         "parameters": strategy.parameters,
+        "policy_sha256": policy_fingerprint(cost_schedule),
         "data_fidelity": fidelity,
         "limitations": (
             "Option premiums simulated via BSM proxy from genuine index closes; bid/ask spreads unavailable."
@@ -445,7 +444,8 @@ def run_backtest(
         "trade_count": len(trades),
         "rejected_signal_count": len(rejected_signals),
         "trades": [t.to_dict() for t in trades],
-        "report_sha256": json_digest([t.to_dict() for t in trades]),
+        "report_sha256": json_digest(dict(policy_sha256=policy_fingerprint(cost_schedule),
+                                           trades=[t.to_dict() for t in trades])),
     }
 
 
@@ -489,7 +489,9 @@ def summarize_trades(
 
     net_floats = [float(x) for x in nets]
     mean_net = sum(net_floats) / n
-    if n > 1:
+    # Repeated identical paisa amounts have zero variance. A floating mean can
+    # otherwise create a spurious ~1e16 Sharpe and a non-round-trippable JSONB number.
+    if n > 1 and min(nets) != max(nets):
         var = sum((x - mean_net) ** 2 for x in net_floats) / (n - 1)
         sd = math.sqrt(var)
         sharpe = (mean_net / sd) * math.sqrt(n) if sd > 0 else 0.0
@@ -525,7 +527,7 @@ def summarize_trades(
         "net_pnl_inr": str(total_net.quantize(Decimal("0.01"))),
         "expectancy_inr": str((total_net / n).quantize(Decimal("0.01"))),
         "avg_r_multiple": round(sum(t.r_multiple for t in trades) / n, 4),
-        "profit_factor": round(pf, 4),
+        "profit_factor": pf,
         "sharpe_per_trade": round(sharpe, 4),
         "max_drawdown_inr": str(max_drawdown.quantize(Decimal("0.01"))),
         "drawdown_breached": drawdown_breached,

@@ -100,21 +100,28 @@ def fetch_contracts(root: Path):
 
 def session_contracts(root: Path, day, *, capture_id=None, as_of=None):
     """Reuse a verified same-day master, or capture it once before gathering evidence."""
+    if as_of is not None and as_of.utcoffset() is None:
+        raise ValueError("Contract verification time requires a UTC offset")
     captures = []
     for path in (() if capture_id else root.glob("*/manifest.json")):
         if not re.fullmatch(r"[a-f0-9]{64}", path.parent.name):
             continue
         receipt = json.loads(path.read_bytes())
-        if (receipt.get("quality") == "observed" and
-                datetime.fromisoformat(receipt["received_utc"]).astimezone(IST).date() == day):
-            captures.append((receipt["received_utc"], path.parent.name))
+        if receipt.get("quality") != "observed":
+            continue
+        received = datetime.fromisoformat(receipt["received_utc"])
+        if (received.utcoffset() is not None
+                and received.astimezone(IST).date() == day and received <= (as_of or datetime.now(timezone.utc))):
+            captures.append((received, path.parent.name))
     if capture_id:
         receipt = verify_contracts(root, capture_id)
+    elif not captures and as_of is not None:
+        raise ValueError("No verified FYERS derivative master at the observation time")
     else:
         receipt = verify_contracts(root, max(captures)[1]) if captures else fetch_contracts(root)
     received = datetime.fromisoformat(receipt["received_utc"])
-    if (receipt["quality"] != "observed" or received.astimezone(IST).date() != day
-            or (as_of and received > as_of)):
+    if (receipt["quality"] != "observed" or received.utcoffset() is None
+            or received.astimezone(IST).date() != day or received > (as_of or datetime.now(timezone.utc))):
         raise ValueError("No verified FYERS derivative master")
     with (root / receipt["capture_id"] / "NSE_FO.csv").open(encoding="utf-8-sig", newline="") as stream:
         return {row[9]: dict(fy_token=row[0], lot_size=int(row[3]), strike=float(row[15]),

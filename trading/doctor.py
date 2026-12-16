@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .archive import coverage
 from .backup import disk_health
-from .live_data import FyersLiveClient, check_connectivity
+from .live_data import FyersLiveClient
 from .megabull import HOST as MEGABULL_HOST
 from .policy import APPROVED_POLICY
 from .telegram import TelegramConfig
@@ -62,16 +62,19 @@ def run_diagnostics(
     db_info = {"ok": False, "configured": bool(os.environ.get("PGDATABASE")), "schema_present": False, "migration_version": None}
     if check_db and db_info["configured"]:
         try:
-            from .catalog import database
+            from .catalog import database, _schema
             with database() as conn:
+                conn.execute("SET TRANSACTION READ ONLY")
                 exists, = conn.execute("SELECT pg_catalog.to_regnamespace('trading_audit') IS NOT NULL").fetchone()
                 db_info["schema_present"] = bool(exists)
                 if exists:
+                    _schema(conn, install=False)
                     ver, = conn.execute("SELECT max(version) FROM trading_audit.migration").fetchone()
                     db_info["migration_version"] = ver
-                db_info["ok"] = True
+                    db_info["checksums_verified"] = True
+                db_info["ok"] = bool(exists and ver == 8)
         except Exception as exc:
-            db_info["error"] = str(exc)
+            db_info["error"] = f"Catalog unavailable or migration verification failed ({type(exc).__name__})"
     elif not check_db:
         db_info["ok"] = True
         db_info["skipped"] = True
@@ -81,7 +84,7 @@ def run_diagnostics(
     mb_configured = bool(os.environ.get("MEGABULL_API_KEY"))
     tg_cfg = TelegramConfig.from_env()
     checks["credentials"] = {
-        "ok": True,
+        "ok": fyers.has_credentials,
         "fyers_env_present": fyers.has_credentials,
         "megabull_env_present": mb_configured,
         "megabull_host": MEGABULL_HOST,
@@ -92,7 +95,16 @@ def run_diagnostics(
     }
 
     checks["policy"] = {
-        "ok": APPROVED_POLICY.starting_capital_inr == 50000 and not APPROVED_POLICY.overnight_permitted,
+        "ok": (APPROVED_POLICY.starting_capital_inr == 50_000
+               and APPROVED_POLICY.planned_trade_risk_inr == APPROVED_POLICY.starting_capital_inr * 3 // 100
+               and APPROVED_POLICY.initial_min_net_reward_per_risk == 2
+               and APPROVED_POLICY.daily_loss_limit_inr == 3_000
+               and APPROVED_POLICY.aggregate_open_risk_limit_inr == 1_500
+               and APPROVED_POLICY.baseline_drawdown_limit_inr == 7_500
+               and APPROVED_POLICY.max_open_positions == 1 and APPROVED_POLICY.max_completed_trades_per_day == 3
+               and not APPROVED_POLICY.overnight_permitted),
+        "minimum_net_reward_per_risk": APPROVED_POLICY.initial_min_net_reward_per_risk,
+        "aggregate_open_risk_limit_inr": APPROVED_POLICY.aggregate_open_risk_limit_inr,
         "starting_capital_inr": APPROVED_POLICY.starting_capital_inr,
         "planned_trade_risk_inr": APPROVED_POLICY.planned_trade_risk_inr,
         "daily_loss_limit_inr": APPROVED_POLICY.daily_loss_limit_inr,
@@ -104,5 +116,7 @@ def run_diagnostics(
     )
     return {
         "healthy": overall_ok,
+        "qualification_storage_ready": check_db and db_info["ok"],
+        "degraded_components": [name for name, check in checks.items() if not check["ok"]],
         "checks": checks,
     }

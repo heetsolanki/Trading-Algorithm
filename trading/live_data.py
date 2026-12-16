@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import math
+import random
 import ssl
 from decimal import Decimal
 from functools import partial
@@ -22,6 +23,7 @@ from requests.adapters import HTTPAdapter
 
 from .archive import digest
 from .config import fyers_credentials
+from .execution import MegaBullExecutionError, MegaBullNetworkError, transport_category
 from .history import IST, SYMBOLS, decode_minute_rows
 from .indicators import Bar
 from .policy import APPROVED_POLICY
@@ -112,6 +114,8 @@ class FyersLiveClient:
         self.snapshot_dir = snapshot_dir
         self.last_success_utc: datetime | None = None
         self.consecutive_errors: int = 0
+        self._read_after = 0.0
+        self._cooldown_code = 429
 
     def refresh_credentials(self) -> bool:
         with self.lock:
@@ -123,6 +127,7 @@ class FyersLiveClient:
             if self._sdk is not None:
                 self._sdk.service.session.close()
             self._sdk = None
+            self._read_after = 0.0
             self._app_id, self._token = pair
             return True
 
@@ -157,6 +162,8 @@ class FyersLiveClient:
         return client
 
     def _invoke(self, label: str, fn: Callable[[], dict]) -> dict:
+        if time.monotonic() < self._read_after:
+            raise LiveDataError(f"FYERS read cooldown (code={self._cooldown_code})", code=self._cooldown_code)
         allowed, reason = self.rate_limiter.try_acquire()
         if not allowed and reason == "per_second_fyers_quota_guard":
             time.sleep(1)
@@ -172,6 +179,9 @@ class FyersLiveClient:
             self.consecutive_errors += 1
             code = resp.get("code") if isinstance(resp, dict) else None
             code = code if type(code) is int else None
+            if code in (429, -429, 401, -401, 403, -403, *EXPIRED_FYERS_CODES):
+                self._cooldown_code = code
+                self._read_after = time.monotonic() + 60
             raise LiveDataError(f"FYERS {label} rejected (code={code})", code=code if isinstance(code, int) else None)
         self.consecutive_errors = 0
         self.last_success_utc = datetime.now(timezone.utc)
@@ -268,8 +278,10 @@ class FyersLiveClient:
                     for key in ("bid", "ask", "bid_qty", "ask_qty", "observed_at_utc"):
                         pick[key] = depth[key]
         chain["contracts"] = [c for c in chain["contracts"] if executable_quote(c, underlying)]
-        if not chain["contracts"]:
-            raise LiveDataError(f"{underlying} no two-sided option depth")
+        if {c["side"] for c in chain["contracts"]} != {"CE", "PE"}:
+            raise LiveDataError(f"{underlying} incomplete CE/PE depth")
+        if len({c["symbol"] for c in chain["contracts"]}) != len(chain["contracts"]):
+            raise LiveDataError(f"{underlying} duplicate option contract")
         return chain
 
     def verify_connection(self) -> dict:
@@ -277,7 +289,7 @@ class FyersLiveClient:
         symbol = SYMBOLS["NIFTY"]
         quotes = self.get_quotes([symbol])
         row = quotes.get(symbol)
-        if not row or row.get("ltp") is None:
+        if not row or type(row.get("ltp")) not in (int, float) or not 0 < row["ltp"] < math.inf:
             raise LiveDataError("FYERS market data check returned no NIFTY quote")
         return {
             "connected": True,
@@ -385,12 +397,12 @@ def executable_quote(row: dict, underlying: str) -> bool:
                 and symbol.startswith("NSE:" + underlying) and symbol.endswith(row["side"])
                 and 0 < float(row["strike"]) < math.inf
                 and 0 < float(row["bid"]) <= float(row["ask"]) < math.inf
-                and int(row["bid_qty"]) > 0 and int(row["ask_qty"]) > 0)
+                and all(type(row[k]) is int and row[k] > 0 for k in ("bid_qty", "ask_qty")))
     except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
         return False
 
 
-def read_megabull_account(megabull_client):
+def read_megabull_account(megabull_client, *, on_read=None):
     """Return sanitized health and the two private reads used for reconciliation."""
     orders = positions = None
     mb_status = {
@@ -401,11 +413,43 @@ def read_megabull_account(megabull_client):
     }
     if megabull_client is not None:
         mb_status["configured"] = True
-        try:
-            orders = megabull_client.get_orders()
-            positions = megabull_client.get_positions()
+        for attempt in range(1, 4):
+            mb_status["attempts"] = attempt
+            operation = "orders"
+            try:
+                if on_read:
+                    on_read(operation, attempt)
+                orders = megabull_client.get_orders()
+                operation = "positions"
+                if on_read:
+                    on_read(operation, attempt)
+                positions = megabull_client.get_positions()
+            except Exception as exc:
+                status = getattr(exc, "http_status", None)
+                status = status if type(status) is int and 100 <= status <= 599 else None
+                category = exc.category if isinstance(exc, MegaBullNetworkError) else transport_category(exc)
+                if status:
+                    category = "http"
+                elif isinstance(exc, MegaBullExecutionError) and not isinstance(exc, MegaBullNetworkError):
+                    category = "invalid_response"
+                transient = status in (500, 502, 503, 504) or category in (
+                    "timeout", "dns", "reset", "connection", "network", "protocol", "incomplete_response")
+                mb_status.update(operation=operation, category=category, http_status=status)
+                if transient and attempt < 3:
+                    time.sleep(0.5 * 2 ** (attempt - 1) + random.uniform(0, 0.25))
+                    continue
+                state = {401: "auth_failed", 402: "access_denied", 403: "access_denied", 429: "rate_limited"}.get(status)
+                detail = f"HTTP {status}" if status else category
+                advice = ("Verify the monthly API key and restart after renewal." if status == 401 else
+                          "Check paper account access and connectivity.")
+                mb_status.update(status=state or ("internal_error" if category == "internal" else "unreachable"),
+                                 error=f"MegaBull {operation} read failed ({detail}, attempt {attempt}). {advice}")
+                break
             if (not isinstance(orders, dict) or not isinstance(positions, list)
-                    or any(not isinstance(orders.get(k), list) for k in ("open", "executed"))):
+                    or any(not isinstance(orders.get(k), list) for k in ("open", "executed"))
+                    or any(not isinstance(p, dict) or type(p.get("qty")) is not int for p in positions)
+                    or any(not isinstance(o, dict) or type(o.get("id")) is not int or o["id"] <= 0
+                           for o in orders["open"] + orders["executed"])):
                 mb_status.update(status="unrecognized_response", error="MegaBull read-only response format unrecognized")
             else:
                 mb_status.update(
@@ -416,15 +460,7 @@ def read_megabull_account(megabull_client):
                     open_orders=len(orders.get("open", [])),
                     positions=len(positions),
                 )
-        except Exception as exc:
-            http_status = getattr(exc, "http_status", None)
-            if http_status == 401:
-                mb_status.update(status="auth_failed", error="MegaBull HTTP 401. Verify the monthly API key and restart after renewal.")
-            elif http_status in (402, 403):
-                mb_status.update(status="access_denied", error=f"MegaBull HTTP {http_status}. Verify paper account API access.")
-            else:
-                detail = f" (HTTP {http_status})" if type(http_status) is int else ""
-                mb_status.update(status="unreachable", error=f"MegaBull account read failed{detail}. Check orders and positions access.")
+            break
 
     return mb_status, (orders, positions)
 
@@ -462,13 +498,16 @@ def check_connectivity(
             )
         except LiveDataError as exc:
             code = getattr(exc, "code", None)
-            if code in EXPIRED_FYERS_CODES:
+            fyers_status.update(code=code, operation="quotes")
+            if code in (*EXPIRED_FYERS_CODES, 401, -401):
                 fyers_status.update(
                     status="token_expired",
                     token_expired=True,
                     error=f"FYERS token expired or invalid (code={code}). Re-authenticate with Connect-Fyers.ps1.",
                 )
-            elif code == -403:
+            elif code in (-429, 429):
+                fyers_status.update(status="rate_limited", error="FYERS rate limited. Read cooldown active.")
+            elif code in (-403, 403):
                 fyers_status.update(
                     status="permission_denied",
                     error="FYERS market-data permission denied (code=-403).",

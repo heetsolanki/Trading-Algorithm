@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from decimal import Decimal, ROUND_HALF_EVEN, localcontext
 
-from .policy import LongLot
+from .policy import APPROVED_POLICY, LongLot
+from .archive import json_digest
 
 
 PAISA = Decimal("0.01")
@@ -16,10 +17,10 @@ class CostSchedule:
     """Statutory and brokerage schedule for NSE equity index options."""
 
     brokerage_per_order: Decimal = Decimal("20.00")
-    stt_sell_rate: Decimal = Decimal("0.001")          # 0.1% on sell-side premium
-    exchange_txn_rate: Decimal = Decimal("0.0003503")  # NSE FO options premium rate
+    stt_sell_rate: Decimal = Decimal("0.0015")         # NSE option sales from April 2026
+    exchange_txn_rate: Decimal = Decimal("0.000355299")  # NSE FO options premium rate
     sebi_rate: Decimal = Decimal("0.000001")           # INR 10 per crore
-    ipft_rate: Decimal = Decimal("0.000005")           # NSE IPFT on options premium
+    ipft_rate: Decimal = Decimal("0.000000001")           # NSE IPFT on options premium
     stamp_buy_rate: Decimal = Decimal("0.00003")       # 0.003% on buy-side
     gst_rate: Decimal = Decimal("0.18")                # 18% on brokerage + txn + sebi + ipft
     default_slippage_bps: Decimal = Decimal("25")      # 0.25% conservative fallback when spread unavailable
@@ -27,6 +28,12 @@ class CostSchedule:
 
 
 DEFAULT_COST_SCHEDULE = CostSchedule()
+
+
+def policy_fingerprint(schedule=None):
+    """Bind qualification and simulated decisions to the complete risk and fee schedule."""
+    return json_digest(dict(policy=asdict(APPROVED_POLICY),
+                            costs={k: str(v) for k, v in asdict(schedule or DEFAULT_COST_SCHEDULE).items()}))
 
 
 def _money(value: Decimal) -> Decimal:

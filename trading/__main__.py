@@ -153,6 +153,7 @@ def main(argv=None):
     qual_cmd = commands.add_parser("qualify-strategy", help="Run Stage A qualification checks on a strategy")
     qual_cmd.add_argument("strategy_id")
     qual_cmd.add_argument("--allow-bsm-proxy", action="store_true")
+    commands.add_parser("research-status", help="Read current qualification progress from the local dashboard")
     commands.add_parser("replay-paired-research", help="Replay verified incomplete sessions for descriptive signal research")
     intel_cmd = commands.add_parser("market-intelligence", help="Compute multi-timeframe Market Intelligence on archived sessions")
     intel_cmd.add_argument("--as-of", required=True, type=datetime.fromisoformat)
@@ -351,6 +352,21 @@ def main(argv=None):
             from .dashboard import serve_dashboard
             serve_dashboard(host=args.host, port=args.port, open_browser=not args.no_browser, archive_root=args.archive)
             return 0
+        elif args.command == "research-status":
+            from http.client import HTTPConnection, HTTPException
+            dashboard = HTTPConnection("127.0.0.1", 8765, timeout=30)
+            try:
+                dashboard.request("GET", "/api/strategies")
+                response = dashboard.getresponse()
+                if response.status != 200:
+                    raise ValueError("Local research status unavailable")
+                result = json.loads(response.read())
+                if "policy_sha256" not in result:
+                    raise ValueError("Local dashboard predates risk-policy verification")
+            except (OSError, HTTPException):
+                raise ValueError("Research status requires the local dashboard on port 8765") from None
+            finally:
+                dashboard.close()
         elif args.command == "replay-paired-research":
             from .config import PROJECT_ROOT
             from .shadow_research import replay_partial_sessions

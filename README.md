@@ -3,6 +3,8 @@ Data-driven automated trading system
 
 This Windows project is in Stage 1 development. It archives FYERS observations, replays verified NIFTY and BANKNIFTY index sessions, and assesses stored development experiments. The current candidate lacks independent holdout and executable option evidence. The workstation reports `NO TRADE`.
 
+The approved per-trade cap is ₹1,500 including friction. Daily loss is capped at ₹3,000, aggregate planned risk at ₹1,500 and operating drawdown at ₹7,500. Paper requires a current policy-compatible qualification and fresh checks. The default remains Shadow. Use Telegram `/research` or `python -m trading research-status` with the dashboard running for read-only progress. See [risk verification](docs/FINAL_RISK_2026-12-16.md) and [operations](docs/OPERATIONS_GUIDE.md).
+
 ## Run locally
 
 From the repository root, use the working 64-bit CPython 3.15 interpreter. An isolated environment can be set up in PowerShell with the following commands.

@@ -73,6 +73,145 @@ class PostgresCatalogTests(unittest.TestCase):
                     protocol=dict(metric="fixture metric", reference="fixture reference", acceptance_rule="fixture rule"))
         return plan, report
 
+    def test_observed_pipeline_in_isolated_catalog_and_reconciled_forward_ledger(self):
+        from test_resilience import simulated
+        from test_session_integration import Feed
+        from trading.dashboard import DashboardState
+        from trading.execution import PaperExecutionManager
+        from trading.live_data import FyersLiveClient
+        from trading.runtime import TradingRuntime
+        from trading.strategies import VolatilityExpansionBreakout
+
+        # Real minute grid, evaluator and PostgreSQL. Only provider data and the session
+        # master are fixtures. No credentials or network transports are used here.
+        n, b, series = simulated(11, minutes=360)
+        master = {}
+        for name in SYMBOLS:
+            for side in ("CE", "PE"):
+                master[f"NSE:{name}TEST{side}"] = dict(strike=24050, lot_size=65, expiry="2026-03-31",
+                                                       master_sha256="a"*64, fy_token=str(len(master)+1))
+        client = FyersLiveClient(sdk_client=Mock(), snapshot_dir=self.temp / "live")
+        for nb, bb in zip(n, b):
+            at = nb.available_at_utc
+            stamp = at.isoformat()
+            chains = {}
+            for name in SYMBOLS:
+                contracts = [dict(series["NSE:NIFTYTESTCE"][at], **{"symbol": symbol, "side": symbol[-2:]}) | spec
+                             for symbol, spec in master.items() if symbol.startswith("NSE:" + name)]
+                chains[name] = dict(underlying=name, observed_at_utc=stamp, contracts=contracts)
+            candles = {name: [int(bar.start_utc.timestamp()), bar.open, bar.high, bar.low, bar.close, 0]
+                       for name, bar in zip(("NIFTY", "BANKNIFTY"), (nb, bb))}
+            raw = json.dumps(dict(received_utc=stamp, endpoint="paired", payload=dict(
+                source="FYERS_HISTORY_AND_BOOK", as_of=stamp, chains=chains, candles=candles))).encode()
+            client.snapshot_dir.mkdir(exist_ok=True)
+            (client.snapshot_dir / f"paired_{catalog.digest(raw)[:16]}.json").write_bytes(raw)
+        strategy = VolatilityExpansionBreakout()
+        sid = strategy.strategy_id
+        self.enterContext(patch("trading.session_evidence.session_contracts", return_value=master))
+        broker = Mock()
+        broker.get_orders.return_value = dict(open=[], executed=[])
+        broker.get_positions.return_value = []
+        mgr = PaperExecutionManager(broker)
+        rt = TradingRuntime(var_root=self.temp, use_db=True, strategies=[strategy], execution_manager=mgr)
+        dash = DashboardState(rt)
+        self.assertEqual(rt.state.mode, "shadow")
+        dash.handle_control("set_mode", {"mode": "paper"})
+        # Use an entirely later session for the live simulation, outside the 11 assessment days.
+        future_n, future_b, future_series = simulated(12, minutes=360)
+        at = future_n[-360 + 34].available_at_utc
+        self.assertGreater(at, n[-1].available_at_utc)
+        before = rt.step_market_tick(at=at - timedelta(minutes=1))
+        self.assertIn("no_stage_a_eligible_strategies", before["blockers"])
+        broker.place_order.assert_not_called()
+        rt._registry_retry = True
+        report = rt.qualify(rt.strategies, changed_only=True)[sid]
+        self.assertEqual(report["evidence"]["observations"], 3960)
+        self.assertEqual(report["walk_forward"]["oos_trade_count"], 21)
+        self.assertEqual(report["status"], "STAGE_A_ELIGIBLE", report["failed_checks"])
+        self.assertTrue(all(report["checks"].values()))
+        self.assertEqual(rt.qualified_strategy_ids, {sid})
+        self.assertEqual(rt.forward_reports[sid]["observed_paper_trades"], 0)
+        self.assertTrue(dash.strategies()["strategies"][0]["paper_authorized"])
+        # Verify persisted identity on a separate reader. Keep the original runtime for entry.
+        reboot = TradingRuntime(var_root=self.temp, use_db=True, strategies=[strategy])
+        reboot.load_qualifications()
+        self.assertEqual(reboot.qualified_strategy_ids, {sid}, reboot.state.errors)
+        self.assertEqual(reboot.qualification_reports[sid], report)
+        self.addCleanup(rt._paper_worker.shutdown)
+        rt.fyers = FyersLiveClient(sdk_client=Feed())
+        rt.contracts = master
+        broker.instrument_tokens.return_value = {symbol: str(10000 + i) for i, symbol in enumerate(master)}
+        self.assertTrue(rt.run_pre_market(at)["ready"])
+        broker.get_positions.side_effect = TimeoutError("fixture")
+        with patch("trading.live_data.time.sleep"):
+            dash.refresh_connectivity(reload_env=False)
+        self.assertFalse(rt.state.pre_market_passed)
+        broker.get_positions.side_effect = None
+        dash.refresh_connectivity(reload_env=False)
+        self.assertFalse(rt.state.pre_market_passed)
+        self.assertTrue(rt.run_pre_market(at)["ready"])
+        broker.instrument_tokens.assert_called_once()
+        rt.nifty_bars, rt.banknifty_bars = future_n[-360:-325], future_b[-360:-325]
+        for chain in chains.values():
+            chain["observed_at_utc"] = at.isoformat()
+            for contract in chain["contracts"]:
+                contract.update(future_series["NSE:NIFTYTESTCE"][at],
+                                instrument_token=rt.instrument_tokens[contract["symbol"]])
+        broker.place_order.side_effect = [{"id": 101}, {"id": 102}]
+        tick = rt.step_market_tick(at=at, option_chains=chains)
+        self.assertEqual(tick["decision"], "TRADE CANDIDATE", tick["blockers"])
+        pos = mgr.active_position
+        order = dict(id=101, type="BUY", status="COMPLETE", duration="MIS", qty=pos.units,
+                     price=float(pos.entry_price), instrumentToken=pos.instrument_token)
+        broker.get_orders.return_value["executed"] = [order]
+        broker.get_positions.return_value = [dict(instrumentToken=pos.instrument_token, duration="MIS", qty=pos.units)]
+        mgr.manage_open_position(46, at + timedelta(minutes=1))
+        self.assertEqual(broker.place_order.call_count, 2)
+        broker.get_orders.return_value["executed"].append(order | dict(id=102, type="SELL", price=46))
+        broker.get_positions.return_value = []
+        rt.monitor_position(at + timedelta(minutes=2))
+        self.assertEqual(rt.forward_reports[sid]["observed_paper_trades"], 1)
+        self.assertIsNone(mgr.active_position)
+        rt._ledger_count = 0
+        rt._sync_closes()
+        with catalog.database() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM trading_audit.paper_trade_ledger").fetchone(), (1,))
+            self.assertEqual(conn.execute("SELECT count(*) FROM trading_audit.paper_order_journal").fetchone(), (2,))
+
+    def test_candidate_reassessment_archives_previous_policy_and_does_not_grant_entry(self):
+        from trading.runtime import TradingRuntime
+        from trading.costs import policy_fingerprint
+        from trading.progress import registry_snapshot
+        rt = TradingRuntime(var_root=self.temp, use_db=True)
+        s = rt.strategies[0]
+        q = rt.qualify([s])[s.strategy_id]
+        old = {k: v for k, v in q.items() if k not in ("qualification_sha256", "policy_sha256")}
+        old["qualification_sha256"] = json_digest(old)
+        rt._persist_strategy_qualification(old)
+        rt.load_qualifications()
+        self.assertEqual(rt.assessment_status[s.strategy_id], "reassessment_required")
+        self.assertFalse(rt.qualified_strategy_ids)
+        refreshed = rt.qualify([s], changed_only=True)[s.strategy_id]
+        self.assertEqual(refreshed["policy_sha256"], policy_fingerprint())
+        file = self.temp / "qualification_history" / (old["qualification_sha256"] + ".json")
+        self.assertEqual(json.loads(file.read_bytes())["report"], old)
+        self.assertEqual(registry_snapshot([s])[s.strategy_id]["report"], refreshed)
+        self.assertFalse(rt.qualified_strategy_ids)
+
+    def test_decision_outage_survives_restart_and_replays_once(self):
+        from trading.runtime import TradingRuntime
+        rt = TradingRuntime(var_root=self.temp, use_db=True)
+        with patch("trading.catalog.database", side_effect=OSError("private")):
+            rt.step_market_tick(at=self.cutoff)
+        self.assertEqual(len(rt._audit_pending), 1)
+        reboot = TradingRuntime(var_root=self.temp, use_db=True)
+        reboot.detect_uncertain_restart()
+        self.assertEqual(len(reboot._audit_pending), 1)
+        reboot.step_market_tick(at=self.cutoff + timedelta(minutes=1))
+        self.assertFalse(reboot._audit_pending)
+        with catalog.database() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM trading_audit.decision_audit").fetchone(), (2,))
+
     def test_stage_a_reservation_survives_restart_and_freezes_completed_evaluation(self):
         from trading.runtime import TradingRuntime
         rt = TradingRuntime(var_root=self.temp, use_db=True)
@@ -84,8 +223,10 @@ class PostgresCatalogTests(unittest.TestCase):
         reboot = TradingRuntime(var_root=self.temp, use_db=True)
         with self.assertRaisesRegex(ValueError, "reserved"):
             reboot._reserve_holdout(strategy, evidence, days)
+        from trading.costs import policy_fingerprint
         report = dict(strategy_id=strategy.strategy_id, strategy_version=strategy.version, parameters=strategy.parameters,
-                      lifecycle_state="candidate", evidence=evidence, walk_forward={"holdout_sessions": days})
+                      policy_sha256=policy_fingerprint(), lifecycle_state="candidate", evidence=evidence,
+                      walk_forward={"holdout_sessions": days})
         reboot._persist_strategy_qualification(report)
         with self.assertRaises(ValueError):
             reboot._persist_strategy_qualification(report | {"walk_forward": {}})
@@ -589,11 +730,11 @@ class PostgresCatalogTests(unittest.TestCase):
         def submit(snapshot):
             ledger.reconcile(snapshot)
             return ledger.reserve(uuid4(), snapshot.evidence_id, "NSE:NIFTY2631024000CE", lot, snapshot.observed_at)
-        # Entry costs plus a marked loss reach the daily stop at exactly INR 1,000.
-        opened = replace(initial, cash=Decimal("40000"), position_value=Decimal("9000"),
-                         unrealized=Decimal("-980"), costs=Decimal("20"), open_positions=1, open_risk=Decimal("700"))
+        # Entry costs plus a marked loss reach the daily stop at exactly INR 3,000.
+        opened = replace(initial, cash=Decimal("40000"), position_value=Decimal("7000"),
+                         unrealized=Decimal("-2980"), costs=Decimal("20"), open_positions=1, open_risk=Decimal("1200"))
         blocked = submit(opened)
-        self.assertCountEqual(blocked["reasons"], ["daily loss stop", "position or entry pending", "aggregate risk limit"])
+        self.assertCountEqual(blocked["reasons"], ["daily loss stop", "position or entry pending", "aggregate risk limit", "remaining daily loss limit"])
         rebound = replace(opened, evidence_id="b"*64, observed_at=self.cutoff + timedelta(seconds=1),
                           position_value=Decimal("10000"), unrealized=Decimal("20"))
         self.assertIn("daily loss stop", submit(rebound)["reasons"])
@@ -603,10 +744,10 @@ class PostgresCatalogTests(unittest.TestCase):
                            realized_gross=Decimal("20"), costs=Decimal("20"), completed_today=3)
         self.assertEqual(submit(tomorrow)["reasons"], ["daily trade limit"])
         loss = replace(tomorrow, evidence_id="d"*64, observed_at=tomorrow.observed_at + timedelta(minutes=1),
-                       realized_gross=Decimal("-4980"), cash=Decimal("45000"))
+                       realized_gross=Decimal("-7480"), cash=Decimal("42500"))
         self.assertIn("drawdown intervention required", submit(loss)["reasons"])
         recovery = replace(tomorrow, evidence_id="e"*64, observed_at=self.cutoff + timedelta(days=2),
-                           opening_equity=Decimal("45000"), completed_today=0)
+                           opening_equity=Decimal("42500"), completed_today=0)
         self.assertEqual(submit(recovery)["reasons"], ["drawdown intervention required"])
         self.assertTrue(portfolio_status()["intervention_required"])
         with self.assertRaisesRegex(ValueError, "regressed"):
@@ -643,6 +784,18 @@ class PostgresCatalogTests(unittest.TestCase):
                                                                       closed.observed_at)["reasons"])
         self.assertEqual(portfolio_status()["latest_snapshot"]["equity"], "50080")
 
+    def test_remaining_realized_loss_allowances_protect_reservations(self):
+        ledger, account, lot = self.portfolio_fixture()
+        symbol = "NSE:NIFTY2631024000CE"
+        for i, (opening, equity, reason) in enumerate(((50000, 47344, "remaining daily loss limit"),
+                                                       (43100, 42844, "remaining baseline drawdown limit"))):
+            current = replace(account, cash=Decimal(equity), opening_equity=Decimal(opening),
+                              realized_gross=Decimal(equity-50000), evidence_id=str(i+1)*64,
+                              observed_at=self.cutoff + timedelta(days=i))
+            ledger.reconcile(current)
+            self.assertIn(reason, ledger.reserve(uuid4(), current.evidence_id, symbol, lot,
+                                                  current.observed_at)["reasons"])
+
     def test_portfolio_cash_and_size_specific_costs(self):
         ledger, account, lot = self.portfolio_fixture()
         symbol = "NSE:NIFTY2631024000CE"
@@ -653,7 +806,7 @@ class PostgresCatalogTests(unittest.TestCase):
         self.assertEqual(ledger.reserve(uuid4(), smaller.evidence_id, symbol, expensive,
                                         smaller.observed_at)["reasons"], ["insufficient cash"])
         self.assertIn("proposed quantity exceeds policy", ledger.reserve(uuid4(), smaller.evidence_id, symbol,
-                      lot, smaller.observed_at, lots=2)["reasons"])
+                      lot, smaller.observed_at, lots=5)["reasons"])
         priced = replace(lot, stop=Decimal("97"), entry_friction=Decimal("25"), stop_exit_friction=Decimal("20"))
         result = ledger.reserve(uuid4(), smaller.evidence_id, symbol, priced, smaller.observed_at, lots=2)
         self.assertTrue(result["currently_reserved"])

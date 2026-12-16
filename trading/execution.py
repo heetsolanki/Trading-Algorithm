@@ -11,7 +11,10 @@ import http.client
 import json
 import math
 import os
+import random
 import re
+import socket
+import ssl
 import time
 import uuid
 from dataclasses import dataclass
@@ -20,9 +23,9 @@ from decimal import Decimal
 from typing import Any, Callable
 
 from .archive import digest, json_digest
-from .costs import CostSchedule, DEFAULT_COST_SCHEDULE, leg_charges
+from .costs import CostSchedule, DEFAULT_COST_SCHEDULE, leg_charges, build_costed_long_lot
 from .history import IST, _unique_keys
-from .policy import APPROVED_POLICY, LongLot
+from .policy import APPROVED_POLICY, OPTION_TICK, assess_long_position, remaining_limits
 from .schedule import market_phase
 
 
@@ -44,6 +47,19 @@ class MegaBullExecutionError(ValueError):
 
 class MegaBullNetworkError(MegaBullExecutionError):
     """A read may be retried after a transport failure."""
+
+    def __init__(self, message, category="incomplete_response"):
+        super().__init__(message)
+        self.category = category
+
+
+def transport_category(exc):
+    for kind, category in ((socket.gaierror, "dns"), (ssl.SSLError, "tls"), (TimeoutError, "timeout"),
+                           (ConnectionResetError, "reset"), (ConnectionError, "connection"),
+                           (http.client.HTTPException, "protocol"), (OSError, "network")):
+        if isinstance(exc, kind):
+            return category
+    return "internal"
 
 
 def _instrument_map(raw: bytes, contracts: dict) -> dict[str, str]:
@@ -91,7 +107,7 @@ def _http_request(method: str, path: str, key: str, body: dict | list | None = N
     if payload_bytes is not None:
         headers["Content-Type"] = "application/json"
 
-    conn = http.client.HTTPSConnection(MEGABULL_HOST, timeout=15)
+    conn = http.client.HTTPSConnection(MEGABULL_HOST, timeout=6 if method == "GET" else 15)
     try:
         conn.request(method, path, body=payload_bytes, headers=headers)
         resp = conn.getresponse()
@@ -103,7 +119,8 @@ def _http_request(method: str, path: str, key: str, body: dict | list | None = N
             raise MegaBullNetworkError("Incomplete MegaBull API response")
         return resp.status, raw
     except (OSError, http.client.HTTPException) as exc:
-        raise MegaBullNetworkError(f"MegaBull transport failure on {method} {path}: {type(exc).__name__}") from None
+        category = transport_category(exc)
+        raise MegaBullNetworkError(f"MegaBull {method} transport failure ({category})", category) from None
     finally:
         conn.close()
 
@@ -117,9 +134,14 @@ class MegaBullClient:
             raise MegaBullExecutionError("Set MEGABULL_API_KEY before running paper execution")
         self._key = key
         self._transport = transport or _http_request
+        self._read_after = 0.0
 
     def _call(self, method: str, path: str, body: dict | list | None = None) -> Any:
+        if method == "GET" and time.monotonic() < self._read_after:
+            raise MegaBullExecutionError("MegaBull HTTP 429 read cooldown", http_status=429)
         status, raw = self._transport(method, path, self._key, body)
+        if status == 429:
+            self._read_after = time.monotonic() + 60
         if status < 200 or status >= 300:
             reason = f"MegaBull {method} {path} returned HTTP {status}"
             if status == 401:
@@ -141,12 +163,12 @@ class MegaBullClient:
             except (OSError, http.client.HTTPException, MegaBullNetworkError):
                 cause = "Network or incomplete response. Check connectivity to MegaBull and its CSV host."
             except MegaBullExecutionError as exc:
-                if exc.http_status != 503:
+                if exc.http_status not in (500, 502, 503, 504):
                     raise
                 cause = f"{exc}. The provider may be generating its instrument CSV."
             if attempt == 3:
-                raise MegaBullExecutionError(f"{cause} Three read attempts exhausted. Re-check provider connectivity to retry.") from None
-            time.sleep(attempt)
+                raise MegaBullNetworkError(f"{cause} Three read attempts exhausted. Automatic recheck after cooldown.") from None
+            time.sleep(2 ** (attempt - 1) + random.uniform(0, 0.25))
 
     def _download_instruments(self) -> bytes:
         doc = self._call("GET", "/api/marketwatch/instruments")
@@ -262,6 +284,9 @@ class TrackedPosition:
     exit_order_id: int | None = None
     exit_price: Decimal | None = None
     exit_reason: str | None = None
+    stage_a_sha256: str | None = None
+    entry_fill_sha256: str | None = None
+    exit_fill_sha256: str | None = None
 
 
 class PaperExecutionManager:
@@ -398,6 +423,7 @@ class PaperExecutionManager:
                         else:
                             fill_p = Decimal(str(ord_row["price"]))
                             pos.entry_price = fill_p
+                            pos.entry_fill_sha256 = digest(json.dumps(ord_row, default=str, sort_keys=True).encode())
                             pos.entry_costs_inr = leg_charges(fill_p, pos.units, "BUY", schedule=self.cost_schedule)["total_charges"]
                             pos.status = "OPEN"
                             self._emit_trade_event({
@@ -433,6 +459,7 @@ class PaperExecutionManager:
                             self.uncertain = True
                             raise MegaBullExecutionError("Incomplete exit fill evidence")
                         exit_p = Decimal(str(ord_row["price"]))
+                        pos.exit_fill_sha256 = digest(json.dumps(ord_row, default=str, sort_keys=True).encode())
                         self._finalize_closed_position(exit_p, now)
                     elif ord_row["status"] == "CANCELLED":
                         # Exit failed; position remains open and must be re-exited or checked.
@@ -468,6 +495,11 @@ class PaperExecutionManager:
         # Post-trade learning review record (Section 10.5) - never mutates active strategy parameters.
         trade_record = {
             "intent_id": pos.intent_id,
+            "entry_order_id": pos.entry_order_id,
+            "exit_order_id": pos.exit_order_id,
+            "entry_fill_sha256": pos.entry_fill_sha256,
+            "exit_fill_sha256": pos.exit_fill_sha256,
+            "stage_a_sha256": pos.stage_a_sha256,
             "strategy_id": pos.strategy_id,
             "strategy_version": pos.strategy_version,
             "underlying": pos.underlying,
@@ -501,6 +533,10 @@ class PaperExecutionManager:
         })
         return trade_record
 
+    def risk_limits(self):
+        risk = self.active_position.planned_loss_inr if self.active_position else Decimal(0)
+        return remaining_limits(self.realized_pnl_today, self.total_realized_pnl, risk)
+
     def submit_entry(self, opportunity_record: dict, *, intent_id: str | None = None, at: datetime | None = None) -> dict:
         """Submit a paper BUY order only after verifying duplicate-prevention and policy gates."""
         now = (at or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -523,10 +559,27 @@ class PaperExecutionManager:
         if sel["side"] not in ("CE", "PE"):
             raise MegaBullExecutionError("Only long CE/PE entries permitted")
 
-        units = int(sel["lots"]) * int(sel["lot_size"])
-        entry_price = Decimal(sel["entry_ask"])
-        if entry_price * units > APPROVED_POLICY.starting_capital_inr:
-            return {"status": "BLOCKED", "reason": "capital_limit_exceeded"}
+        # Derive the full costed loss again immediately before the only order write.
+        try:
+            size = sel["lot_size"]
+            if (type(size) is not int or size <= 0 or type(sel["lots"]) is not int or sel["lots"] != 1
+                    or type(sel["ask_qty"]) is not int or sel["ask_qty"] < size):
+                raise ValueError
+            units = size
+            bid, entry_price, stop, target = (Decimal(str(sel[k])) for k in
+                                              ("bid", "entry_ask", "stop_bid", "target_bid"))
+            if (not 0 < bid <= entry_price or stop <= 0
+                    or any(v % OPTION_TICK for v in (bid, entry_price, stop, target))):
+                raise ValueError
+            lot, _ = build_costed_long_lot(option_type=sel["side"], lot_size=size, entry_price=entry_price,
+                                           stop_price=stop, target_price=target, bid=bid, ask=entry_price,
+                                           schedule=self.cost_schedule)
+            sizing = assess_long_position(lot, 1, limits=self.risk_limits())
+            if (sizing["status"] != "WITHIN LOT LIMITS"
+                    or Decimal(sizing["planned_loss_inr"]) != Decimal(sel["planned_loss_inr"])):
+                raise ValueError
+        except (ArithmeticError, KeyError, ValueError, TypeError):
+            return {"status": "BLOCKED", "reason": "invalid_or_over_budget_plan"}
 
         resp = self.client.place_order(
             instrument_token=sel["instrument_token"],

@@ -12,6 +12,7 @@ from decimal import Decimal
 from typing import Sequence
 
 from .archive import json_digest
+from .costs import policy_fingerprint
 from .backtester import precompute_intel_timeline, run_backtest
 from .history import IST
 from .indicators import Bar
@@ -29,7 +30,8 @@ class QualificationCriteria:
     min_profit_factor: float = 1.15
     min_positive_fold_ratio: float = 0.50
     min_t_stat_base: float = 1.65
-    max_drawdown_inr: float = float(APPROVED_POLICY.baseline_drawdown_limit_inr)
+    # The Stage A/B performance gate is independent of the operating loss limits.
+    max_drawdown_inr: float = 5_000.0
     require_observed_option_data_for_live: bool = True
     min_paper_trades_stage_b: int = 20
     min_paper_expectancy_inr: float = 10.0
@@ -113,12 +115,19 @@ def walk_forward_validate(
         })
         oos_trades.extend(bt.get("trades", []))
 
+    oos_pnls = [float(t["net_pnl_inr"]) for t in oos_trades]
+    pos_folds = sum(1 for f in folds if float(f.get("metrics", {}).get("net_pnl_inr", 0.0)) > 0)
+    # Decide against unrounded metrics. Display rounding must never move a result across a gate.
+    total = sum((Decimal(str(t["net_pnl_inr"])) for t in oos_trades), Decimal(0))
+    metrics = dict(oos_trade_count=len(oos_trades), oos_net_pnl_inr=float(total),
+                   oos_expectancy_inr=float(total / len(oos_trades)) if oos_trades else 0.0,
+                   oos_t_stat=_t_stat(oos_pnls), positive_fold_ratio=pos_folds / len(folds) if folds else 0.0)
     if len(oos_trades) < minimum_oos or not development_ready or any(f["missing_marks"] for f in folds):
         return {
             "status": "INSUFFICIENT DATA",
             "reason": ("collect_more_out_of_sample_trades_before_holdout" if len(oos_trades) < minimum_oos
                        else "incomplete_development_evidence_before_holdout"),
-            "folds": folds, "dev_sessions": dev_days, "oos_trade_count": len(oos_trades),
+            "folds": folds, "dev_sessions": dev_days, **metrics,
             "holdout": None,
         }
     holdout_n = [b for d in holdout_days for b in n_days[d]]
@@ -133,18 +142,12 @@ def walk_forward_validate(
         allow_bsm_proxy=allow_bsm_proxy,
     )
 
-    oos_pnls = [float(t["net_pnl_inr"]) for t in oos_trades]
-    pos_folds = sum(1 for f in folds if float(f.get("metrics", {}).get("net_pnl_inr", 0.0)) > 0)
     return {
         "status": "COMPLETED",
         "dev_sessions": dev_days,
         "holdout_sessions": holdout_days,
         "folds": folds,
-        "oos_trade_count": len(oos_trades),
-        "oos_net_pnl_inr": round(sum(oos_pnls), 2),
-        "oos_expectancy_inr": round(sum(oos_pnls) / len(oos_pnls), 2) if oos_pnls else 0.0,
-        "oos_t_stat": round(_t_stat(oos_pnls), 4),
-        "positive_fold_ratio": round(pos_folds / len(folds), 4) if folds else 0.0,
+        **metrics,
         "holdout": {
             "sessions": holdout_days,
             "missing_marks": holdout_bt.get("missing_option_marks", 0),
@@ -256,6 +259,7 @@ def qualify_strategy_stage_a(
         minimum_oos=criteria.min_oos_trades_stage_a,
         before_holdout=before_holdout,
         development_ready=(len(dev) > criteria.min_walk_forward_folds and not bt.get("missing_option_marks")
+                           and not any(v["missing_marks"] for v in sens["variants"])
                            and sens["status"] != "INSUFFICIENT DATA" and bool(option_series)),
     )
 
@@ -271,7 +275,7 @@ def qualify_strategy_stage_a(
         and all(rows and all(q.get("bid") and q.get("ask") and q.get("ask_qty") and q.get("bid_qty")
                              and not q.get("is_proxy") for q in rows.values()) for rows in option_series.values())
     )
-    wf_ok = wf["status"] == "COMPLETED" and len(wf["folds"]) >= criteria.min_walk_forward_folds
+    wf_ok = len(wf["folds"]) >= criteria.min_walk_forward_folds and not any(f["missing_marks"] for f in wf["folds"])
     oos_trades_ok = wf.get("oos_trade_count", 0) >= criteria.min_oos_trades_stage_a
     oos_exp_ok = wf.get("oos_expectancy_inr", 0.0) >= criteria.min_oos_expectancy_inr
     oos_t_ok = wf.get("oos_t_stat", 0.0) >= adjusted_t_threshold
@@ -309,8 +313,8 @@ def qualify_strategy_stage_a(
         "observed_option_data": bool(option_series),
         "walk_forward_folds": len(wf["folds"]) >= criteria.min_walk_forward_folds,
         "oos_sample_size": oos_trades_ok,
-        "oos_expectancy": oos_trades_ok,
-        "multiple_testing_t_stat": oos_trades_ok,
+        "oos_expectancy": oos_trades_ok and wf_ok,
+        "multiple_testing_t_stat": oos_trades_ok and wf_ok,
         "walk_forward_consistency": wf_ok,
         "untouched_holdout": bool(holdout_metrics.get("trade_count")) and not wf["holdout"]["missing_marks"],
         "profit_factor": bool(bt["trade_count"]) and not bt.get("missing_option_marks"),
@@ -320,7 +324,7 @@ def qualify_strategy_stage_a(
     check_status = {k: ("PASSED" if passed else "FAILED") if evidence_available[k] else "INSUFFICIENT DATA"
                     for k, passed in checks.items()}
 
-    if not has_observed_options or not wf_ok or "INSUFFICIENT DATA" in check_status.values():
+    if not has_observed_options or not wf_ok or wf["status"] != "COMPLETED" or "INSUFFICIENT DATA" in check_status.values():
         status = "INSUFFICIENT DATA"
         lifecycle = "candidate"
     elif all(checks.values()):
@@ -337,6 +341,7 @@ def qualify_strategy_stage_a(
         "status": status,
         "lifecycle_state": lifecycle,
         "stage_a_eligible": status == "STAGE_A_ELIGIBLE",
+        "policy_sha256": policy_fingerprint(),
         "stage_b_qualified": False,
         "trials_tested": trials,
         "adjusted_t_threshold": round(adjusted_t_threshold, 4),
