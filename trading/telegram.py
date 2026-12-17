@@ -320,6 +320,13 @@ def format_research(status):
                    if ev["status"] == "observed" else "No current session evaluation records"),
                   f"Screened eligible options {show(ev['eligible_options'])} · gross {grid['gross_target']:g}×",
                   f"Grid {_h(grid['status'])} · lot sizes {tested} · passing {sizes}"]
+        if ev.get("confirmation_checks"):
+            lines.append(f"Option checks · {ev['confirmation_passes']} passed / {ev['confirmation_checks']} candidates")
+        for label, sample in item.get("paper_results", {}).items():
+            lines.append(f"{_h(label)} · {sample['completed']} closes · net INR {_h(sample['net_pnl_inr'])}")
+        for book in item.get("independent_portfolios", []):
+            sample = book["performance"]
+            lines.append(f"Independent simulation · {sample['completed']} closes · net INR {_h(sample['net_pnl_inr'])}")
         if ev["prior_or_unknown_policy"]:
             lines.append(f"{ev['prior_or_unknown_policy']} evaluations under previous or unknown settings")
         if ev["rejection_reasons"]:
@@ -333,6 +340,10 @@ def format_research(status):
         lines.append(f"Stage A · {_h(item['stage_a'])} · assessed {_h(assessed)}")
         if item["stale"]:
             lines.append("Stale assessment · cannot authorize entry")
+        if item.get("reassessment_running"):
+            lines.append("Reassessment in progress")
+        if item.get("experimental_authorized"):
+            lines.append("Experimental paper authorized")
         if item["qualification"]:
             q = item["qualification"]
             lines.append(f"{item['passed_checks']}/{len(q['checks'])} checks passed · adjusted t ≥ {q['adjusted_t_threshold']}")
@@ -350,6 +361,7 @@ def format_research(status):
                 lines.append("Failed forward checks · " + _h(", ".join(failed)))
         lines.append("Paper authorization · " + ("verified" if item["paper_authorized"] else "blocked"))
     lines += ["", "<b>Requirements</b>",
+              f"Minimum complete sessions · {_h(status.get('theoretical_minimum_sessions'))}",
               f"A · Complete observed sessions, {c['min_walk_forward_folds']} folds, {c['min_oos_trades_stage_a']} OOS trades, "
               f"expectancy ≥ ₹{c['min_oos_expectancy_inr']:g}, positive folds ≥ {100*c['min_positive_fold_ratio']:g}%, "
               "adjusted t, profitable traded holdout and stable sensitivity.",
@@ -540,8 +552,8 @@ class TelegramService:
         restrictions = []
         if ov.get("mode") == "shadow":
             restrictions.append("shadow_mode_orders_disabled")
-        if not self.dashboard_state.runtime.qualified_strategy_ids:
-            restrictions.append("no_stage_a_eligible_strategies")
+        if not self.dashboard_state.runtime.paper_strategy_ids:
+            restrictions.append("no_verified_paper_strategies")
         if ov.get("crash_uncertain"):
             restrictions.append("crash_uncertain_latch")
         if ov.get("emergency_stop"):
@@ -605,8 +617,8 @@ class TelegramService:
         restrictions = []
         if ov.get("mode") != "paper":
             restrictions.append(f"mode={ov.get('mode')}")
-        if not rt.qualified_strategy_ids:
-            restrictions.append("no_stage_a_strategies")
+        if not rt.paper_strategy_ids:
+            restrictions.append("no_verified_paper_strategies")
         if ov.get("paused"):
             restrictions.append("paused")
 
@@ -619,7 +631,7 @@ class TelegramService:
             f"<b>Market Data:</b> <b>{'LIVE/RECENT' if intel.get('indices') else 'AWAITING LIVE TICKS'}</b>",
             *idx_lines,
             "",
-            f"<b>Strategies Loaded:</b> <b>{len(rt.strategies)}</b> ({len(rt.qualified_strategy_ids)} Stage-A eligible)",
+            f"<b>Strategies Loaded:</b> <b>{len(rt.strategies)}</b> ({len(rt.qualified_strategy_ids)} Stage-A eligible, {len(rt.experimental_reports)} experimental)",
             f"<b>Entries Permitted:</b> <b>{'YES' if entries_ok else 'NO'}</b>",
             f"<b>Restrictions:</b> {_h(', '.join(restrictions) if restrictions else 'None')}",
         ]
@@ -671,8 +683,9 @@ class TelegramService:
             side = sig.get("side")
             reg = sig.get("regime")
             is_selected = bool(sel and sel.get("strategy_id") == sid and sel.get("underlying") == und)
-            qual = "Stage A Eligible" if sid in rt.qualified_strategy_ids else "Candidate (Not Stage A Qualified)"
-            exec_elig = (mode == "paper" and sid in rt.qualified_strategy_ids and not blockers)
+            qual = ("Stage A Eligible" if sid in rt.qualified_strategy_ids else
+                    "Experimental paper candidate" if sid in rt.experimental_reports else "No verified paper authorization")
+            exec_elig = (mode == "paper" and sid in rt.paper_strategy_ids and not blockers)
 
             dedup_key = f"sig:{str(ts)[:13]}:{sid}:{und}:{side}:{reg}:{is_selected}"
             lines = [
@@ -718,6 +731,8 @@ class TelegramService:
                 f"<b>Instrument:</b> <b>{_h(event.get('option_symbol'))}</b> ({_h(event.get('underlying'))} {_h(event.get('side'))})\n"
                 f"<b>Strategy:</b> <code>{_h(event.get('strategy_id'))}</code> v{_h(event.get('strategy_version'))}\n\n"
                 f"<b>Units:</b> <b>{_h(event.get('units'))}</b>\n"
+                f"{_h(event.get('execution_class'))} · {_h(event.get('variant'))} · {_h(event.get('rationale'))}\n"
+                f"Option checks · {_h((event.get('confirmation') or {}).get('checks', 'baseline'))}\n"
                 f"<b>Limit Price:</b> <b>₹{_h(event.get('price'))}</b>\n"
                 f"<b>Status:</b> <b>PENDING_ENTRY</b> (awaiting MegaBull fill confirmation)\n\n"
                 f"<b>Intent ID:</b> <code>{_h(event.get('intent_id'))}</code>\n"
@@ -756,6 +771,7 @@ class TelegramService:
                 "<i>Mode: PAPER (MegaBull Simulator — Not Real Money)</i>\n\n"
                 f"<b>Instrument:</b> <b>{_h(event.get('option_symbol'))}</b> ({_h(event.get('underlying'))} {_h(event.get('side'))})\n"
                 f"<b>Strategy:</b> <code>{_h(event.get('strategy_id'))}</code> v{_h(event.get('strategy_version'))}\n"
+                f"{_h(event.get('execution_class'))} / {_h(event.get('variant'))} / planned risk INR {_h(event.get('planned_loss_inr'))}\n"
                 f"<b>Entry Time (UTC):</b> <code>{_h(event.get('opened_at_utc'))}</code>\n\n"
                 f"<b>Confirmed Price:</b> <b>₹{_h(p)}</b>\n"
                 f"<b>Qty / Lot Size:</b> <b>{units}</b> (lot {_h(event.get('lot_size', units))})\n"
@@ -780,7 +796,7 @@ class TelegramService:
                 pass
             pnl_badge = _pnl_badge(t.get("net_pnl_inr"))
             text = (
-                f"{pnl_badge} <b>[PAPER TRADE EXIT CONFIRMED]</b>\n"
+                f"{pnl_badge} <b>[PAPER TRADE EXIT CONFIRMED]</b> · {_h(t.get('execution_class'))}\n"
                 "<i>Mode: PAPER (MegaBull Simulator)</i>\n\n"
                 f"<b>Instrument:</b> <b>{_h(t.get('option_symbol'))}</b>\n"
                 f"<b>Strategy:</b> <code>{_h(t.get('strategy_id'))}</code> v{_h(t.get('strategy_version'))}\n"
@@ -856,6 +872,12 @@ class TelegramService:
             )
             self._enqueue(text=text, critical=True)
 
+    def notify_closing_assessment(self, supplement):
+        lines = [f"Closing Stage A assessment · {_h(supplement['session'])}"]
+        for sid, result in supplement["assessments"].items():
+            lines.append(f"{_h(sid)}@{_h(result['version'])} · {_h(result['status'])} · {_h(result['stage_a'])} · {_h(result['assessed_at'])}")
+        return self._enqueue(text="\n".join(lines), dedup_key=f"assessment:{supplement['report_sha256']}")
+
     def notify_eod_report(
         self,
         report: dict,
@@ -930,7 +952,11 @@ class TelegramService:
         if remaining:
             lines.append(f"Remaining ₹ · daily {remaining['daily']} · aggregate {remaining['aggregate']} "
                          f"· drawdown {remaining['drawdown']}")
+        for kind, sample in report.get("paper_execution_samples", {}).items():
+            lines.append(f"{_h(kind)} · {sample['completed']} closes · net INR {_h(sample['net_pnl_inr'])}")
         progress = report.get("qualification_progress") or {}
+        if report.get("assessment_delivery"):
+            lines.append(f"Closing assessment · {_h(report['assessment_delivery'])}")
         if progress.get("inventory"):
             inv = progress["inventory"]
             lines.append(f"Verified {inv['total']} · complete {len(inv['complete'])} · incomplete {len(inv['incomplete'])}")
@@ -1115,7 +1141,9 @@ class TelegramService:
             for s in strats:
                 q = s.get("qualification") or {}
                 elig = bool(q.get("stage_a_eligible"))
-                lines.append(f"• <code>{_h(s['strategy_id'])}@{_h(s['version'])}</code>: <b>{_h(q.get('status', 'candidate'))}</b> (StageA=<b>{elig}</b>)")
+                authorization = ("Experimental paper" if s.get("experimental_authorized") else
+                                 "Qualified paper" if s.get("qualified_authorized") else "Paper blocked")
+                lines.append(f"• <code>{_h(s['strategy_id'])}@{_h(s['version'])}</code>: <b>{_h(q.get('status', 'candidate'))}</b> (StageA=<b>{elig}</b>) · {authorization}")
             lines.append("")
             if latest:
                 lines.append(f"<b>Latest Decision</b> (<code>{_h(latest.get('as_of_utc'))}</code>): <b>{_h(latest.get('decision'))}</b>")

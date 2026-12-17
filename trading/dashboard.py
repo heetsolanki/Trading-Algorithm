@@ -11,6 +11,7 @@ import webbrowser
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -91,7 +92,7 @@ class DashboardState:
         disc = discover_candidates(n_bars, b_bars, allow_bsm_proxy=allow_bsm_proxy) if n_bars and b_bars else {}
         with self.lock:
             self.last_discovery = {k: v for k, v in disc.items() if k != "runs"}
-        return {"status": "OK" if any(q["stage_a_eligible"] for q in quals.values()) else "NO ELIGIBLE STRATEGIES",
+        return {"status": "OK" if any(q["stage_a_eligible"] for q in quals.values()) else "NO STAGE A PASSES",
                 "discovery": self.last_discovery, "qualifications": quals}
 
     def _connectivity_clients(self) -> tuple[FyersLiveClient | None, Any]:
@@ -178,7 +179,7 @@ class DashboardState:
         now = datetime.now(timezone.utc)
         mkt = market_phase(now)
         registry_ok = True
-        if allow_probe and self.runtime.qualified_strategy_ids:
+        if allow_probe and self.runtime.paper_strategy_ids:
             registry_ok = any(item["paper_authorized"] for item in self.strategies()["strategies"])
         with self.lock:
             rt = self.runtime.state.to_dict()
@@ -198,8 +199,7 @@ class DashboardState:
                 paper_mode=rt["mode"] == "paper", session_active=session_active,
                 entry_window=mkt["entries_window_open"], current_probes=conn["ready_for_paper"],
                 preflight=rt["pre_market_passed"] and runtime._prepared_mode == "paper",
-                registry_verified=registry_ok and any(runtime.qualification_reports.get(sid, {}).get("policy_sha256") == policy_fingerprint()
-                                      for sid in runtime.qualified_strategy_ids.intersection(runtime._verified))
+                registry_verified=registry_ok and bool(runtime.paper_strategy_ids)
                                   and not runtime._registry_retry,
                 current_pair=runtime.last_poll_minute == minute and not rt["consecutive_data_failures"],
                 mapped_book=any(c.get("instrument_token") for chain in runtime.latest_option_chains.values()
@@ -228,6 +228,7 @@ class DashboardState:
                 "paper_ready": all(checks.values()),
                 "paper_checks": checks,
                 "last_decision_blockers": last_decision.get("blockers", []),
+                "experimental_strategy_ids": sorted(self.runtime.experimental_reports),
                 "qualified_strategy_ids": sorted(self.runtime.qualified_strategy_ids),
                 "paused": rt["paused"],
                 "emergency_stop": rt["emergency_stop"],
@@ -288,6 +289,7 @@ class DashboardState:
             return {
                 "configured": True,
                 "active_position": {
+                    "authorization": pos.authorization,
                     "option_symbol": pos.option_symbol,
                     "side": pos.side,
                     "units": pos.units,
@@ -306,9 +308,16 @@ class DashboardState:
             base = float(APPROVED_POLICY.starting_capital_inr)
             realized = float(mgr.total_realized_pnl) if mgr else 0.0
             equity = base + realized
+            pos = mgr.active_position if mgr else None
+            mark = self.runtime.position_mark
+            unrealized = None
+            if (pos and pos.status == "OPEN" and mark and mark["symbol"] == pos.option_symbol
+                    and timedelta() <= datetime.now(timezone.utc) - datetime.fromisoformat(mark["received"]) < timedelta(minutes=1)):
+                unrealized = str((Decimal(mark["bid"]) - pos.entry_price) * pos.units)
             return {
                 "starting_capital_inr": APPROVED_POLICY.starting_capital_inr,
                 "current_equity_inr": round(equity, 2),
+                "unrealized_gross_pnl_inr": unrealized,
                 "realized_pnl_today_inr": str(mgr.realized_pnl_today) if mgr else "0.00",
                 "total_realized_pnl_inr": str(mgr.total_realized_pnl) if mgr else "0.00",
                 "drawdown_from_baseline_inr": round(max(0.0, base - equity), 2),
@@ -354,6 +363,7 @@ class DashboardState:
                 "provider_operations": operational_summary(self.runtime.state.operational_events, now.date().isoformat(), now),
                 "decisions": list(reversed(self.runtime.state.decision_log[-100:])),
                 "daily_reports": self.runtime.state.daily_reports,
+                "closing_assessments": self.runtime.closing_assessments,
                 "errors": list(reversed(self.runtime.state.errors[-50:])),
             }
 
@@ -371,7 +381,8 @@ class DashboardState:
                 mode = payload.get("mode")
                 if mode not in ("offline", "shadow", "paper"):
                     raise ValueError("Unsupported operating mode")
-                if self.runtime.exec_mgr and self.runtime.exec_mgr.active_position:
+                if (self.runtime.exec_mgr and self.runtime.exec_mgr.active_position
+                        and not (mode == "paper" and self.runtime.state.crash_uncertain)):
                     raise ValueError("Cannot change mode while a position or order is active")
                 if self.runtime.state.mode != mode:
                     self.runtime.state.mode = mode
@@ -539,6 +550,7 @@ def _serve_dashboard(
 
     tg = TelegramService(state)
     state.telegram = tg
+    rt.on_closing_assessment = tg.notify_closing_assessment
     rt.on_tick_event = tg.notify_tick_events
     rt.on_risk_event = tg.observe_risk_state
     rt.on_eod_report = lambda report: tg.notify_eod_report(report, decision_log=list(rt.state.decision_log),
@@ -580,7 +592,9 @@ def _serve_dashboard(
                     sampled = rt.last_poll_minute.astimezone(IST) if rt.last_poll_minute else None
                     at_square_off = (sampled is not None and sampled.date().isoformat() == rt.state.active_session
                                      and sampled.time() >= DEFAULT_SQUARE_OFF)
-                    checkpoint = (rt.state.active_session, at_square_off or rt.state.post_market_done)
+                    report = rt.state.daily_reports.get(rt.state.active_session, {})
+                    checkpoint = (rt.state.active_session, "eod" if rt.state.post_market_done else
+                                  "square_off" if at_square_off else "startup", report.get("report_sha256"))
                     if assessment is not None and assessment.done():
                         try:
                             assessment.result()
@@ -592,7 +606,12 @@ def _serve_dashboard(
                             rt.state.errors.append("Automatic Stage A assessment failed. Inspect the registry and evidence access.")
                         assessment = None
                     if assessment is None and (checkpoint != assessed_checkpoint or rt._registry_retry) and time.monotonic() >= next_assessment:
-                        assessment = assessment_worker.submit(rt.qualify, rt.strategies, changed_only=True)
+                        def assess_checkpoint(requested):
+                            rt.qualify(rt.strategies, changed_only=True)
+                            if requested[1] == "eod":
+                                rt.finalize_closing_assessment(requested[0])
+
+                        assessment = assessment_worker.submit(assess_checkpoint, checkpoint)
                         assessed_checkpoint = checkpoint
                 tg.observe_market_phase()
                 tg.observe_risk_state(rt.state.to_dict(), rt.exec_mgr)

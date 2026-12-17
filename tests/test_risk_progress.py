@@ -101,7 +101,7 @@ class RiskTests(TestCase):
 
     def test_grid_and_configuration_identity(self):
         self.assertEqual([feasibility(s, [30, 65])["feasible_sizes"] for s in default_strategies()],
-                         [[30, 65]] * 4)
+                         [[30, 65]] * 8)
         self.assertEqual(feasibility(default_strategies()[0], [])["status"], "unavailable")
         current = policy_fingerprint()
         for cap in (500, 1000):
@@ -164,6 +164,22 @@ class ResearchTests(TestCase):
         self.assertIn("registry_unavailable", text)
         self.assertIn("unavailable/20", text)
         self.assertNotIn("private", text)
+
+    def test_intraday_growth_preserves_assessed_cohort_and_experimental_authority(self):
+        self.rt.experimental_reports[self.s.strategy_id] = self.report["qualification_sha256"]
+        self.rt.assessment_status[self.s.strategy_id] = "running"
+        snapshot = self.dash.strategies()
+        self.assertEqual(snapshot["theoretical_minimum_sessions"], 10)
+        self.assertFalse(snapshot["live_authorized"])
+        for changes, label in ((dict(total=12), "new_incomplete_evidence"),
+                               (dict(total=360, complete=["2026-12-16"]), "new_complete_sessions")):
+            with patch.object(self.dash, "_inventory", return_value=(snapshot["inventory"] | changes, [65])):
+                row = self.dash.strategies()["strategies"][0]
+                self.assertEqual(row["assessment_status"], label)
+                self.assertEqual(row["qualification"], self.report)
+                self.assertTrue(row["reassessment_running"])
+                self.assertTrue(row["experimental_authorized"])
+                self.assertFalse(row["qualified_authorized"])
 
     def test_stale_evidence_and_performance_are_distinct(self):
         self.report["coverage"]["valid_paired_minutes"] = 90

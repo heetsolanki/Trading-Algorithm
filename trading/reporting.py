@@ -34,6 +34,35 @@ def _fmt_duration(seconds: float | None) -> str:
     return f"{mins}m {secs}s"
 
 
+def performance_sample(trades):
+    pnl = [Decimal(str(t["net_pnl_inr"])) for t in trades]
+    wins = sum(p for p in pnl if p > 0)
+    losses = -sum(p for p in pnl if p < 0)
+    equity = peak = drawdown = Decimal(0)
+    regimes = {}
+    multiples = []
+    for t, p in zip(trades, pnl):
+        equity += p
+        peak = max(equity, peak)
+        drawdown = max(drawdown, peak-equity)
+        regime = t.get("regime") or "unknown"
+        bucket = regimes.setdefault(regime, dict(completed=0, net_pnl_inr="0"))
+        bucket.update(completed=bucket["completed"]+1, net_pnl_inr=str(Decimal(bucket["net_pnl_inr"])+p))
+        risk = Decimal(str(t.get("planned_loss_inr") or 0))
+        if risk > 0:
+            multiples.append(float(p/risk))
+    return dict(completed=len(pnl), net_pnl_inr=str(equity), costs_inr=str(sum(Decimal(str(t.get("costs_inr", 0))) for t in trades)),
+                win_rate=sum(p > 0 for p in pnl)/len(pnl) if pnl else None,
+                expectancy_inr=float(equity/len(pnl)) if pnl else None,
+                profit_factor=float(wins/losses) if losses else None, max_drawdown_inr=str(drawdown),
+                mean_realized_r=sum(multiples)/len(multiples) if multiples else None, by_regime=regimes)
+
+
+def paper_samples(trades):
+    return {kind: performance_sample([t for t in trades if t.get("execution_class", "qualified_paper") == kind])
+            for kind in ("experimental_paper", "qualified_paper")}
+
+
 def build_eod_report(
     *,
     session_date: str,
@@ -283,6 +312,7 @@ def build_eod_report(
         },
         "trades": list(trades),
     }
+    report["paper_execution_samples"] = paper_samples(trades)
     report["report_sha256"] = json_digest(report)
     return report
 

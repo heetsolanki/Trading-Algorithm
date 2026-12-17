@@ -28,10 +28,12 @@ _TABLE_RESTORE_ORDER = (
     "experiment_attempt",
     "strategy_registry",
     "decision_audit",
+    "paper_entry_intent",
     "paper_order_journal",
     "paper_trade_ledger",
     "runtime_control",
     "daily_report",
+    "closing_assessment",
 )
 _SINGLETON_TABLES = {"portfolio_control", "runtime_control"}
 
@@ -113,7 +115,8 @@ def backup_full_system(
 
         # Risk latches, pending audit writes and receipt progress are local checkpoints.
         # A database dump alone cannot reconstruct them after a restore.
-        for item in [var_root / "runtime_state.json", *var_root.glob("daily_report_*.json")]:
+        for item in [var_root / "runtime_state.json", *var_root.glob("daily_report_*.json"),
+                     *var_root.glob("closing_assessment_*.json")]:
             if item.is_file() and not item.is_symlink():
                 data = item.read_bytes()
                 (arch_dest / item.name).write_bytes(data)

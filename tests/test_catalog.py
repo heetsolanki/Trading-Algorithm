@@ -121,8 +121,10 @@ class PostgresCatalogTests(unittest.TestCase):
         at = future_n[-360 + 34].available_at_utc
         self.assertGreater(at, n[-1].available_at_utc)
         before = rt.step_market_tick(at=at - timedelta(minutes=1))
-        self.assertIn("no_stage_a_eligible_strategies", before["blockers"])
+        self.assertIn("no_verified_paper_strategies", before["blockers"])
         broker.place_order.assert_not_called()
+        rt.load_qualifications()
+        self.assertIn(sid, rt.experimental_reports)
         rt._registry_retry = True
         report = rt.qualify(rt.strategies, changed_only=True)[sid]
         self.assertEqual(report["evidence"]["observations"], 3960)
@@ -178,6 +180,132 @@ class PostgresCatalogTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT count(*) FROM trading_audit.paper_trade_ledger").fetchone(), (1,))
             self.assertEqual(conn.execute("SELECT count(*) FROM trading_audit.paper_order_journal").fetchone(), (2,))
 
+    def test_experimental_fill_restart_and_qualified_cohort_isolation(self):
+        from trading.execution import PaperExecutionManager
+        from trading.paper_ledger import evaluate_forward
+        from trading.runtime import TradingRuntime
+        from trading.strategies import VolatilityExpansionBreakout
+        from test_resilience import simulated
+
+        strategy = VolatilityExpansionBreakout()
+        broker = Mock()
+        broker.get_orders.return_value = dict(open=[], executed=[])
+        broker.get_positions.return_value = []
+        broker.place_order.side_effect = [{"id": 301}, {"id": 302}]
+        mgr = PaperExecutionManager(broker)
+        rt = TradingRuntime(mode="paper", var_root=self.temp, use_db=True, strategies=[strategy], execution_manager=mgr)
+        rt.load_qualifications()
+        self.assertNotIn(strategy.strategy_id, rt.qualification_reports)
+        self.assertEqual(rt.paper_strategy_ids, {strategy.strategy_id})
+        self.assertFalse(rt.qualified_strategy_ids)
+        n, b, quotes = simulated()
+        at = n[34].available_at_utc
+        rt.nifty_bars, rt.banknifty_bars = n[:35], b[:35]
+        rt.state.active_session = at.date().isoformat()
+        rt.state.pre_market_passed, rt._prepared_mode = True, "paper"
+        chains = {}
+        for name in SYMBOLS:
+            rows = []
+            for side in ("CE", "PE"):
+                symbol = f"NSE:{name}TEST{side}"
+                token = str(501 + len(rt.contracts))
+                spec = dict(strike=24050, expiry="2026-03-31", lot_size=65, fy_token=token, master_sha256="a"*64)
+                rt.contracts[symbol], rt.instrument_tokens[symbol] = spec, token
+                rows.append(quotes["NSE:NIFTYTESTCE"][at] | spec | dict(side=side, symbol=symbol, instrument_token=token))
+            chains[name] = dict(underlying=name, observed_at_utc=at.isoformat(), contracts=rows)
+        rt.state.paused = True
+        self.assertIn("runtime_paused", rt.step_market_tick(at=at, option_chains=chains)["blockers"])
+        broker.place_order.assert_not_called()
+        rt.state.paused = False
+        entry = rt.step_market_tick(at=at, option_chains=chains)
+        self.assertEqual(entry["execution"]["execution_class"], "experimental_paper", entry)
+        pos = mgr.active_position
+        self.assertIsNone(pos.stage_a_sha256)
+        broker.get_orders.return_value["open"] = [dict(id=301, type="BUY", status="PENDING", duration="MIS",
+                                                       qty=pos.units, instrumentToken=pos.instrument_token)]
+        self.assertIn("duplicate_entry_minute", rt.step_market_tick(at=at, option_chains=chains)["blockers"])
+        broker.place_order.assert_called_once()
+        recovered = PaperExecutionManager(broker)
+        reboot = TradingRuntime(mode="paper", var_root=self.temp, execution_manager=recovered, strategies=[strategy], use_db=True)
+        self.assertTrue(reboot.detect_uncertain_restart())
+        self.assertEqual(pos.authorization, recovered.active_position.authorization)
+        self.assertEqual(mgr.submitted_intents, recovered.submitted_intents)
+        # Registry changes after entry cannot promote the close.
+        with catalog.database() as conn:
+            conn.execute("UPDATE trading_audit.strategy_registry SET lifecycle_state='suspended'")
+        reboot.load_qualifications()
+        self.assertFalse(reboot.paper_strategy_ids)
+        buy = dict(id=301, type="BUY", status="COMPLETE", duration="MIS", qty=pos.units,
+                   price=float(pos.entry_price), instrumentToken=pos.instrument_token)
+        broker.get_orders.return_value["open"] = []
+        broker.get_orders.return_value["executed"] = [buy]
+        broker.get_positions.return_value = [dict(instrumentToken=pos.instrument_token, duration="MIS", qty=pos.units)]
+        recovered.manage_open_position(46, at + timedelta(minutes=1))
+        broker.get_orders.return_value["executed"].append(buy | dict(id=302, type="SELL", price=46))
+        broker.get_positions.return_value = []
+        reboot.monitor_position(at + timedelta(minutes=2))
+        reboot._sync_closes()
+        self.assertEqual(recovered.completed_trades[0]["execution_class"], "experimental_paper")
+        with catalog.database() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM trading_audit.paper_order_journal").fetchone(), (2,))
+            forward = evaluate_forward(conn, strategy.strategy_id, strategy.version, "b"*64)
+            self.assertEqual(forward["observed_paper_trades"], 0)
+
+        from trading.paper_ledger import record_close, reserve_entry
+        with catalog.database() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM trading_audit.paper_entry_intent").fetchone(), (1,))
+            with self.assertRaisesRegex(ValueError, "already reserved"):
+                reserve_entry(conn, pos.intent_id, pos.authorization)
+            relabeled = recovered.completed_trades[0] | dict(execution_class="qualified_paper", stage_a_sha256="b"*64)
+            with self.assertRaisesRegex(ValueError, "disagrees with entry"):
+                record_close(conn, relabeled)
+
+            conn.execute("UPDATE trading_audit.paper_order_journal SET price=price+1 WHERE side='SELL'")
+            with self.assertRaisesRegex(ValueError, "fill verification"):
+                record_close(conn, recovered.completed_trades[0])
+
+    def test_paper_provenance_upgrade_preserves_version_eight_rows(self):
+        with catalog.database() as conn:
+            catalog._schema(conn, install=True, attempts=True)
+            script = catalog.AUTONOMOUS_MIGRATION.read_text(encoding="utf-8")
+            conn.execute(script)
+            conn.execute("INSERT INTO trading_audit.migration VALUES (8,%s)", (catalog.digest(script.encode()),))
+            intent = uuid4()
+            payload = {"stage_a_sha256": "a"*64}
+            conn.execute("""INSERT INTO trading_audit.paper_trade_ledger
+                         (intent_id,strategy_id,strategy_version,option_symbol,net_pnl_inr,gross_pnl_inr,costs_inr,
+                          exit_reason,closed_at_utc,payload)
+                         VALUES (%s,'legacy','1','fixture',10,15,5,'target',%s,%s)""",
+                         (intent, self.cutoff, json.dumps(payload)))
+            for _ in range(2):
+                catalog._schema(conn, install=True, autonomous=True)
+                self.assertEqual(conn.execute("SELECT intent_id,payload FROM trading_audit.paper_trade_ledger").fetchall(),
+                                 [(intent, payload)])
+                self.assertEqual(conn.execute("SELECT max(version) FROM trading_audit.migration").fetchone(), (9,))
+
+    def test_restricted_and_corrupted_registrations_are_not_reenrolled(self):
+        from trading.runtime import TradingRuntime
+        rt = TradingRuntime(var_root=self.temp, use_db=True)
+        rt.load_qualifications()
+        self.assertEqual(len(rt.paper_strategy_ids), 8)
+        with catalog.database() as conn:
+            for strategy, state in zip(rt.strategies, ("restricted", "retired", "suspended")):
+                conn.execute("UPDATE trading_audit.strategy_registry SET lifecycle_state=%s WHERE strategy_id=%s",
+                             (state, strategy.strategy_id))
+            conn.execute("""UPDATE trading_audit.strategy_registry SET qualification_report =
+                          qualification_report - 'policy_sha256' WHERE strategy_id=%s""", (rt.strategies[3].strategy_id,))
+        rt.load_qualifications()
+        self.assertEqual(rt.paper_strategy_ids, {s.strategy_id for s in rt.strategies[4:]})
+        rt.qualify(rt.strategies, changed_only=True)
+        self.assertEqual(rt.paper_strategy_ids, {s.strategy_id for s in rt.strategies[4:]})
+        self.assertEqual(rt.assessment_status[rt.strategies[3].strategy_id], "verification_failed")
+        (self.temp / "live").mkdir(exist_ok=True)
+        (self.temp / "live" / "paired_damaged.json").write_text("{}")
+        with self.assertRaisesRegex(ValueError, "Rejected paired evidence"):
+            rt.qualify(rt.strategies, changed_only=True)
+        self.assertFalse(rt.paper_strategy_ids)
+        self.assertTrue(rt._registry_retry)
+
     def test_candidate_reassessment_archives_previous_policy_and_does_not_grant_entry(self):
         from trading.runtime import TradingRuntime
         from trading.costs import policy_fingerprint
@@ -197,6 +325,34 @@ class PostgresCatalogTests(unittest.TestCase):
         self.assertEqual(json.loads(file.read_bytes())["report"], old)
         self.assertEqual(registry_snapshot([s])[s.strategy_id]["report"], refreshed)
         self.assertFalse(rt.qualified_strategy_ids)
+
+    def test_closing_assessment_supplement_is_bound_to_immutable_eod(self):
+        from trading.runtime import TradingRuntime
+        rt = TradingRuntime(var_root=self.temp, use_db=True)
+        strategy = rt.strategies[0]
+        rt.qualify([strategy])
+        day = self.day.isoformat()
+        report = rt.run_post_market(self.cutoff.replace(hour=15, minute=31), create_backup=False)
+        self.assertEqual(report["assessment_delivery"], "pending")
+        path = self.temp / f"daily_report_{day}.json"
+        original = path.read_bytes()
+        rt.finalize_closing_assessment(day)
+        supplement = rt.closing_assessments[day]
+        self.assertEqual(supplement["assessments"][strategy.strategy_id]["status"], "completed")
+        self.assertEqual(supplement["report_sha256"], report["report_sha256"])
+        rt.finalize_closing_assessment(day)
+        self.assertEqual(path.read_bytes(), original)
+        with catalog.database() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM trading_audit.closing_assessment").fetchone(), (1,))
+
+    def test_completed_assessment_needs_no_supplement(self):
+        from trading.runtime import TradingRuntime
+        rt = TradingRuntime(var_root=self.temp, use_db=True)
+        rt.qualify(rt.strategies)
+        report = rt.run_post_market(self.cutoff.replace(hour=15, minute=31), create_backup=False)
+        self.assertEqual(report["assessment_delivery"], "completed")
+        rt.finalize_closing_assessment(self.day.isoformat())
+        self.assertFalse(rt.closing_assessments)
 
     def test_decision_outage_survives_restart_and_replays_once(self):
         from trading.runtime import TradingRuntime

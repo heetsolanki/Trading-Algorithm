@@ -120,7 +120,7 @@ class IntegrationTests(unittest.TestCase):
         tick = self.rt.advance_session(NOW)
         self.assertIn("pre_market_checks_required", tick["blockers"])
         self.assertIn("runtime_paused", tick["blockers"])
-        self.assertIn("no_stage_a_eligible_strategies", tick["blockers"])
+        self.assertIn("no_verified_paper_strategies", tick["blockers"])
         broker.place_order.assert_not_called()
         self.rt.emergency_shutdown()
         end = OPEN.replace(hour=15)
@@ -174,8 +174,10 @@ class IntegrationTests(unittest.TestCase):
         s = self.rt.strategies[0]
         evidence = {"sessions": ["fixture"]}
         from trading.session_evidence import ASSESSMENT_VERSION
+        from dataclasses import asdict
+        from trading.validation import DEFAULT_CRITERIA
         report = dict(strategy_id=s.strategy_id, strategy_version=s.version, parameters=s.parameters,
-                      policy_sha256=policy_fingerprint(), assessment_version=ASSESSMENT_VERSION,
+                      criteria=asdict(DEFAULT_CRITERIA), policy_sha256=policy_fingerprint(), assessment_version=ASSESSMENT_VERSION,
                       checks={"observed_option_data": True}, stage_a_eligible=True, status="STAGE_A_ELIGIBLE",
                       data_fidelity="observed_option_series", lifecycle_state="paper_entry_eligible",
                       evidence=evidence)
@@ -315,7 +317,7 @@ class IntegrationTests(unittest.TestCase):
         rt.contracts = {"NSE:" + name + "TEST" + side: dict(strike=11, expiry="2026-03-10", lot_size=1,
                         fy_token="999", master_sha256="fixture") for name in SYMBOLS for side in ("CE", "PE")}
         symbol = "NSE:NIFTYTESTCE"
-        candidate = dict(selected_opportunity=dict(option_symbol=symbol, entry_ask="1.05", stop_bid="0.80",
+        candidate = dict(selected_opportunity=dict(option_symbol=symbol, underlying="NIFTY", planned_loss_inr="1", entry_ask="1.05", stop_bid="0.80",
                                                    target_bid="2", lots=1, lot_size=1),
                          signals_considered=[{"side": "CE"}], blockers=[], rejected_alternatives=[])
         with (patch("trading.live_data.datetime", wraps=datetime) as clock,
@@ -323,7 +325,7 @@ class IntegrationTests(unittest.TestCase):
             clock.now.return_value = NOW
             tick = rt.poll_live_tick(NOW)
             self.assertEqual(score.call_count, len(rt.strategies))
-            self.assertIn("no_stage_a_eligible_strategies", tick["blockers"])
+            self.assertIn("no_verified_paper_strategies", tick["blockers"])
             self.assertIsNone(tick["execution"])
             self.assertEqual(tick["research"]["strategies"][0]["selected"]["option_symbol"], symbol)
             later = NOW + timedelta(minutes=1)

@@ -9,6 +9,7 @@ from typing import Sequence
 from .archive import json_digest
 from .costs import CostSchedule, DEFAULT_COST_SCHEDULE, build_costed_long_lot
 from .history import SYMBOLS
+from .option_confirmation import confirm
 from .policy import APPROVED_POLICY, OPTION_TICK as TICK, assess_long_position
 from .schedule import market_phase
 from .strategies import Strategy, StrategySignal
@@ -110,6 +111,7 @@ def _select_strikes_for_signal(
 
         eligible.append({
             "symbol": sym,
+            "premium_samples": c.get("premium_samples", []),
             "instrument_token": c.get("instrument_token"),
             "underlying": signal.underlying,
             "side": signal.option_side,
@@ -179,6 +181,7 @@ def score_opportunities(
         if snap.get("completed_today", 0) >= APPROVED_POLICY.max_completed_trades_per_day:
             blockers.append("max_daily_trades_reached")
 
+    confirmations = []
     eligible_options = 0
     signals_considered: list[dict] = []
     scored_candidates: list[dict] = []
@@ -239,9 +242,17 @@ def score_opportunities(
                     limits=(portfolio_state or {}).get("limits"),
                 )
                 eligible_options += len(eligible_strikes)
-                rejected_alternatives.extend(rej_strikes)
+                rejected_alternatives.extend(dict(r, strategy_id=sig.strategy_id) for r in rej_strikes)
 
                 for opt in eligible_strikes:
+                    if getattr(strat, "confirmation", None):
+                        confirmation = confirm(strat.confirmation, opt["premium_samples"], strat.parameters)
+                        confirmations.append(dict(strategy_id=sig.strategy_id, symbol=opt["symbol"], **confirmation))
+                        if not confirmation["passed"]:
+                            rejected_alternatives.append(dict(strategy_id=sig.strategy_id, symbol=opt["symbol"],
+                                                              reason=confirmation["reason"], confirmation=confirmation))
+                            continue
+                        opt["confirmation"] = confirmation
                     rr_norm = min(1.0, opt["net_reward_to_risk"] / 4.0)
                     opp_score = (
                         0.35 * sig.confidence
@@ -266,7 +277,7 @@ def score_opportunities(
                         "spot": spot,
                     })
 
-    scored_candidates.sort(key=lambda item: item["score"], reverse=True)
+    scored_candidates.sort(key=lambda item: (-item["score"], item["signal"].strategy_id, item["option"]["symbol"]))
     selected = scored_candidates[0] if scored_candidates else None
 
     for alt in scored_candidates[1:]:
@@ -274,7 +285,8 @@ def score_opportunities(
             "strategy_id": alt["signal"].strategy_id,
             "symbol": alt["option"]["symbol"],
             "score": alt["score"],
-            "reason": "outscored_by_stronger_opportunity",
+            "reason": ("stable_identity_tiebreak" if alt["score"] == selected["score"]
+                       else "outscored_by_stronger_opportunity"),
         })
 
     if selected is None:
@@ -298,8 +310,11 @@ def score_opportunities(
         },
         "signals_considered": signals_considered,
         "eligible_options": eligible_options,
+        "confirmations": confirmations,
         "selected_opportunity": (
             {
+                "selection_rule": "highest score, then strategy ID and option symbol ascending",
+                "confirmation": selected["option"].get("confirmation"),
                 "opportunity_score": selected["score"],
                 "strategy_id": selected["signal"].strategy_id,
                 "strategy_version": selected["signal"].strategy_version,
@@ -330,7 +345,7 @@ def score_opportunities(
             if selected
             else None
         ),
-        "rejected_alternatives": rejected_alternatives[:25],
+        "rejected_alternatives": rejected_alternatives,
     }
     return {
         **decision_payload,

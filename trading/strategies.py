@@ -454,6 +454,45 @@ class LogisticEnsembleStrategy:
         )
 
 
+def paper_registration(strategy, policy):
+    body = dict(kind="experimental_registration", strategy_id=strategy.strategy_id,
+                strategy_version=strategy.version, parameters=strategy.parameters, policy_sha256=policy)
+    return dict(**body, registration_sha256=json_digest(body))
+
+
+class OptionConfirmed:
+    def __init__(self, *, warmup_minutes=5, **parameters):
+        super().__init__(**parameters)
+        if type(warmup_minutes) is not int or warmup_minutes not in (4, 5):
+            raise ValueError("Confirmation requires four or five consecutive observed minutes")
+        self.parameters = {**self.parameters, "warmup_minutes": warmup_minutes}
+        self.description += " with independent executable premium confirmation"
+
+
+class DualMomentum(OptionConfirmed, MtfMomentumBreakout):
+    strategy_id = "mtf_momentum_dual_v1"
+    baseline_id = MtfMomentumBreakout.strategy_id
+    confirmation = "momentum"
+
+
+class DualExpansion(OptionConfirmed, VolatilityExpansionBreakout):
+    strategy_id = "vol_expansion_dual_v1"
+    baseline_id = VolatilityExpansionBreakout.strategy_id
+    confirmation = "expansion"
+
+
+class DualReversion(OptionConfirmed, MeanReversionExhaustion):
+    strategy_id = "mean_reversion_dual_v1"
+    baseline_id = MeanReversionExhaustion.strategy_id
+    confirmation = "reversion"
+
+
+class DualDivergence(OptionConfirmed, CrossIndexDivergence):
+    strategy_id = "cross_index_div_dual_v1"
+    baseline_id = CrossIndexDivergence.strategy_id
+    confirmation = "divergence"
+
+
 def default_strategies() -> list[Strategy]:
     """Return the built-in deterministic strategy library."""
     return [
@@ -461,4 +500,5 @@ def default_strategies() -> list[Strategy]:
         VolatilityExpansionBreakout(),
         MeanReversionExhaustion(),
         CrossIndexDivergence(),
+        DualMomentum(), DualExpansion(), DualReversion(), DualDivergence(),
     ]

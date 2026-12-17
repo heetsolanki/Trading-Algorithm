@@ -71,6 +71,8 @@ def walk_forward_validate(
     minimum_oos: int = 0,
     before_holdout=None,
     development_ready: bool = True,
+    oos_thresholds=None,
+    development_intel=None,
 ) -> dict:
     """Perform chronological expanding walk-forward validation + strict untouched holdout split."""
     n_days = _split_sessions(nifty_1m)
@@ -101,6 +103,7 @@ def walk_forward_validate(
             strategy,
             n_days[eval_day],
             b_days[eval_day],
+            intel_by_ts=development_intel,
             option_series=option_series,
             allow_bsm_proxy=allow_bsm_proxy,
         )
@@ -122,6 +125,8 @@ def walk_forward_validate(
     metrics = dict(oos_trade_count=len(oos_trades), oos_net_pnl_inr=float(total),
                    oos_expectancy_inr=float(total / len(oos_trades)) if oos_trades else 0.0,
                    oos_t_stat=_t_stat(oos_pnls), positive_fold_ratio=pos_folds / len(folds) if folds else 0.0)
+    if oos_thresholds and any(metrics[k] < value for k, value in oos_thresholds.items()):
+        development_ready = False
     if len(oos_trades) < minimum_oos or not development_ready or any(f["missing_marks"] for f in folds):
         return {
             "status": "INSUFFICIENT DATA",
@@ -250,6 +255,17 @@ def qualify_strategy_stage_a(
         allow_bsm_proxy=allow_bsm_proxy,
         intel_by_ts=cache,
     )
+    # Multiple-testing adjustment: inflate required t-statistic as sqrt(2 * ln(max(trials, 1))).
+    trials = max(1, int(trials_tested))
+    adjusted_t_threshold = criteria.min_t_stat_base + 0.5 * math.sqrt(2.0 * math.log(trials))
+
+    bt_metrics = bt.get("metrics", {})
+    pf_ok = float(bt_metrics.get("profit_factor", 0.0)) >= criteria.min_profit_factor
+    dd_ok = (
+        bt["trade_count"] > 0 and not bt.get("missing_option_marks") and "max_drawdown_inr" in bt_metrics
+        and not bt_metrics.get("drawdown_breached", False)
+        and float(bt_metrics.get("max_drawdown_inr", 0.0)) < criteria.max_drawdown_inr
+    )
     wf = walk_forward_validate(
         strategy,
         nifty_1m,
@@ -258,14 +274,13 @@ def qualify_strategy_stage_a(
         allow_bsm_proxy=allow_bsm_proxy,
         minimum_oos=criteria.min_oos_trades_stage_a,
         before_holdout=before_holdout,
-        development_ready=(len(dev) > criteria.min_walk_forward_folds and not bt.get("missing_option_marks")
+        oos_thresholds=dict(oos_expectancy_inr=criteria.min_oos_expectancy_inr,
+                            oos_t_stat=adjusted_t_threshold, positive_fold_ratio=criteria.min_positive_fold_ratio),
+        development_intel=cache,
+        development_ready=(sens["stable"] and pf_ok and dd_ok and len(dev) > criteria.min_walk_forward_folds
                            and not any(v["missing_marks"] for v in sens["variants"])
-                           and sens["status"] != "INSUFFICIENT DATA" and bool(option_series)),
+                           and bool(option_series) and bt.get("data_fidelity") == "observed_option_series"),
     )
-
-    # Multiple-testing adjustment: inflate required t-statistic as sqrt(2 * ln(max(trials, 1))).
-    trials = max(1, int(trials_tested))
-    adjusted_t_threshold = criteria.min_t_stat_base + 0.5 * math.sqrt(2.0 * math.log(trials))
 
     has_observed_options = (
         bool(option_series) and bt.get("data_fidelity") == "observed_option_series"
@@ -288,13 +303,6 @@ def qualify_strategy_stage_a(
         and float(holdout_metrics.get("net_pnl_inr", -1.0)) > 0.0
     )
 
-    bt_metrics = bt.get("metrics", {})
-    pf_ok = float(bt_metrics.get("profit_factor", 0.0)) >= criteria.min_profit_factor
-    dd_ok = (
-        bt["trade_count"] > 0 and not bt.get("missing_option_marks") and "max_drawdown_inr" in bt_metrics
-        and not bt_metrics.get("drawdown_breached", False)
-        and float(bt_metrics.get("max_drawdown_inr", 0.0)) < criteria.max_drawdown_inr
-    )
     sens_ok = sens["stable"]
 
     checks = {
@@ -375,6 +383,7 @@ def qualify_strategy_stage_b(
             "stage_b_qualified": False,
             "reason": "Strategy has not passed Stage A paper-entry eligibility",
         }
+    paper_trades = [t for t in paper_trades if t.get("execution_class", "qualified_paper") == "qualified_paper"]
     n = len(paper_trades)
     if n < criteria.min_paper_trades_stage_b:
         return {

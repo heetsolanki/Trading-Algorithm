@@ -17,7 +17,7 @@ from .validation import DEFAULT_CRITERIA, qualify_strategy_stage_a
 
 
 MINUTE = timedelta(minutes=1)
-ASSESSMENT_VERSION = 4
+ASSESSMENT_VERSION = 5
 
 
 def validate_chains(chains, at):
@@ -48,7 +48,7 @@ def record_observation(client, bars, chains, at):
             raise ValueError("Stale candle")
         candles[name] = [int(bar.start_utc.timestamp()), bar.open, bar.high, bar.low, bar.close, bar.volume]
     if client.snapshot_dir is not None:
-        client._save_snapshot("paired", dict(source="FYERS_HISTORY_AND_BOOK", as_of=at.isoformat(),
+        return client._save_snapshot("paired", dict(source="FYERS_HISTORY_AND_BOOK", as_of=at.isoformat(),
                                              candles=candles, chains=chains))
 
 

@@ -12,6 +12,7 @@ from .costs import policy_fingerprint
 from .feasibility import price_grid
 from .history import SYMBOLS
 from .indicators import build_market_intelligence
+from .option_confirmation import PremiumHistory
 from .opportunity import _select_strikes_for_signal, score_opportunities
 from .policy import APPROVED_POLICY, remaining_limits
 from .session_evidence import read_paired_minutes, session_coverage
@@ -63,6 +64,7 @@ def compare(root):
     for day, minutes in sorted(days.items()):
         detail = session_coverage(day, minutes, rejected.get(day, 0))
         result["coverage"].append(detail)
+        history = PremiumHistory()
         previous = None
         for start, (at, _, bars, quotes) in sorted(minutes.items()):
             if previous is None or start - previous != timedelta(minutes=1):
@@ -74,7 +76,9 @@ def compare(root):
                 contracts = [c for symbol, c in quotes.items() if symbol.startswith("NSE:" + name)
                              and not c["exit_only"]]
                 sizes.update(c["lot_size"] for c in contracts)
-                chains[name] = dict(contracts=contracts)
+                marks = [c for symbol, c in quotes.items() if symbol.startswith("NSE:" + name) and c["exit_only"]]
+                chains[name] = dict(contracts=contracts, exit_marks=marks)
+            chains = history.observe(at, chains)
             intel = build_market_intelligence(histories["NIFTY"][-240:], histories["BANKNIFTY"][-240:], at)
             for s in strategies:
                 for cap in caps:

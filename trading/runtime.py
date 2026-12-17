@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -18,11 +19,12 @@ from .archive import json_digest
 from .costs import policy_fingerprint
 from .backup import backup_full_system, disk_health
 from .contracts import session_contracts
-from .execution import MegaBullExecutionError, MegaBullNetworkError, PaperExecutionManager
-from .paper_ledger import evaluate_forward, record_close
+from .execution import TrackedPosition, MegaBullExecutionError, MegaBullNetworkError, PaperExecutionManager
+from .paper_ledger import evaluate_forward, record_close, reserve_entry
 from .history import IST, SYMBOLS
 from .indicators import Bar, build_market_intelligence
 from .live_data import FyersLiveClient, LiveDataError, check_connectivity, executable_quote, read_megabull_account
+from .option_confirmation import PremiumHistory
 from .opportunity import score_opportunities
 from .operations import operational_summary
 from .session_evidence import ASSESSMENT_VERSION, assess, load_observations, record_observation, validate_chains
@@ -31,7 +33,8 @@ from .progress import inventory_summary, qualification_snapshot
 from .reporting import build_eod_report
 from .schedule import market_phase
 from .shadow_research import research_tick
-from .strategies import Strategy, default_strategies
+from .strategies import Strategy, default_strategies, paper_registration
+from .validation import DEFAULT_CRITERIA
 
 
 @contextmanager
@@ -142,6 +145,7 @@ class TradingRuntime:
         self._attempt_minute = None
         self._attempt_count = 0
         self._pending_order = False
+        self._saved_position = None
         self._verified = {}
         self.contracts = {}
         self.instrument_tokens = {}
@@ -165,16 +169,24 @@ class TradingRuntime:
         self._eod_retries = 0
         self._research_lock = threading.Lock()
         self._research_pending = {}
+        self.research_portfolios = {}
+        self.premium_history = PremiumHistory()
         self.strategies: list[Strategy] = list(strategies) if strategies is not None else default_strategies()
-        # Paper entries require explicit Stage A / Stage B qualification with observed option evidence.
+        self.experimental_reports = {}
+        self.entry_intent = None
+        self.closing_assessments = {}
+        self.on_closing_assessment = None
         self.qualified_strategy_ids: set[str] = set()
         self.qualification_reports: dict[str, dict] = {}
         self.fyers = fyers_client
         self.exec_mgr = execution_manager
+        if self.exec_mgr:
+            self.exec_mgr.before_exit = self.save_state
         self.var_root = var_root
         self.use_db = bool(os.environ.get("PGDATABASE")) if use_db is None else use_db
         self.nifty_bars: list[Bar] = []
         self.banknifty_bars: list[Bar] = []
+        self.position_mark = None
         self.latest_intel: dict | None = None
         self.latest_option_chains: dict[str, dict] = {}
         self.state_file = var_root / "runtime_state.json"
@@ -182,17 +194,61 @@ class TradingRuntime:
         self.on_eod_report = None
         self.on_risk_event = None
 
-    def _registry_rows(self):
+    @property
+    def paper_strategy_ids(self):
+        return set(self.experimental_reports) | self.qualified_strategy_ids.intersection(self._verified)
+
+    def _allow_candidate(self, strategy, report):
+        sid = strategy.strategy_id
+        if (self.use_db and report.get("status") in ("INSUFFICIENT DATA", "REJECTED")
+                and not report.get("coverage", {}).get("rejected_snapshots")
+                and not report.get("holdout_reserved") and report.get("stage_a_eligible") is False):
+            self.experimental_reports[sid] = report["qualification_sha256"]
+        else:
+            self.experimental_reports.pop(sid, None)
+
+    def _registry_rows(self, *, enroll=False):
         if not self.use_db:
             return {}
         from .catalog import _schema, database
         with database() as conn:
             _schema(conn, install=True, autonomous=True)
+            if enroll:
+                from psycopg.types.json import Jsonb
+                library = {s.strategy_id: s for s in default_strategies()}
+                for strategy in self.strategies:
+                    reference = library.get(strategy.strategy_id)
+                    if (reference is None or type(strategy) is not type(reference) or strategy.version != reference.version
+                            or strategy.parameters != reference.parameters):
+                        continue
+                    registration = paper_registration(strategy, policy_fingerprint())
+                    conn.execute("""INSERT INTO trading_audit.strategy_registry
+                                 (strategy_id,strategy_version,lifecycle_state,parameters,qualification_report)
+                                 VALUES (%s,%s,'candidate',%s,%s) ON CONFLICT DO NOTHING""",
+                                 (strategy.strategy_id, strategy.version, Jsonb(strategy.parameters), Jsonb(registration)))
             rows = conn.execute("""SELECT strategy_id, strategy_version, lifecycle_state, parameters,
                                    qualification_sha256, qualification_report, updated_at
                                    FROM trading_audit.strategy_registry""").fetchall()
-        self.assessment_time = {(r[0], r[1]): r[6].isoformat() for r in rows}
+        self.assessment_time = {(r[0], r[1]): r[6].isoformat() for r in rows if r[4]}
         return {(r[0], r[1]): r[2:6] for r in rows}
+
+    @contextmanager
+    def _entry_registry_guard(self, sid, version, expected, intent, authorization):
+        """Serialize the final paper write with registry transitions and operator restrictions."""
+        if not self.use_db:
+            yield
+            return
+        from .catalog import database
+        with database() as conn:
+            row = conn.execute("""SELECT lifecycle_state, parameters, qualification_sha256, qualification_report
+                                  FROM trading_audit.strategy_registry WHERE strategy_id=%s AND strategy_version=%s
+                                  FOR SHARE NOWAIT""", (sid, version)).fetchone()
+            if row != expected:
+                raise ValueError("Paper authorization changed during preflight")
+            # Commit the claim before transmission, retaining the registry lock until acknowledgement.
+            with database() as journal:
+                reserve_entry(journal, intent, authorization)
+            yield
 
     def _forward_check(self, sid, version, sha):
         if not self.use_db:
@@ -209,7 +265,7 @@ class TradingRuntime:
         return report["status"] != "SUSPENDED"
 
     def _sync_closes(self):
-        """Only broker-confirmed closes can reach Stage B. Replay is idempotent after a lost commit reply."""
+        """Persist both classes and check the qualified cohort after a confirmed close."""
         if not self.use_db or not self.exec_mgr:
             return
         trades = list(self.exec_mgr.completed_trades)
@@ -251,6 +307,7 @@ class TradingRuntime:
         if strategy is None:
             raise ValueError("Unknown strategy")
         self._verify_report(qualification_report, strategy)
+        self.experimental_reports.pop(sid, None)
         self._persist_strategy_qualification(qualification_report)
         allowed = self._forward_check(sid, strategy.version, qualification_report["qualification_sha256"])
         with self.lock:
@@ -261,33 +318,49 @@ class TradingRuntime:
                 self.qualified_strategy_ids.discard(sid)
 
     def load_qualifications(self):
-        """A candidate, suspended, corrupt or unverifiable row never grants authorization."""
+        """Verify experimental registration and formal qualification independently."""
         with self.lock:
+            self.experimental_reports.clear()
             self._verified.clear()
             self.qualified_strategy_ids.clear()
             self.qualification_reports.clear()
             self.forward_reports.clear()
             self._registry_retry = False
         try:
-            rows = self._registry_rows()
+            rows = self._registry_rows(enroll=True)
             self._sync_closes()
         except Exception:
             self._registry_retry = True
             self.state.errors.append("Qualification registry unavailable. Check local PostgreSQL.")
             return
+        archive = None
         for strategy in self.strategies:
             sid = strategy.strategy_id
             row = rows.get((sid, strategy.version))
             if not row:
                 continue
             state, params, sha, report = row
-            if (report or {}).get("holdout_reserved"):
+            if not isinstance(report, dict):
+                self.assessment_status[sid] = "verification_failed"
+                continue
+            if report.get("holdout_reserved"):
                 self.assessment_status[sid] = "interrupted_holdout_locked"
                 continue
             if state not in ("candidate", "paper_entry_eligible"):
                 self.assessment_status[sid] = "restricted"
                 continue
             try:
+                if (report or {}).get("kind") == "experimental_registration":
+                    if (state != "candidate" or sha is not None or params != strategy.parameters
+                            or report != paper_registration(strategy, policy_fingerprint())):
+                        raise ValueError("Invalid experimental registration")
+                    if archive is None:
+                        archive = load_observations(self.var_root / "live")[3:]
+                    if archive[1]["rejected_snapshots"]:
+                        raise ValueError("Rejected evidence requires review")
+                    self.experimental_reports[sid] = report["registration_sha256"]
+                    self.assessment_status[sid] = "pending"
+                    continue
                 if (params != strategy.parameters or not report or sha != report["qualification_sha256"]
                         or state != report["lifecycle_state"] or report["strategy_id"] != sid
                         or report["strategy_version"] != strategy.version or report["parameters"] != params
@@ -295,16 +368,30 @@ class TradingRuntime:
                         or sha != json_digest({k: v for k, v in report.items() if k != "qualification_sha256"})):
                     raise ValueError
                 if (report.get("policy_sha256") != policy_fingerprint()
-                        or report.get("assessment_version") != ASSESSMENT_VERSION):
+                        or report.get("assessment_version") != ASSESSMENT_VERSION
+                        or report.get("criteria") != asdict(DEFAULT_CRITERIA)):
                     self.assessment_status[sid] = ("stale_frozen_holdout" if report.get("walk_forward", {}).get("holdout_sessions")
                                                    else "reassessment_required")
                     self.qualification_reports[sid] = report
                     continue
+                if state == "candidate":
+                    if archive is None:
+                        archive = load_observations(self.var_root / "live")[3:]
+                    prior = report["evidence"]
+                    evidence, coverage = archive
+                    if (coverage["rejected_snapshots"] or not set(prior["sessions"]) <= set(evidence["sessions"])
+                            or (prior["sessions"] == evidence["sessions"] and prior != evidence)
+                            or (prior["sessions"] != evidence["sessions"] and prior["sessions"]
+                                and load_observations(self.var_root / "live", prior["sessions"])[3] != prior)
+                            or report.get("coverage", {}).get("valid_paired_minutes", 0) > coverage["valid_paired_minutes"]):
+                        raise ValueError("Candidate evidence integrity failure")
                 if state == "paper_entry_eligible":
                     self._verify_report(report, strategy)
                 allowed = state == "paper_entry_eligible" and self._forward_check(sid, strategy.version, sha)
                 with self.lock:
                     self.qualification_reports[sid] = report
+                    if state == "candidate":
+                        self._allow_candidate(strategy, report)
                     if allowed:
                         self.qualified_strategy_ids.add(sid)
                     self.assessment_status[sid] = "completed"
@@ -322,6 +409,11 @@ class TradingRuntime:
             observations = load_observations(self.var_root / "live")
             results = {}
             rows = self._registry_rows()
+            if self.use_db and observations[4].get("rejected_snapshots"):
+                self.experimental_reports.clear()
+                self.qualified_strategy_ids.clear()
+                self._registry_retry = True
+                raise ValueError("Rejected paired evidence requires verification before assessment")
             if not self.use_db and observations[0]:
                 raise ValueError("Configure PGDATABASE before evaluating a Stage A holdout")
             for strategy in strategies:
@@ -329,13 +421,21 @@ class TradingRuntime:
                 existing = rows.get((sid, strategy.version))
                 if existing and existing[0] not in ("candidate", "paper_entry_eligible"):
                     self.assessment_status[sid] = "restricted"
+                    self.experimental_reports.pop(sid, None)
                     self.qualified_strategy_ids.discard(sid)
                     if changed_only:
                         continue
                     raise ValueError(f"{sid} registry lifecycle is restricted")
+                if existing and (existing[1] != strategy.parameters or not isinstance(existing[3], dict)
+                                 or self.assessment_status.get(sid) == "verification_failed"):
+                    self.experimental_reports.pop(sid, None)
+                    self.qualified_strategy_ids.discard(sid)
+                    self.assessment_status[sid] = "verification_failed"
+                    continue
                 prior = (existing[3] or {}) if existing else {}
                 if prior.get("holdout_reserved"):
                     self.assessment_status[sid] = "interrupted_holdout_locked"
+                    self.experimental_reports.pop(sid, None)
                     self.qualified_strategy_ids.discard(sid)
                     if changed_only:
                         continue
@@ -364,6 +464,7 @@ class TradingRuntime:
                     continue
 
                 def reserve(days):
+                    self.experimental_reports.pop(sid, None)
                     self._reserve_holdout(strategy, observations[3], days)
 
                 self.assessment_status[sid] = "running"
@@ -377,6 +478,7 @@ class TradingRuntime:
                         with self.lock:
                             self.qualified_strategy_ids.discard(sid)
                             self.qualification_reports[sid] = report
+                            self._allow_candidate(strategy, report)
                 except Exception as exc:
                     self.assessment_status[sid] = "experiment_error"
                     self.state.errors.append(f"{sid} Stage A failed ({type(exc).__name__}). Inspect reservation and storage.")
@@ -387,6 +489,40 @@ class TradingRuntime:
                 results[sid] = report
             return results
 
+    def finalize_closing_assessment(self, day):
+        """Append a stable registry snapshot to the matching financial report."""
+        with self._research_lock:
+            self._write_closing_assessment(day)
+
+    def _write_closing_assessment(self, day):
+        from psycopg.types.json import Jsonb
+        from .catalog import database
+        report = self.state.daily_reports.get(day, {})
+        if report.get("assessment_delivery") != "pending":
+            return
+        body = dict(version=1, session=day, report_sha256=report["report_sha256"],
+                    assessments={s.strategy_id: dict(version=s.version,
+                                 status=self.assessment_status.get(s.strategy_id, "pending"),
+                                 stage_a=self.qualification_reports.get(s.strategy_id, {}).get("status"),
+                                 evidence=self.qualification_reports.get(s.strategy_id, {}).get("evidence"),
+                                 assessed_at=self.assessment_time.get((s.strategy_id, s.version)),
+                                 qualification_sha256=self.qualification_reports.get(s.strategy_id, {}).get("qualification_sha256"))
+                                 for s in self.strategies})
+        with database() as conn:
+            saved = conn.execute("""INSERT INTO trading_audit.closing_assessment(report_sha256, payload)
+                                 VALUES (%s,%s) ON CONFLICT DO NOTHING RETURNING payload""",
+                                 (body["report_sha256"], Jsonb(body))).fetchone()
+            if not saved:
+                body, = conn.execute("SELECT payload FROM trading_audit.closing_assessment WHERE report_sha256=%s",
+                                     (body["report_sha256"],)).fetchone()
+        dest = self.var_root / f"closing_assessment_{day}_{body['report_sha256']}.json"
+        temp = dest.with_suffix(".tmp")
+        temp.write_text(json.dumps(dict(**body, assessment_sha256=json_digest(body))), encoding="utf-8")
+        temp.replace(dest)
+        self.closing_assessments[day] = body
+        if self.on_closing_assessment and saved:
+            self.on_closing_assessment(body)
+
     def _archive_previous(self, conn, sid, version):
         """Keep the prior signed assessment before the registry replaces a candidate."""
         row = conn.execute("""SELECT qualification_sha256, qualification_report, updated_at
@@ -395,6 +531,11 @@ class TradingRuntime:
         if not row or not row[1] or row[1].get("holdout_reserved"):
             return
         sha, report, stamp = row
+        if sha is None and report.get("kind") == "experimental_registration":
+            body = {k: v for k, v in report.items() if k != "registration_sha256"}
+            if report.get("registration_sha256") != json_digest(body):
+                raise ValueError("Cannot supersede damaged experimental registration")
+            return
         if not sha or sha != report.get("qualification_sha256") or sha != json_digest(
                 {k: v for k, v in report.items() if k != "qualification_sha256"}):
             raise ValueError("Cannot supersede a damaged qualification record")
@@ -451,6 +592,7 @@ class TradingRuntime:
                          qualification_report = EXCLUDED.qualification_report,
                          updated_at = clock_timestamp()
                        WHERE strategy_registry.lifecycle_state IN ('candidate','paper_entry_eligible')
+                         AND strategy_registry.parameters=EXCLUDED.parameters
                          AND strategy_registry.qualification_report #> '{walk_forward,holdout_sessions}' IS NULL
                          AND (NOT COALESCE(strategy_registry.qualification_report ? 'holdout_reserved',false)
                               OR (strategy_registry.qualification_report->'policy_sha256'=EXCLUDED.qualification_report->'policy_sha256'
@@ -527,16 +669,21 @@ class TradingRuntime:
             "policy_sha256": policy_fingerprint(),
             "operational_events": self.state.operational_events,
             "provider_health": self.state.provider_health,
+            "research_portfolios": self.research_portfolios,
             "research_pending": self._research_pending,
             "risk": risk if mgr else getattr(self, "_saved_risk", None),
             "decisions": self.state.decision_log,
             "audit_pending": self._audit_pending,
             "last_entry_minute": self.last_entry_minute,
             "last_poll_minute": self.last_poll_minute.isoformat() if self.last_poll_minute else None,
+            "entry_intent": self.entry_intent,
+            "paper_receipts": mgr.submitted_intents if mgr else getattr(self, "_saved_receipts", {}),
+            "tracked_position": ({k: str(v) if isinstance(v, Decimal) else v
+                                  for k, v in asdict(mgr.active_position).items()}
+                                 if mgr and isinstance(mgr.active_position, TrackedPosition) else self._saved_position if not mgr else None),
             "pending_order": self._pending_order,
-            "open_position": (
-                self.exec_mgr.active_position.option_symbol if (self.exec_mgr and self.exec_mgr.active_position) else None
-            ),
+            "open_position": (self.exec_mgr.active_position.option_symbol if mgr and mgr.active_position
+                              else (self._saved_position or {}).get("option_symbol") if not mgr else None),
             "uncertain": self.exec_mgr.uncertain if self.exec_mgr else False,
             "saved_at_utc": datetime.now(timezone.utc).isoformat(),
         }
@@ -556,6 +703,7 @@ class TradingRuntime:
             state = prior["state"]
             self.state.operational_events = prior.get("operational_events", [])
             self.state.provider_health = prior.get("provider_health", {})
+            self.research_portfolios = prior.get("research_portfolios", {})
             self._research_pending = prior.get("research_pending", {})
             if self.state.operational_events and state["mode"] != self.state.mode:
                 self.record_mode_change()
@@ -579,13 +727,31 @@ class TradingRuntime:
             self.last_entry_minute = prior.get("last_entry_minute")
             if prior.get("last_poll_minute"):
                 self.last_poll_minute = datetime.fromisoformat(prior["last_poll_minute"])
+            self.entry_intent = prior.get("entry_intent")
+            self._saved_receipts = prior.get("paper_receipts", {})
+            if self.exec_mgr:
+                self.exec_mgr.submitted_intents = dict(self._saved_receipts)
+            position = prior.get("tracked_position")
+            self._saved_position = position.copy() if position else None
+            if position and self.exec_mgr:
+                saved_auth = position.get("authorization")
+                if saved_auth and (not self.entry_intent or self.entry_intent.get("intent_id") != position["intent_id"]
+                                   or self.entry_intent.get("authorization") != saved_auth
+                                   or position["stage_a_sha256"] != saved_auth["stage_a_sha256"]
+                                   or saved_auth["contract"]["symbol"] != position["option_symbol"]
+                                   or saved_auth["contract"]["instrument_token"] != position["instrument_token"]):
+                    raise ValueError("Conflicting paper checkpoint")
+                for k in ("entry_price", "stop_price", "target_price", "planned_loss_inr", "entry_costs_inr", "exit_price"):
+                    if position.get(k) is not None:
+                        position[k] = Decimal(position[k])
+                self.exec_mgr.active_position = TrackedPosition(**position)
             self._saved_risk = prior.get("risk")
             if self._saved_risk and self.exec_mgr:
                 for key in ("session_day", "completed_today", "daily_stop", "intervention_required", "completed_trades"):
                     setattr(self.exec_mgr, key, self._saved_risk[key])
                 for key in ("realized_pnl_today", "total_realized_pnl"):
                     setattr(self.exec_mgr, key, Decimal(self._saved_risk[key]))
-            if prior.get("open_position") or prior.get("uncertain") or prior.get("pending_order"):
+            if position or prior.get("open_position") or prior.get("uncertain") or prior.get("pending_order"):
                 self.state.crash_uncertain = True
                 self.state.errors.append("Uncertain prior shutdown. Reconcile paper account before resuming.")
         except (KeyError, TypeError, ValueError, OSError, ArithmeticError):
@@ -1026,6 +1192,8 @@ class TradingRuntime:
                 validate_chains(self.latest_option_chains, now)
             except (ValueError, TypeError, KeyError):
                 block_reasons.append("fresh_observed_chains_required")
+            if realtime and self.fyers and self.fyers._managed and not (observation_attempt or {}).get("paired_sha256"):
+                block_reasons.append("synchronized_receipt_required")
             if self.last_entry_minute == now.replace(second=0, microsecond=0).isoformat():
                 block_reasons.append("duplicate_entry_minute")
         if self.state.paused:
@@ -1038,36 +1206,62 @@ class TradingRuntime:
             block_reasons.append("connectivity_or_data_unreliable")
 
         if self.state.mode == "paper":
-            candidate_pool = [s for s in self.strategies if s.strategy_id in self.qualified_strategy_ids
-                              and s.strategy_id in self._verified]
+            candidate_pool = [s for s in self.strategies if s.strategy_id in self.paper_strategy_ids]
             if not candidate_pool:
-                block_reasons.append("no_stage_a_eligible_strategies")
+                block_reasons.append("no_verified_paper_strategies")
         else:
             candidate_pool = self.strategies
 
+        sampled_chains = self.premium_history.observe(now, self.latest_option_chains)
+        execution_chains = sampled_chains
+        mapping_rejections = []
+        if self.state.mode == "paper" and not block_reasons:
+            execution_chains = {}
+            for name, chain in sampled_chains.items():
+                verified = []
+                for quote in chain["contracts"]:
+                    symbol = quote["symbol"]
+                    spec = self.contracts.get(symbol)
+                    token = self.instrument_tokens.get(symbol)
+                    if spec and token and quote.get("instrument_token") == token and all(
+                            quote.get(k) == value for k, value in spec.items()):
+                        verified.append(quote)
+                    else:
+                        mapping_rejections.append(dict(symbol=symbol, reason="unverified_execution_mapping"))
+                execution_chains[name] = dict(chain, contracts=verified)
         eligible_strats = [] if block_reasons else candidate_pool
         opp = score_opportunities(
             as_of=now,
             intel=intel,
             strategies=eligible_strats,
-            option_chains=self.latest_option_chains,
+            option_chains=execution_chains,
             portfolio_state=portfolio_state,
         )
+        if mapping_rejections:
+            opp.setdefault("rejected_alternatives", []).extend(mapping_rejections)
         if not block_reasons and self.state.mode == "paper" and opp["decision"] == "TRADE CANDIDATE":
             sel = opp["selected_opportunity"]
             sid = sel["strategy_id"]
             try:
                 row = self._registry_rows()[(sid, sel["strategy_version"])]
-                if (row[0] != "paper_entry_eligible" or row[2] != self._verified[sid]
+                qualified = sid in self.qualified_strategy_ids
+                expected_state = "paper_entry_eligible" if qualified else "candidate"
+                expected_digest = (self._verified if qualified else self.experimental_reports)[sid]
+                registration = row[3].get("kind") == "experimental_registration"
+                stored_digest = row[3].get("registration_sha256") if registration else row[2]
+                trusted = (paper_registration(next(s for s in eligible_strats if s.strategy_id == sid), policy_fingerprint())
+                           if registration and not qualified and row[2] is None else self.qualification_reports.get(sid))
+                if (row[0] != expected_state or stored_digest != expected_digest
                         or row[3].get("policy_sha256") != policy_fingerprint()
-                        or row[3] != self.qualification_reports[sid] or row[1] != row[3]["parameters"]
+                        or row[3] != trusted or row[1] != row[3]["parameters"]
                         or not any(s.strategy_id == sid and s.version == sel["strategy_version"]
                                    and s.parameters == row[1] for s in eligible_strats)):
                     raise ValueError
-                if not self._forward_check(sid, sel["strategy_version"], self._verified[sid]):
+                if not self._forward_check(sid, sel["strategy_version"], expected_digest if qualified else None):
                     block_reasons.append("stage_b_suspended")
                     self.qualified_strategy_ids.discard(sid)
             except Exception:
+                self.experimental_reports.pop(sid, None)
                 block_reasons.append("strategy_registry_reverification_failed")
                 self._registry_retry = True
                 self.qualified_strategy_ids.discard(sid)
@@ -1094,17 +1288,40 @@ class TradingRuntime:
         if self.state.mode == "paper" and self.exec_mgr is not None and opp["decision"] == "TRADE CANDIDATE":
             self.last_entry_minute = now.replace(second=0, microsecond=0).isoformat()
             intent = str(uuid.uuid5(uuid.NAMESPACE_URL, f"paper:{self.last_entry_minute}"))
+            authorization = dict(execution_class="qualified_paper" if qualified else "experimental_paper",
+                                 stage_a_sha256=expected_digest if qualified else None,
+                                 paired_sha256=(observation_attempt or {}).get("paired_sha256"),
+                                 registry_sha256=expected_digest, policy_sha256=policy_fingerprint(),
+                                 variant="dual_view" if sel.get("confirmation") else "baseline",
+                                 contract=dict(spec, symbol=sel["option_symbol"], instrument_token=token),
+                                 strategy_id=sid, strategy_version=sel["strategy_version"],
+                                 decision_utc=now.isoformat(), decision_sha256=opp.get("decision_sha256"),
+                                 planned_loss_inr=sel.get("planned_loss_inr"),
+                                 observed_quote=dict(bid=sel.get("bid"), ask=sel.get("entry_ask"),
+                                                     ask_qty=sel.get("ask_qty")),
+                                 rationale=sel.get("rationale"), confirmation=sel.get("confirmation"))
+            opp["authorization"] = authorization
+            self.entry_intent = dict(intent_id=intent, authorization=authorization)
             self._pending_order = True
             self.save_state()
+            submitting = False
             try:
-                exec_receipt = self.exec_mgr.submit_entry(opp, intent_id=intent, at=now)
-                if exec_receipt["status"] == "SUBMITTED" and self.exec_mgr.active_position:
-                    self.exec_mgr.active_position.stage_a_sha256 = self._verified[opp["selected_opportunity"]["strategy_id"]]
+                with self._entry_registry_guard(sid, sel["strategy_version"], row, intent, authorization):
+                    if realtime and datetime.now(timezone.utc).replace(second=0, microsecond=0) != now.replace(second=0, microsecond=0):
+                        raise ValueError("Decision minute elapsed")
+                    submitting = True
+                    exec_receipt = self.exec_mgr.submit_entry(opp, intent_id=intent, at=now)
             except Exception:
-                self.exec_mgr.uncertain = True
-                self.state.crash_uncertain = True
-                self.state.execution_failures += 1
-                exec_receipt = {"status": "UNCERTAIN", "intent_id": intent}
+                if submitting:
+                    self.exec_mgr.uncertain = True
+                    self.state.crash_uncertain = True
+                    self.state.execution_failures += 1
+                    exec_receipt = {"status": "UNCERTAIN", "intent_id": intent}
+                else:
+                    self._registry_retry = True
+                    opp["blockers"].append("final_authorization_unavailable")
+                    opp["decision"] = "NO TRADE"
+                    exec_receipt = {"status": "BLOCKED", "intent_id": intent}
             self._pending_order = False
         elif self.state.mode == "shadow" and opp["decision"] == "TRADE CANDIDATE":
             exec_receipt = {"status": "SHADOW_ONLY_NO_ORDER", "note": "Stage 3 shadow mode blocks order submission"}
@@ -1113,14 +1330,19 @@ class TradingRuntime:
             "policy_sha256": policy_fingerprint(),
             "as_of_utc": now.isoformat(),
             "mode": self.state.mode,
+            "execution_class": ((opp.get("authorization") or {}).get("execution_class")
+                                if self.state.mode == "paper" else "shadow_research" if self.state.mode == "shadow" else None),
             "decision": opp["decision"],
             "signals_considered": opp.get("signals_considered", []),
             "rejected_alternatives": opp.get("rejected_alternatives", []),
             "blockers": opp["blockers"],
             "selected_opportunity": opp["selected_opportunity"],
             "execution": exec_receipt,
+            "confirmations": opp.get("confirmations", []),
             "exit_action": exit_action,
         }
+        if opp.get("authorization"):
+            audit_entry["entry_intent"] = self.entry_intent
         if observation_attempt:
             audit_entry["observation_attempt"] = observation_attempt
         reasons = set(block_reasons)
@@ -1136,7 +1358,8 @@ class TradingRuntime:
                            for bars in (self.nifty_bars, self.banknifty_bars))
         try:
             audit_entry["research"] = research_tick(now, intel, self.strategies,
-                                                    self.latest_option_chains if current_bars else {}, self._research_pending)
+                                                    sampled_chains if current_bars else {}, self._research_pending,
+                                                    self.research_portfolios)
         except (ValueError, TypeError, KeyError, ArithmeticError):
             audit_entry["research"] = dict(kind="hypothetical_research", status="invalid_research_inputs")
         audit_entry["decision_sha256"] = json_digest(audit_entry)
@@ -1165,6 +1388,7 @@ class TradingRuntime:
         pos = mgr.active_position
         mandatory = market_phase(now)["square_off_required"]
         bid = None
+        self.position_mark = None
         if not mandatory and self.fyers and self.fyers.has_credentials:
             try:
                 with self.fyers.lock:
@@ -1175,6 +1399,7 @@ class TradingRuntime:
                         or received.replace(second=0, microsecond=0) != now.replace(second=0, microsecond=0)
                         or type(depth["bid_qty"]) is not int or depth["bid_qty"] < pos.units):
                     raise ValueError
+                self.position_mark = dict(symbol=pos.option_symbol, received=received.isoformat(), bid=str(bid))
             except Exception:
                 bid = None
                 self.state.errors.append("Position bid unavailable. Verify paper risk immediately.")
@@ -1186,6 +1411,7 @@ class TradingRuntime:
                 if mgr.active_position is pos and pos.status == "PENDING_ENTRY":
                     if not getattr(pos, "cancel_requested", False):
                         pos.cancel_requested = True
+                        self.save_state()
                         mgr.client.cancel_orders([pos.entry_order_id])
                     return {"action": "awaiting_entry_cancellation"}
                 if not mgr.active_position:
@@ -1225,7 +1451,7 @@ class TradingRuntime:
                     self.state.errors.append("Paper ledger sync pending. Verify local PostgreSQL and fill records.")
 
     def _follow_research_depth(self, chains, now, *, snapshot=None):
-        """Follow up to two unique selected strikes per tick after they move out of the nearest chain."""
+        """Bound follow-up calls after exit monitoring and candidate depth, including failed attempts."""
         if now.second >= 45:
             return
         if snapshot is None:
@@ -1235,39 +1461,49 @@ class TradingRuntime:
         observed = {row["symbol"] for chain in chains.values() for row in chain["contracts"]}
         tracked = {row["symbol"] for chain in chains.values() for row in chain.get("exit_marks", [])}
         prior_minute = now.replace(second=0, microsecond=0) - timedelta(minutes=1)
-        fetched = 0
+        deadline = time.monotonic() + max(0, min(5, 45 - now.second))
+        attempted = set()
+        local = now.astimezone(IST)
+        remaining_minutes = max(0, 15 * 60 + 30 - local.hour * 60 - local.minute)
         for study in pending:
-            if fetched >= 2:
+            quota = self.fyers.rate_limiter.status()
+            if quota["daily_guard_limit"] - quota["daily_requests_used"] <= 12 * remaining_minutes + 12:
+                return
+            if len(attempted) >= 6 or time.monotonic() >= deadline:
                 return
             symbol = study["symbol"]
             spec = contracts.get(symbol)
-            if (symbol in observed or symbol in tracked or not spec or spec["fy_token"] != study["fy_token"]
+            if (symbol in attempted or symbol in observed or symbol in tracked or not spec or spec["fy_token"] != study["fy_token"]
                     or spec["master_sha256"] != study["master_sha256"]
-                    or datetime.fromisoformat(study["last_minute"]) != prior_minute):
+                    or ("last_minute" in study and datetime.fromisoformat(study["last_minute"]) != prior_minute)):
                 continue
             name = next((n for n in SYMBOLS if symbol.startswith("NSE:" + n)), None)
             if not name or name not in chains:
                 continue
+            attempted.add(symbol)
             try:
                 depth = self.fyers.get_depth(symbol)
                 row = {**depth, **spec, "side": symbol[-2:]}
-                if depth["symbol"] == symbol and executable_quote(row, name):
+                received = datetime.fromisoformat(depth["observed_at_utc"])
+                if (depth["symbol"] == symbol and executable_quote(row, name)
+                        and received.replace(second=0, microsecond=0) == now.replace(second=0, microsecond=0)):
                     chains[name].setdefault("exit_marks", []).append(row)
                     tracked.add(symbol)
-                    fetched += 1
             except (LiveDataError, OSError, ValueError, KeyError, TypeError):
                 self.state.errors.append("FYERS follow-up depth unavailable for a hypothetical selection.")
 
     def poll_live_tick(self, at: datetime | None = None) -> dict:
         now = (at or datetime.now(timezone.utc)).astimezone(timezone.utc)
         started = now
+        paired_sha = None
         failure = None
         with self.lock:
             action = self.monitor_position(now)
             mode = self.state.mode
             contracts_snap = dict(self.contracts)
             tokens_snap = dict(self.instrument_tokens)
-            pending = list(self._research_pending.values())
+            pending = [b["position"] for b in self.research_portfolios.values() if b.get("position")]
+            pending.extend(self._research_pending.values())
         bars = None
         minute = now.replace(second=0, microsecond=0)
         chains = {}
@@ -1294,7 +1530,9 @@ class TradingRuntime:
                             contract.update(spec)
                             contract["instrument_token"] = tokens_snap.get(symbol)
                 if pending and self.last_poll_minute != minute:
-                    self._follow_research_depth(chains, now, snapshot=(pending, contracts_snap))
+                    follow_at = now if at is not None else datetime.now(timezone.utc)
+                    if follow_at.replace(second=0, microsecond=0) == minute:
+                        self._follow_research_depth(chains, follow_at, snapshot=(pending, contracts_snap))
                 # Use actual receipt time in production, never the request start time.
                 if at is None:
                     now = datetime.now(timezone.utc)
@@ -1310,7 +1548,7 @@ class TradingRuntime:
                                 raise LiveDataError(f"{name} lacks verified CE and PE depth from the session master")
                             paired[name] = {**chain, "contracts": verified}
                         chains = paired
-                    record_observation(self.fyers, bars, paired, now)
+                    paired_sha = record_observation(self.fyers, bars, paired, now)
                     self.last_poll_minute = minute
                 else:
                     validate_chains(chains, now)
@@ -1331,7 +1569,7 @@ class TradingRuntime:
             if at is None:
                 now = datetime.now(timezone.utc)
             return self.step_market_tick(at=now, option_chains=chains, data_error=error,
-                                         observation_attempt=dict(attempt=self._attempt_count or 1,
+                                         observation_attempt=dict(paired_sha256=paired_sha, attempt=self._attempt_count or 1,
                                                                   started_utc=started.isoformat(), requested_minute=minute.isoformat(),
                                                                   finished_utc=now.isoformat(), failure=failure),
                                          risk_action=action, risk_checked=True, realtime=at is None)
@@ -1493,6 +1731,8 @@ class TradingRuntime:
                 q = row.pop("qualification", None) or {}
                 row["qualification_sha256"] = q.get("qualification_sha256")
                 row["adjusted_t_threshold"] = q.get("adjusted_t_threshold")
+                row["historical_development"] = q.get("backtest_metrics")
+                row["assessed_evidence"] = q.get("evidence")
         except Exception as exc:
             progress = dict(status="unavailable", category=type(exc).__name__)
             evaluations = {}
@@ -1526,14 +1766,23 @@ class TradingRuntime:
             cumulative_realized_pnl=cum_pnl,
             generated_at=now,
         )
+        delivery = "pending" if self.use_db else "registry_unconfigured"
+        if (progress.get("strategies") and all(r["assessment_status"] == "completed" and not r["reassessment_running"]
+                                               for r in progress["strategies"])):
+            delivery = "completed"
         # Preserve top-level summary fields expected by existing runtime/test consumers.
         report = {
             **eod,
+            "assessment_delivery": delivery,
             "policy": asdict(APPROVED_POLICY),
             "policy_sha256": policy_fingerprint(),
             "remaining_inr": {k: str(v) for k, v in self.exec_mgr.risk_limits().items()} if self.exec_mgr else None,
             "provider_operations": ops,
             "qualification_progress": progress,
+            "independent_simulation_trades": {
+                k: [t for t in b.get("trades", []) if t["entry_day"] == day]
+                for k, b in self.research_portfolios.items()
+            },
             "strategy_evaluations": evaluations,
             "evidence_coverage": evidence,
             "hypothetical_research": dict(

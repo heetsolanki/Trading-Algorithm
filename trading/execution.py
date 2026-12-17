@@ -284,6 +284,8 @@ class TrackedPosition:
     exit_order_id: int | None = None
     exit_price: Decimal | None = None
     exit_reason: str | None = None
+    cancel_requested: bool = False
+    authorization: dict | None = None
     stage_a_sha256: str | None = None
     entry_fill_sha256: str | None = None
     exit_fill_sha256: str | None = None
@@ -302,6 +304,7 @@ class PaperExecutionManager:
         self.client = client
         self.cost_schedule = cost_schedule
         self.on_trade_event = on_trade_event
+        self.before_exit = None
         self.submitted_intents: dict[str, dict] = {}
         self.active_position: TrackedPosition | None = None
         self.completed_trades: list[dict] = []
@@ -427,6 +430,7 @@ class PaperExecutionManager:
                             pos.entry_costs_inr = leg_charges(fill_p, pos.units, "BUY", schedule=self.cost_schedule)["total_charges"]
                             pos.status = "OPEN"
                             self._emit_trade_event({
+                                **(pos.authorization or {}),
                                 "event_type": "ENTRY_CONFIRMED",
                                 "intent_id": pos.intent_id,
                                 "order_id": pos.entry_order_id,
@@ -443,6 +447,7 @@ class PaperExecutionManager:
                             })
                     elif ord_row["status"] == "CANCELLED":
                         self._emit_trade_event({
+                            **(pos.authorization or {}),
                             "event_type": "ORDER_REJECTED",
                             "intent_id": pos.intent_id,
                             "order_id": pos.entry_order_id,
@@ -499,6 +504,7 @@ class PaperExecutionManager:
             "exit_order_id": pos.exit_order_id,
             "entry_fill_sha256": pos.entry_fill_sha256,
             "exit_fill_sha256": pos.exit_fill_sha256,
+            **(pos.authorization or {}),
             "stage_a_sha256": pos.stage_a_sha256,
             "strategy_id": pos.strategy_id,
             "strategy_version": pos.strategy_version,
@@ -596,6 +602,8 @@ class PaperExecutionManager:
 
         entry_chg = leg_charges(entry_price, units, "BUY", schedule=self.cost_schedule)["total_charges"]
         self.active_position = TrackedPosition(
+            authorization=opportunity_record.get("authorization"),
+            stage_a_sha256=(opportunity_record.get("authorization") or {}).get("stage_a_sha256"),
             intent_id=stable_id,
             strategy_id=sel["strategy_id"],
             strategy_version=sel["strategy_version"],
@@ -615,6 +623,7 @@ class PaperExecutionManager:
             status="PENDING_ENTRY",
         )
         receipt = {
+            **(self.active_position.authorization or {}),
             "status": "SUBMITTED",
             "intent_id": stable_id,
             "order_id": int(order_id),
@@ -625,6 +634,7 @@ class PaperExecutionManager:
         }
         self.submitted_intents[stable_id] = receipt
         self._emit_trade_event({
+            **(self.active_position.authorization or {}),
             "event_type": "ORDER_SUBMITTED",
             "intent_id": stable_id,
             "order_id": int(order_id),
@@ -673,6 +683,9 @@ class PaperExecutionManager:
         exit_type = "MKT" if exit_reason == "mandatory_intraday_square_off" or current_bid is None else "LIMIT"
         # A timeout after transmission must never cause a second SELL.
         pos.status = "EXIT_UNCERTAIN"
+        pos.exit_reason = exit_reason
+        if self.before_exit:
+            self.before_exit()
         resp = self.client.place_order(
             instrument_token=pos.instrument_token,
             qty=pos.units,
@@ -687,7 +700,6 @@ class PaperExecutionManager:
             raise MegaBullExecutionError("MegaBull exit order acknowledgement lacks a positive id")
         pos.status = "PENDING_EXIT"
         pos.exit_order_id = int(exit_oid)
-        pos.exit_reason = exit_reason
         pos.exit_price = Decimal(str(current_bid)) if current_bid is not None else pos.entry_price
         return {
             "action": "exit_submitted",

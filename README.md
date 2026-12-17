@@ -1,9 +1,12 @@
 # Trading-Algorithm
-Data-driven automated trading system
 
-This Windows project is in Stage 1 development. It archives FYERS observations, replays verified NIFTY and BANKNIFTY index sessions, and assesses stored development experiments. The current candidate lacks independent holdout and executable option evidence. The workstation reports `NO TRADE`.
+## Experimental MegaBull paper execution
 
-The approved per-trade cap is ₹1,500 including friction. Daily loss is capped at ₹3,000, aggregate planned risk at ₹1,500 and operating drawdown at ₹7,500. Paper requires a current policy-compatible qualification and fresh checks. The default remains Shadow. Use Telegram `/research` or `python -m trading research-status` with the dashboard running for read-only progress. See [risk verification](docs/FINAL_RISK_2026-12-16.md) and [operations](docs/OPERATIONS_GUIDE.md).
+Start the application from the repository root with `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Start-TradingApp.ps1`. Select **Controls → Set Paper Mode** for the session. The shared account considers eight registered strategies. Each entry records experimental or qualified authorization. Strategy Lab and Research Analytics distinguish independent simulations from fills on the shared account. [Research protocol and verification](docs/EXPERIMENTAL_PAPER.md)
+
+This Windows application archives FYERS observations and replays verified NIFTY and BANKNIFTY sessions. Real-money trading remains disabled. Experimental paper results cannot establish Stage B eligibility.
+
+The approved per-trade cap is ₹1,500 including friction. Daily loss is capped at ₹3,000, aggregate planned risk at ₹1,500 and operating drawdown at ₹7,500. Paper requires verified registration, a matching risk policy and fresh operational checks. Stage A is required for formal forward validation. The default remains Shadow. Use Telegram `/research` or `python -m trading research-status` with the dashboard running for read-only progress. See [risk verification](docs/FINAL_RISK_2026-12-16.md) and [operations](docs/OPERATIONS_GUIDE.md).
 
 ## Run locally
 

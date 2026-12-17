@@ -1,5 +1,10 @@
 # Development status
 
+## December 17, 2026 · Experimental paper execution
+
+Paper authorization, the eight registered variants, independent simulation accounts and the revised qualification schedule are documented in [the experimental paper implementation report](docs/EXPERIMENTAL_PAPER.md). The December 16 and 17 sessions each supplied 360 verified paired minutes. Formal validation remains in progress. All 270 tests passed across the isolated and read-only archive runs. Broker responses for order submissions and fills were simulated. Market-hours paper acceptance is outstanding.
+
+
 **14 December 2026 | Autonomous session integration verified offline | Market-session acceptance pending | No strategy authorized by this work**
 
 The earlier Stage 1 completion statement below describes the previous module-level assessment. Inspection found eight integration gaps across startup, qualification retrieval, option evidence, scheduling, runtime ownership, credential refresh, market data and pre-market enforcement.

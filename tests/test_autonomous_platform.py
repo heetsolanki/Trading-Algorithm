@@ -445,7 +445,7 @@ class AutonomousPlatformTests(unittest.TestCase):
         for nb, bb in zip(n_bars, b_bars):
             last_entry = rt.step_market_tick(at=nb.available_at_utc, nifty_bar=nb, banknifty_bar=bb)
         self.assertEqual(last_entry["decision"], "NO TRADE")
-        self.assertIn("no_stage_a_eligible_strategies", last_entry["blockers"])
+        self.assertIn("no_verified_paper_strategies", last_entry["blockers"])
 
         # 2. Proxy qualification cannot authorize paper mode.
         proxy_report = {
@@ -519,7 +519,7 @@ class AutonomousPlatformTests(unittest.TestCase):
             with catalog.database() as conn:
                 catalog._schema(conn, install=True, autonomous=True)
                 ver, = conn.execute("SELECT max(version) FROM trading_audit.migration").fetchone()
-                self.assertEqual(ver, 8)
+                self.assertEqual(ver, 9)
                 tables = {
                     r[0]
                     for r in conn.execute(

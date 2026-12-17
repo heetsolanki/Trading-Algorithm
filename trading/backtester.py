@@ -12,6 +12,7 @@ from .archive import json_digest
 from .costs import CostSchedule, DEFAULT_COST_SCHEDULE, build_costed_long_lot, leg_charges, leg_slippage, policy_fingerprint
 from .history import IST, SYMBOLS
 from .indicators import Bar, build_market_intelligence
+from .option_confirmation import PremiumHistory
 from .options_analytics import bsm_price
 from .opportunity import LOT_SIZES, TICK, _round_tick, score_opportunities
 from .policy import remaining_limits, APPROVED_POLICY, assess_long_position
@@ -148,7 +149,7 @@ def run_backtest(
             "metrics": {},
         }
 
-    if option_series is None and not allow_bsm_proxy:
+    if option_series is None and (not allow_bsm_proxy or getattr(strategy, "confirmation", None)):
         return {
             "status": "INSUFFICIENT DATA",
             "reason": "executable_option_data_unavailable_and_proxy_disabled",
@@ -181,6 +182,7 @@ def run_backtest(
     n_hist: list[Bar] = []
     b_hist: list[Bar] = []
 
+    history = PremiumHistory()
     missing_marks = 0
     for ts in timeline:
         nb = n_by_t[ts]
@@ -210,6 +212,17 @@ def run_backtest(
         if on_bar_hook is not None:
             on_bar_hook(ts, intel)
 
+        if option_series is not None:
+            chains = {u: {"contracts": []} for u in underlyings}
+            for symbol, rows in option_series.items():
+                quote = rows.get(ts)
+                if not quote or quote.get("is_proxy"):
+                    continue
+                for name in chains:
+                    if symbol.startswith("NSE:" + name) and symbol.endswith(("CE", "PE")):
+                        chains[name].setdefault("exit_marks" if quote.get("exit_only") else "contracts", []).append({**quote, "symbol": symbol, "side": symbol[-2:]})
+            chains = history.observe(ts, chains) if getattr(strategy, "confirmation", None) else chains
+
         # 1. Monitor open position (SL / Target / Mandatory Square-Off).
         if open_pos is not None:
             u = open_pos["underlying"]
@@ -217,7 +230,8 @@ def run_backtest(
             opt_sym = open_pos["option_symbol"]
             if option_series is not None:
                 q = option_series.get(opt_sym, {}).get(ts)
-                if not q or not q.get("bid") or int(q.get("bid_qty", 0)) < open_pos["units"]:
+                if (not q or not q.get("bid") or int(q.get("bid_qty", 0)) < open_pos["units"]
+                        or any(q.get(k) != v for k, v in open_pos["quote_identity"].items())):
                     missing_marks += 1
                     if local_t >= square_off_ist:
                         open_pos = None
@@ -309,14 +323,6 @@ def run_backtest(
         # Replay actual books through the identical scoring, spread, stop, target and
         # costed risk screens used by the runtime. Proxy discovery remains isolated.
         if option_series is not None:
-            chains = {u: {"contracts": []} for u in underlyings}
-            for symbol, rows in option_series.items():
-                quote = rows.get(ts)
-                if not quote or quote.get("exit_only") or quote.get("is_proxy"):
-                    continue
-                for name in chains:
-                    if symbol.startswith("NSE:" + name) and symbol.endswith(("CE", "PE")):
-                        chains[name]["contracts"].append({**quote, "symbol": symbol, "side": symbol[-2:]})
             decision = score_opportunities(as_of=ts, intel=intel, strategies=[strategy], option_chains=chains,
                                            lot_sizes=lots_map, cost_schedule=cost_schedule, portfolio_state={"limits": limits})
             selected = decision["selected_opportunity"]
@@ -410,6 +416,9 @@ def run_backtest(
             "lots": 1,
             "lot_size": lot_size,
             "units": lot_size,
+            "quote_identity": ({k: option_series[opt_sym][ts].get(k)
+                                for k in ("master_sha256", "fy_token", "expiry", "strike", "lot_size")}
+                               if option_series else {}),
             "entry_time_utc": ts.isoformat(),
             "entry_price": entry_price,
             "stop_price": stop_price,

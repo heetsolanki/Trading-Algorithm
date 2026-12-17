@@ -8,8 +8,11 @@ from .archive import json_digest
 from .costs import policy_fingerprint
 from .feasibility import feasibility
 from .history import IST
+from .reporting import paper_samples, performance_sample
+from .policy import APPROVED_POLICY
 from .paper_ledger import evaluate_forward
 from .session_evidence import ASSESSMENT_VERSION, session_coverage
+from .strategies import paper_registration
 from .validation import DEFAULT_CRITERIA
 
 
@@ -29,8 +32,20 @@ def registry_snapshot(strategies):
             if not strategy:
                 continue
             row = rows[sid] = dict(status="pending", report=None, assessed_at=None, forward=None)
+            if report is not None and not isinstance(report, dict):
+                row["status"] = "verification_failed"
+                continue
             if (report or {}).get("holdout_reserved"):
                 row["status"] = "interrupted_holdout_locked"
+                continue
+            if (report or {}).get("kind") == "experimental_registration":
+                if state != "candidate":
+                    row["status"] = "restricted"
+                elif sha is not None or params != strategy.parameters or report != paper_registration(strategy, policy_fingerprint()):
+                    row["status"] = "verification_failed"
+                else:
+                    row.update(registration_sha256=report["registration_sha256"],
+                               forward=dict(status="awaiting_stage_a", observed_paper_trades=0))
                 continue
             if not report and not sha:
                 continue
@@ -91,10 +106,26 @@ def evaluation_counts(decisions, strategy, session):
     signals = sum(len(r["signals"]) for _, r, _ in attempts)
     selected = [r["selected"] for _, r, _ in attempts if r["selected"]]
     current = policy_fingerprint()
+    confirmations = [c for _, r, _ in attempts for c in r.get("confirmations", [])]
+    confirmed = sum(c["passed"] for c in confirmations)
+    outcomes = [o for d in decisions for o in d.get("research", {}).get("outcomes", [])
+                if o.get("strategy_id") == strategy.strategy_id and o.get("version") == strategy.version
+                and datetime.fromisoformat(o["entry_utc"]).astimezone(IST).date().isoformat() == session]
+    priced = [o for o in outcomes if o.get("gross_change_inr") is not None]
+    rejected_by_dual = [o for o in priced if o.get("dual_rejection_at_entry")]
+    studies = dict(priced=len(priced), evidence_gaps=len(outcomes)-len(priced),
+                   exit_reasons=dict(Counter(o["outcome"] for o in outcomes)),
+                   gross_winners=sum(float(o["gross_change_inr"]) > 0 for o in priced),
+                   dual_rejected_priced=len(rejected_by_dual),
+                   dual_rejected_gross_winners=sum(float(o["gross_change_inr"]) > 0 for o in rejected_by_dual))
     return dict(status="observed" if rows else "no_session_records", evaluated=len(attempts),
+                signal_studies=studies, confirmation_rejections=len(confirmations)-confirmed,
+                confirmation_checks=len(confirmations), confirmation_passes=confirmed,
+                confirmation_rate=confirmed/len(confirmations) if confirmations else None,
                 skipped=len(rows)-len(attempts), signals=signals, selected=len(selected),
                 unselected=signals-len(selected), latest_utc=attempts[-1][0] if attempts else None,
                 prior_or_unknown_policy=sum(key != current for _, _, key in attempts),
+                latest_evaluation=attempts[-1][1] if attempts else None,
                 latest_plan=selected[-1] if selected else None,
                 latest_blockers=attempts[-1][1]["blockers"] if attempts else [],
                 eligible_options=(sum(r["eligible_options"] for _, r, _ in attempts)
@@ -123,11 +154,45 @@ def qualification_snapshot(rt, inventory, sizes, assessment_error=None):
         verified = {sid: rt._verified.get(sid) for sid in rt.qualified_strategy_ids}
         if rt.contracts and rt.state.active_session == inventory["session"]:
             sizes = {c["lot_size"] for c in rt.contracts.values() if c.get("lot_size")} or sizes
+        experimental_reports = rt.experimental_reports.copy()
         pending = len(rt._audit_pending)
+        portfolios = {key: dict(status=b.get("status"), position=b.get("position"), cohort=b["cohort"],
+                                missing_marks=b.get("missing_marks", 0), trades=list(b.get("trades", [])))
+                      for key, b in rt.research_portfolios.items()}
+        actual = list(rt.exec_mgr.completed_trades) if rt.exec_mgr else []
     # Never hold the runtime lock during filesystem, database or grid analysis.
+    for book in portfolios.values():
+        trades = book.pop("trades")
+        book["performance"] = performance_sample(trades)
+        book["session_performance"] = performance_sample([t for t in trades if t["entry_day"] == inventory["session"]])
     items = [strategy_progress(s, rows.get(s.strategy_id, {}), error or statuses.get(s.strategy_id),
                                verified.get(s.strategy_id), decisions, inventory, sizes) for s in rt.strategies]
-    return dict(strategies=items, criteria=asdict(DEFAULT_CRITERIA), experiment_error=error, inventory=inventory,
+    for strategy, item in zip(rt.strategies, items):
+        item["baseline_id"] = getattr(strategy, "baseline_id", strategy.strategy_id)
+        sid = item["strategy_id"]
+        report = item["qualification"] or {}
+        experimental = (item["assessment_status"] in ("completed", "new_incomplete_evidence", "new_complete_sessions")
+                        and sid in experimental_reports
+                        and experimental_reports[sid] == report.get("qualification_sha256"))
+        prefix = f"{sid}@{item['version']}/"
+        item["independent_portfolios"] = [b for k, b in portfolios.items() if k.startswith(prefix)]
+        cohort = [t for t in actual if t.get("strategy_id") == sid and t.get("strategy_version") == item["version"]]
+        item["paper_results"] = paper_samples(cohort)
+        item["session_paper_results"] = paper_samples([
+            t for t in cohort if datetime.fromisoformat(t["closed_at_utc"]).astimezone(IST).date().isoformat() == inventory["session"]
+        ])
+        registration = rows.get(sid, {}).get("registration_sha256")
+        if registration and item["assessment_status"] == "pending" and inventory["status"] == "verified":
+            experimental = registration == experimental_reports.get(sid)
+        item.update(experimental_authorized=experimental, qualified_authorized=item["paper_authorized"],
+                    paper_authorized=experimental or item["paper_authorized"],
+                    variant="dual_view" if "warmup_minutes" in item["parameters"] else "baseline")
+    required_folds = max(DEFAULT_CRITERIA.min_walk_forward_folds,
+                         -(-DEFAULT_CRITERIA.min_oos_trades_stage_a // APPROVED_POLICY.max_completed_trades_per_day))
+    sessions = required_folds + 1
+    while sessions - max(1, round(sessions * .25)) - 1 < required_folds:
+        sessions += 1
+    return dict(strategies=items, theoretical_minimum_sessions=sessions, live_authorized=False, criteria=asdict(DEFAULT_CRITERIA), experiment_error=error, inventory=inventory,
                 next_check="Startup, session rollover and square-off or EOD" if rt.use_db else None,
                 pending_audits=pending)
 
@@ -136,7 +201,7 @@ def strategy_progress(strategy, row, runtime_status, verified, decisions, invent
     sid = strategy.strategy_id
     status = row.get("status", "pending")
     report = row.get("report")
-    if runtime_status in ("experiment_error", "running", "verification_failed", "registry_recovery_pending",
+    if runtime_status in ("experiment_error", "verification_failed", "registry_recovery_pending",
                           "registry_unconfigured", "registry_unavailable"):
         status = runtime_status
     stale = status in ("stale_frozen_holdout", "reassessment_required")
@@ -148,13 +213,21 @@ def strategy_progress(strategy, row, runtime_status, verified, decisions, invent
                 or report.get("evidence", {}).get("sha256") != inventory["evidence_sha256"]
                 or report.get("coverage", {}).get("valid_paired_minutes") != inventory["total"]
                 or report.get("coverage", {}).get("rejected_snapshots") != inventory["rejected"]):
-            status = "stale_evidence"
-            stale = True
+            prior = report.get("evidence", {})
+            if set(prior.get("sessions", [])) < set(inventory["complete"]):
+                status = "new_complete_sessions"
+            elif (prior.get("sha256") == inventory["evidence_sha256"]
+                  and inventory["total"] >= report.get("coverage", {}).get("valid_paired_minutes", 0)
+                  and inventory["rejected"] == report.get("coverage", {}).get("rejected_snapshots", 0)):
+                status = "new_incomplete_evidence"
+            else:
+                status = "stale_evidence"
+                stale = True
     current = status == "completed"
     authorized = bool(current and verified and report["stage_a_eligible"]
                       and verified == report["qualification_sha256"] and row.get("forward")
                       and row["forward"]["status"] != "SUSPENDED")
-    q = report if current else None
+    q = report if current or status in ("new_complete_sessions", "new_incomplete_evidence") else None
     wf = q["walk_forward"] if q else {}
     forward = row.get("forward")
     if status == "verification_failed":
@@ -163,6 +236,7 @@ def strategy_progress(strategy, row, runtime_status, verified, decisions, invent
         forward = None
     return dict(strategy_id=sid, version=strategy.version, description=strategy.description,
                 parameters=strategy.parameters, session=inventory["session"], assessment_status=status,
+                reassessment_running=runtime_status == "running",
                 assessed_at=row.get("assessed_at"), stale=stale, qualification=q,
                 stage_a=q["status"] if q else status, stage_b=forward, paper_authorized=authorized,
                 passed_checks=sum(v == "PASSED" for v in q["check_status"].values()) if q else None,

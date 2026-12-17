@@ -11,6 +11,7 @@ from .backtester import precompute_intel_timeline, run_backtest
 from .history import SYMBOLS
 from .indicators import Bar, build_market_intelligence
 from .strategies import (
+    default_strategies,
     CrossIndexDivergence,
     LogisticDirectionModel,
     LogisticEnsembleStrategy,
@@ -85,6 +86,7 @@ def generate_candidate_pool(
         MeanReversionExhaustion(version="1.0.0", rsi_oversold=28.0, rsi_overbought=72.0, stop_loss_pct=0.22, target_rr=2.0),
         CrossIndexDivergence(version="1.0.0", min_corr=0.55, min_spread=0.0025, stop_loss_pct=0.25, target_rr=2.0),
     ]
+    candidates.extend(s for s in default_strategies() if getattr(s, "confirmation", None))
     if train_nifty and train_banknifty:
         ml = build_ml_challenger(train_nifty, train_banknifty, intel_by_ts=intel_by_ts)
         if ml is not None:

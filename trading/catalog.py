@@ -24,6 +24,7 @@ QUALIFICATION_MIGRATION = MIGRATION.with_name("005_qualification_assessments.sql
 HOLDOUT_MIGRATION = MIGRATION.with_name("006_holdout_plans.sql")
 ATTEMPT_MIGRATION = MIGRATION.with_name("007_experiment_attempts.sql")
 AUTONOMOUS_MIGRATION = MIGRATION.with_name("008_autonomous_platform.sql")
+PROVENANCE_MIGRATION = MIGRATION.with_name("009_paper_provenance.sql")
 INDEX_ORDER = (SYMBOLS["NIFTY"], SYMBOLS["BANKNIFTY"])
 
 
@@ -55,6 +56,7 @@ def _schema(conn, *, install, decisions=False, portfolio=False, experiments=Fals
             HOLDOUT_MIGRATION,
             ATTEMPT_MIGRATION,
             AUTONOMOUS_MIGRATION,
+            PROVENANCE_MIGRATION,
         )
     ]
     expected = [
@@ -89,7 +91,7 @@ def _schema(conn, *, install, decisions=False, portfolio=False, experiments=Fals
 
     if install:
         if autonomous:
-            target = 8
+            target = 9
         elif attempts:
             target = 7
         elif holdouts:

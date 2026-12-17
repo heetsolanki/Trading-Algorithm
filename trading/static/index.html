@@ -437,6 +437,10 @@
 
   <!-- 6. RESEARCH ANALYTICS -->
   <section id="sec-research" class="section">
+    <h3>Baseline and dual-view forward comparison</h3>
+    <div class="table-wrap"><table><thead><tr><th>Strategy</th><th>Variant</th><th>Independent simulation closes</th>
+    <th>Simulation net INR</th><th>Experimental paper closes</th><th>Qualified paper closes</th></tr></thead>
+    <tbody id="forward-comparison"></tbody></table></div>
     <div class="card">
       <h3>Verified paired evidence by session</h3>
       <pre id="paired-coverage"></pre>
@@ -477,6 +481,7 @@
     </div>
     <div class="card">
       <h3>Explainable Decisions, Rejections &amp; System Errors</h3>
+      <div id="closing-assessments"></div>
       <div id="aud-table-wrap"></div>
       <details class="raw-toggle">
         <summary>View Raw Audit JSON</summary>
@@ -490,7 +495,7 @@
     <div class="card">
       <h3>Operational &amp; Safety Controls</h3>
       <p class="subtext">
-        Paper mode remains strictly locked to Stage-A qualified strategies with observed option evidence. Shadow mode evaluates live or archived signals without placing orders.
+        Paper mode supports verified experimental and Stage A-qualified strategies. Shadow mode evaluates live or archived signals without placing orders.
       </p>
       <div class="controls-bar">
         <button class="btn" onclick="sendControl('set_mode', {mode:'shadow'})">Set Shadow Mode</button>
@@ -736,19 +741,27 @@ function renderStrategies(str) {
     const ev = s.evaluation || {};
     const grid = s.feasibility || {};
     const plan = ev.latest_plan;
+    const latest = ev.latest_evaluation || {};
+    const confirmation = (latest.confirmations || []).map(c => c.symbol + ' · ' +
+      (c.passed ? 'confirmed' : statusLabel(c.reason)) + ' · ' + c.observed + '/' + c.required + ' samples');
+    const study = ev.signal_studies || {};
+    const lastSignal = (latest.signals || []).map(sig => sig.underlying + ' ' + sig.side + ' · ' + sig.rationale);
     const risk = plan?.risk_screen;
     const wf = q?.walk_forward;
     const forward = s.stage_b;
     const paper = !s.paper_authorized ? (forward?.status === 'SUSPENDED' ? 'Stage B suspended' : 'No verified authorization')
       : str.paper_ready ? 'Eligible for entry checks' : 'Blocked by operating mode or session safeguards';
-    const details = {policy: str.policy, policy_sha256: str.policy_sha256, remaining_inr: str.remaining_inr, session: s.session, research: ev, experiment: s.assessed_at, criteria: str.criteria,
+    const details = {session_paper_results: s.session_paper_results, variant: s.variant, theoretical_minimum_sessions: str.theoretical_minimum_sessions, independent_portfolios: s.independent_portfolios, paper_results: s.paper_results, policy: str.policy, policy_sha256: str.policy_sha256, remaining_inr: str.remaining_inr, session: s.session, research: ev, experiment: s.assessed_at, criteria: str.criteria,
       adjusted_t: q?.adjusted_t_threshold, checks: q?.check_status, development: q?.backtest_metrics,
       walk_forward: wf, sensitivity: q?.sensitivity, stage_b: forward,
       feasibility: grid, paper_blockers: str.paper_blockers, paper_checks: str.paper_checks, last_decision_blockers: str.last_decision_blockers,
       latest_session_blockers: str.pre_market_blockers, pending_audits: str.pending_audits};
     return '<article class="strategy"><div class="card-header"><h4>' + esc(s.strategy_id) + ' <small>v' +
       esc(s.version) + '</small></h4>' + stageA + '</div><p>' + esc(s.description) + '</p>' +
-      '<div><strong>Stage A</strong> · ' + esc(statusLabel(s.assessment_status || 'pending')) + ' · ' + (timestamp(s.assessed_at) || 'No assessment recorded') + '</div>' +
+      '<div><strong>' + esc(statusLabel(s.variant)) + '</strong> · ' + esc(lastSignal.join(' / ') || 'No signal at latest evaluation') + '</div>' +
+      (confirmation.length ? '<div>' + esc(confirmation.join(' / ')) + '</div>' : '') +
+      (s.variant === 'dual_view' ? '<div>' + esc(ev.confirmation_passes) + '/' + esc(ev.confirmation_checks) + ' candidate checks passed</div>' : '') +
+      '<div><strong>Stage A</strong> · ' + (s.reassessment_running ? 'Reassessing · ' : '') + esc(statusLabel(s.assessment_status || 'pending')) + ' · ' + (timestamp(s.assessed_at) || 'No assessment recorded') + '</div>' +
       (q ? '<div>' + esc(q.evidence?.sessions?.length ?? 'unknown') + ' assessed sessions · ' + esc(s.folds ?? 'unknown') + '/' + esc(str.criteria?.min_walk_forward_folds) +
       ' folds · ' + esc(s.oos ?? 'unknown') + '/' + esc(str.criteria?.min_oos_trades_stage_a) + ' OOS trades</div>' : '') +
       '<div>' + esc(ev.evaluated ?? 'unknown') + ' evaluations · ' + esc(ev.signals ?? 'unknown') + ' signals · ' +
@@ -756,11 +769,14 @@ function renderStrategies(str) {
       (ev.prior_or_unknown_policy ? '<div>' + esc(ev.prior_or_unknown_policy) + ' evaluations under previous or unknown settings</div>' : '') +
       '<div>Gross ' + esc(grid.gross_target) + '× · ' + esc(grid.status) + ' · passing lot sizes ' +
       esc(grid.feasible_sizes?.join(', ') || 'none') + '</div>' +
+      (risk ? '<div>' + esc(plan.option_symbol) + ' · ' + esc(plan.lots) + ' lot of ' + esc(plan.lot_size) +
+      ' · ask ' + esc(plan.entry_ask) + ' · stop ' + esc(plan.stop_bid) + ' · target ' + esc(plan.target_bid) + '</div>' : '') +
+      '<div>Signal studies · ' + esc(study.priced) + ' priced · ' + esc(study.evidence_gaps) + ' missing exits</div>' +
       (risk ? '<div>Latest hypothetical risk ₹' + esc(risk.planned_loss_inr) + ' · reward ₹' + esc(risk.net_reward_inr) +
       ' · net ' + esc(plan.net_reward_to_risk) + '× · costs ₹' + esc(risk.loss_cost_inr) + ' loss / ₹' +
       esc(risk.win_cost_inr) + ' win</div>' : '') +
       '<div>' + (timestamp(ev.latest_utc) || 'Waiting for data') + ' ' + esc((ev.latest_blockers || []).join(', ')) + '</div>' +
-      '<div><strong>Paper</strong> · ' + esc(paper) + ' · Stage B ' + esc(forward?.status || 'unavailable') + ' · ' + esc(forward?.observed_paper_trades ?? 'unknown') + '/' + esc(str.criteria?.min_paper_trades_stage_b) + '</div>' +
+      '<div><strong>Paper</strong> · ' + esc(s.experimental_authorized ? 'Experimental · ' + paper : paper) + ' · Stage B ' + esc(forward?.status || 'unavailable') + ' · ' + esc(forward?.observed_paper_trades ?? 'unknown') + '/' + esc(str.criteria?.min_paper_trades_stage_b) + '</div>' +
       '<details class="raw-toggle" data-key="params-' + key + '"><summary>Strategy parameters</summary><pre>' +
       esc(JSON.stringify(s.parameters, null, 2)) + '</pre></details>' +
       '<details class="raw-toggle" data-key="checks-' + key + '"><summary>Metrics, thresholds and rejection reasons</summary><pre>' + esc(JSON.stringify(details, null, 2)) +
@@ -771,7 +787,8 @@ function renderStrategies(str) {
     (inv.current?.expected_minutes ? inv.current.captured_minutes + '/' + inv.current.expected_minutes + ' today · ' : '') +
     inv.total + ' verified minutes · ' + inv.complete.length + ' complete sessions · ' + inv.incomplete.length +
     ' incomplete past sessions · See Research for minute gaps. ' + (str.experiment_error || str.next_check || 'Registry unavailable');
-  summaryEl.textContent = summary;
+  summaryEl.textContent = summary + ' · Theoretical minimum ' + str.theoretical_minimum_sessions +
+    ' complete sessions · Real-money execution disabled';
   wrap.innerHTML = rows;
   wrap.querySelectorAll('details').forEach(el => {
     if (expanded.has(el.dataset.key)) {
@@ -784,7 +801,7 @@ function renderStrategies(str) {
 function renderPaper(pap) {
   const act = pap.active_position;
   document.getElementById('pap-active-box').innerHTML = act
-    ? '<div class="kv-grid">' + Object.entries(act).map(([k, v]) => '<div class="kv-item"><div class="k">' + esc(k) + '</div><div class="v">' + esc(v) + '</div></div>').join('') + '</div>'
+    ? '<div class="kv-grid">' + Object.entries({...act, authorization: act.authorization?.execution_class || 'unavailable'}).map(([k, v]) => '<div class="kv-item"><div class="k">' + esc(k) + '</div><div class="v">' + esc(v) + '</div></div>').join('') + '</div>'
     : '<div class="empty-state">Flat — no active paper position.</div>';
 
   const intents = pap.submitted_intents || [];
@@ -798,12 +815,21 @@ function renderPaper(pap) {
     ? '<div class="table-wrap"><table><thead><tr><th>Symbol</th><th>Strategy</th><th>Entry</th><th>Exit</th><th>Net PnL</th><th>Reason</th></tr></thead><tbody>'
       + trades.map(t => {
         const cls = Number(t.net_pnl_inr) >= 0 ? 'num-good' : 'num-bad';
-        return '<tr><td class="mono">' + esc(t.option_symbol) + '</td><td class="mono">' + esc(t.strategy_id) + '</td><td class="mono">' + esc(t.entry_price) + '</td><td class="mono">' + esc(t.exit_price) + '</td><td class="mono ' + cls + '">₹' + esc(t.net_pnl_inr) + '</td><td>' + esc(t.exit_reason) + '</td></tr>';
+        return '<tr><td class="mono">' + esc(t.option_symbol) + '</td><td class="mono">' + esc(t.strategy_id + '@' + t.strategy_version + ' · ' + (t.execution_class || 'qualified_paper')) + '</td><td class="mono">' + esc(t.entry_price) + '</td><td class="mono">' + esc(t.exit_price) + '</td><td class="mono ' + cls + '">₹' + esc(t.net_pnl_inr) + '</td><td>' + esc(t.exit_reason) + '</td></tr>';
       }).join('') + '</tbody></table></div>'
     : '<div class="empty-state">No completed paper trades yet.</div>';
 }
 
 function renderResearch(res) {
+  const comparison = [...(res.progress?.strategies || [])].sort((a,b) =>
+    a.baseline_id.localeCompare(b.baseline_id) || a.variant.localeCompare(b.variant));
+  document.getElementById('forward-comparison').innerHTML = comparison.map(s => {
+    const sample = s.independent_portfolios.at(-1)?.performance;
+    const paper = s.paper_results;
+    return '<tr><td>' + esc(s.strategy_id + '@' + s.version) + '</td><td>' + esc(s.variant) +
+      '</td><td>' + esc(sample?.completed ?? 0) + '</td><td>' + esc(sample?.net_pnl_inr ?? '—') +
+      '</td><td>' + esc(paper.experimental_paper.completed) + '</td><td>' + esc(paper.qualified_paper.completed) + '</td></tr>';
+  }).join('');
   const study = res.latest_hypothetical_research;
   const signals = (study?.strategies || []).map(row => {
     const outcome = row.selected?.option_symbol || row.blockers.join(', ') || 'No selection';
@@ -857,6 +883,11 @@ function renderAudit(aud) {
       ops.provider_entry_block_seconds.toFixed(1) + 's of Paper entry blocks · ' +
       (ops.open_outages.length ? 'Open outages — ' + ops.open_outages.join(', ') : 'No open outages')
     : 'Waiting for a provider check';
+  document.getElementById('closing-assessments').textContent = Object.entries(aud.daily_reports || {}).map(([day,r]) => {
+    const final = aud.closing_assessments?.[day];
+    return day + ' · ' + r.report_status + ' · closing assessment ' +
+      (final?.report_sha256 === r.report_sha256 ? 'completed' : r.assessment_delivery || 'see historical report');
+  }).join('\n');
   const decs = aud.decisions || [];
   document.getElementById('aud-table-wrap').innerHTML = decs.length
     ? '<div class="table-wrap"><table><thead><tr><th>Timestamp (UTC)</th><th>Mode</th><th>Decision</th><th>Blockers / Rationale</th><th>Execution</th></tr></thead><tbody>'
@@ -944,6 +975,7 @@ async function refreshAll() {
       ['Daily Stop Latched', pf.daily_stop ? 'YES — ENTRIES HALTED' : 'No'],
       ['Drawdown Intervention', pf.intervention_required ? 'REQUIRED' : 'No'],
       ['Uncertain State', pf.uncertain ? 'YES — RECONCILE' : 'No'],
+      ['Unrealized gross PnL at observed bid', pf.unrealized_gross_pnl_inr ?? 'Unavailable'],
       ['Total Realized PnL', '₹' + (pf.total_realized_pnl_inr ?? '0.00')],
     ].map(([k, v]) => '<div class="kv-item"><div class="k">' + esc(k) + '</div><div class="v">' + esc(v) + '</div></div>').join('');
 

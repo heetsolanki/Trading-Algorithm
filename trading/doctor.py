@@ -72,7 +72,7 @@ def run_diagnostics(
                     ver, = conn.execute("SELECT max(version) FROM trading_audit.migration").fetchone()
                     db_info["migration_version"] = ver
                     db_info["checksums_verified"] = True
-                db_info["ok"] = bool(exists and ver == 8)
+                db_info["ok"] = bool(exists and ver in (8, 9))
         except Exception as exc:
             db_info["error"] = f"Catalog unavailable or migration verification failed ({type(exc).__name__})"
     elif not check_db:
