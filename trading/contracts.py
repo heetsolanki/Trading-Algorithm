@@ -106,7 +106,11 @@ def session_contracts(root: Path, day, *, capture_id=None, as_of=None):
     for path in (() if capture_id else root.glob("*/manifest.json")):
         if not re.fullmatch(r"[a-f0-9]{64}", path.parent.name):
             continue
-        receipt = json.loads(path.read_bytes())
+        try:
+            receipt = json.loads(path.read_bytes())
+        except PermissionError:
+            # Discovery can use another readable receipt. A pinned master still must verify in full.
+            continue
         if receipt.get("quality") != "observed":
             continue
         received = datetime.fromisoformat(receipt["received_utc"])

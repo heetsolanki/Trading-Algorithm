@@ -137,6 +137,20 @@ class TelegramIntegrationTests(unittest.TestCase):
             self.assertFalse(svc.start())
             self.assertFalse(svc.active)
 
+    def test_explicit_flat_recovery_through_shared_controls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rt, mgr, state, service, _ = self._build_env(Path(tmp))
+            rt.emergency_shutdown()
+            prompt = service.handle_update(_make_update(1, "/recover"))
+            self.assertTrue(rt.state.emergency_stop)
+            code = prompt.split("/confirm ")[1].split()[0]
+            reply = service.handle_update(_make_update(2, f"/confirm {code}"))
+            self.assertIn("succeeded", reply)
+            self.assertFalse(rt.state.emergency_stop)
+            self.assertTrue(rt.state.paused)
+            self.assertIn("Broker observation", service.handle_update(_make_update(3, "/reconciliation")))
+            self.assertEqual(state.paper_trading()["last_account_observation"]["outstanding_ids"], [])
+
     def test_authorization_replay_expiry_and_two_step_controls(self):
         with tempfile.TemporaryDirectory() as tmp:
             rt, mgr, state, svc, sess = self._build_env(Path(tmp))

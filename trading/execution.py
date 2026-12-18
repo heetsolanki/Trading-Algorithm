@@ -17,6 +17,8 @@ import socket
 import ssl
 import time
 import uuid
+from functools import wraps
+from threading import RLock
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -200,6 +202,9 @@ class MegaBullClient:
     def get_orders(self) -> dict:
         return self._call("GET", "/api/order/my")
 
+    def day_report(self, session):
+        return self._call("GET", "/api/report/monthly/day/" + date.fromisoformat(session).isoformat())
+
     def get_positions(self) -> list[dict]:
         return self._call("GET", "/api/position/my")
 
@@ -291,6 +296,14 @@ class TrackedPosition:
     exit_fill_sha256: str | None = None
 
 
+def serialized(method):
+    @wraps(method)
+    def invoke(self, *args, **kwargs):
+        with self._execution_lock:
+            return method(self, *args, **kwargs)
+    return invoke
+
+
 class PaperExecutionManager:
     """Manages idempotent paper entries, position monitoring, exits, and MegaBull reconciliation."""
 
@@ -301,6 +314,13 @@ class PaperExecutionManager:
         cost_schedule: CostSchedule = DEFAULT_COST_SCHEDULE,
         on_trade_event: Callable[[dict], None] | None = None,
     ):
+        self._execution_lock = RLock()
+        self.last_account = {}
+        self.last_reconciled_utc = None
+        self.on_account_change = None
+        self._last_account_digest = None
+        self.last_warning = None
+        self.external_reviews = {}
         self.client = client
         self.cost_schedule = cost_schedule
         self.on_trade_event = on_trade_event
@@ -311,6 +331,7 @@ class PaperExecutionManager:
         self.uncertain: bool = False
         self.daily_stop: bool = False
         self.intervention_required: bool = False
+        self.intervention_reasons = set()
         self.realized_pnl_today: Decimal = Decimal("0.00")
         self.total_realized_pnl: Decimal = Decimal("0.00")
         self.completed_today: int = 0
@@ -331,11 +352,13 @@ class PaperExecutionManager:
                 # Overnight open position triggers mandatory intervention/reconciliation block.
                 self.uncertain = True
                 self.intervention_required = True
+                self.intervention_reasons.add("overnight_position")
             self.session_day = day
             self.realized_pnl_today = Decimal("0.00")
             self.completed_today = 0
             self.daily_stop = False
 
+    @serialized
     def reconcile(self, at: datetime | None = None, *, account_reads=None) -> dict:
         """Reconcile open orders and positions directly from MegaBull."""
         now = (at or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -364,11 +387,32 @@ class PaperExecutionManager:
             self.uncertain = True
             raise MegaBullExecutionError("Duplicate or missing paper order IDs")
 
+        self.last_account = dict(checked_utc=now.isoformat(), outstanding_ids=sorted(open_by_id),
+                                 positions=[{k: p.get(k) for k in ("instrumentToken", "qty", "duration")}
+                                            for p in positions_payload])
+        known_ids = {i for t in self.completed_trades for i in (t["entry_order_id"], t["exit_order_id"])}
+        if self.active_position:
+            known_ids.update((self.active_position.entry_order_id, self.active_position.exit_order_id))
+        for review in self.external_reviews.values():
+            known_ids.update(review["order_ids"])
+        unexpected = sorted(i for i, r in exec_by_id.items() if r["status"] == "COMPLETE" and i not in known_ids)
+        self.last_account["unattributed_order_ids"] = unexpected
+        if self.active_position:
+            self.last_account["tracked_units"] = self.active_position.units
+            self.last_account["tracked_token"] = self.active_position.instrument_token
+        if unexpected:
+            self.uncertain = True
+        raw = json.dumps({"orders": orders_payload, "positions": positions_payload}, default=str, sort_keys=True).encode()
+        account_digest = digest(raw)
+        if self.on_account_change and account_digest != self._last_account_digest and (executed_orders or open_orders or long_positions):
+            self.on_account_change(orders_payload, positions_payload, now)
+            self._last_account_digest = account_digest
         # Detect unrecognized positions or short positions (strictly prohibited!).
         for p in long_positions:
             if int(p.get("qty", 0)) < 0:
                 self.uncertain = True
                 self.intervention_required = True
+                self.intervention_reasons.add("external_short")
                 raise MegaBullExecutionError("Prohibited short position detected in paper account")
 
         if self.active_position is None and (long_positions or open_orders):
@@ -385,9 +429,12 @@ class PaperExecutionManager:
             pos = self.active_position
             confirmed_long = (len(long_positions) == 1 and long_positions[0].get("instrumentToken") == pos.instrument_token
                               and long_positions[0].get("duration") == "MIS" and long_positions[0]["qty"] == pos.units)
+            if unexpected and pos.status in ("OPEN", "PENDING_EXIT"):
+                raise MegaBullExecutionError(f"Unattributed executions {unexpected}. Verify exposure before managing this position.")
             if pos.status == "OPEN" and (not confirmed_long or open_orders):
                 self.uncertain = True
-                raise MegaBullExecutionError("Tracked position disagrees with broker")
+                raise MegaBullExecutionError(f"Tracked {pos.units} units of {pos.instrument_token}. "
+                                             f"Broker positions {self.last_account['positions']}, outstanding {sorted(open_by_id)}.")
             if pos.status == "EXIT_UNCERTAIN":
                 self.uncertain = True
                 raise MegaBullExecutionError("Uncertain exit order state requires operator reconciliation")
@@ -406,6 +453,9 @@ class PaperExecutionManager:
                     if type(price) not in (int, float, Decimal) or not math.isfinite(price) or price <= 0:
                         self.uncertain = True
                         raise MegaBullExecutionError("Complete paper order lacks a finite positive fill price.")
+                elif order.get("filledQty", 0) != 0:
+                    self.uncertain = True
+                    raise MegaBullExecutionError("Nonterminal or cancelled order reports a partial fill. Verify the broker history.")
                 elif bool(long_positions) != (pos.status == "PENDING_EXIT") or (long_positions and not confirmed_long):
                     self.uncertain = True
                     raise MegaBullExecutionError("Position quantity disagrees with the pending or cancelled order.")
@@ -414,15 +464,20 @@ class PaperExecutionManager:
                     ord_row = exec_by_id[pos.entry_order_id]
                     if ord_row["status"] == "COMPLETE":
                         filled_qty = ord_row.get("filledQty", ord_row.get("qty", 0))
-                        if not confirmed_long or open_orders or type(filled_qty) is not int or filled_qty != pos.units:
+                        if unexpected or not confirmed_long or open_orders or type(filled_qty) is not int or filled_qty != pos.units:
                             self.uncertain = True
-                            self._emit_trade_event({
-                                "event_type": "PARTIAL_OR_UNCERTAIN_FILL",
-                                "intent_id": pos.intent_id,
-                                "order_id": pos.entry_order_id,
-                                "expected_qty": pos.units,
-                                "filled_qty": filled_qty if type(filled_qty) is int else None,
-                            })
+                            warning = (pos.intent_id, tracked_id, filled_qty, str(self.last_account["positions"]), tuple(open_by_id))
+                            if warning != self.last_warning:
+                                self.last_warning = warning
+                                self._emit_trade_event({
+                                    "positions": self.last_account["positions"],
+                                    "outstanding_ids": sorted(open_by_id),
+                                    "event_type": "PARTIAL_OR_UNCERTAIN_FILL",
+                                    "intent_id": pos.intent_id,
+                                    "order_id": pos.entry_order_id,
+                                    "expected_qty": pos.units,
+                                    "filled_qty": filled_qty if type(filled_qty) is int else None,
+                                })
                         else:
                             fill_p = Decimal(str(ord_row["price"]))
                             pos.entry_price = fill_p
@@ -471,11 +526,13 @@ class PaperExecutionManager:
                         pos.status = "OPEN"
                         pos.exit_order_id = None
 
-        evidence_raw = json.dumps({"orders": orders_payload, "positions": positions_payload}, default=str, sort_keys=True).encode()
+        if not self.uncertain:
+            self.last_reconciled_utc = now.isoformat()
         return {
+            "reason": "unattributed_broker_orders" if unexpected else "execution_uncertain" if self.uncertain else None,
             "reconciled": not self.uncertain,
             "uncertain": self.uncertain,
-            "evidence_sha256": digest(evidence_raw),
+            "evidence_sha256": account_digest,
             "open_orders": len(open_orders),
             "open_positions": len(long_positions),
             "active_status": self.active_position.status if self.active_position else "FLAT",
@@ -496,6 +553,7 @@ class PaperExecutionManager:
             self.daily_stop = True
         if self.total_realized_pnl <= -Decimal(APPROVED_POLICY.baseline_drawdown_limit_inr):
             self.intervention_required = True
+            self.intervention_reasons.add("drawdown")
 
         # Post-trade learning review record (Section 10.5) - never mutates active strategy parameters.
         trade_record = {
@@ -541,8 +599,11 @@ class PaperExecutionManager:
 
     def risk_limits(self):
         risk = self.active_position.planned_loss_inr if self.active_position else Decimal(0)
-        return remaining_limits(self.realized_pnl_today, self.total_realized_pnl, risk)
+        debits = {day: Decimal(review["risk_adjustment"]) for day, review in self.external_reviews.items()}
+        return remaining_limits(self.realized_pnl_today + debits.get(self.session_day, 0),
+                                self.total_realized_pnl + sum(debits.values()), risk)
 
+    @serialized
     def submit_entry(self, opportunity_record: dict, *, intent_id: str | None = None, at: datetime | None = None) -> dict:
         """Submit a paper BUY order only after verifying duplicate-prevention and policy gates."""
         now = (at or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -587,6 +648,9 @@ class PaperExecutionManager:
         except (ArithmeticError, KeyError, ValueError, TypeError):
             return {"status": "BLOCKED", "reason": "invalid_or_over_budget_plan"}
 
+        # Keep the intent reserved even when the network loses the acknowledgement.
+        self.submitted_intents[stable_id] = dict(status="SUBMISSION_UNCERTAIN", intent_id=stable_id)
+        self.uncertain = True
         resp = self.client.place_order(
             instrument_token=sel["instrument_token"],
             qty=units,
@@ -600,6 +664,7 @@ class PaperExecutionManager:
             self.uncertain = True
             raise MegaBullExecutionError("MegaBull order acknowledgement lacks a positive id")
 
+        self.uncertain = False
         entry_chg = leg_charges(entry_price, units, "BUY", schedule=self.cost_schedule)["total_charges"]
         self.active_position = TrackedPosition(
             authorization=opportunity_record.get("authorization"),
@@ -648,6 +713,7 @@ class PaperExecutionManager:
         })
         return receipt
 
+    @serialized
     def manage_open_position(self, current_bid: float | None, at: datetime) -> dict | None:
         """Check stop-loss, target, and mandatory EOD square-off for any active paper position."""
         if self.active_position is None:
@@ -655,6 +721,8 @@ class PaperExecutionManager:
         pos = self.active_position
         if pos.status == "EXIT_UNCERTAIN":
             return {"action": "operator_reconciliation_required"}
+        if pos.status == "OPEN":
+            self.reconcile(at)
         if pos.status == "PENDING_ENTRY":
             # Poll to verify whether entry filled.
             self.reconcile(at)

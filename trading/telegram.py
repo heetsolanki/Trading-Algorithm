@@ -754,6 +754,7 @@ class TelegramService:
             text = (
                 "⚠️ <b>[EXECUTION WARNING — PARTIAL OR UNCERTAIN FILL]</b>\n\n"
                 f"<b>Expected Qty:</b> <b>{_h(event.get('expected_qty'))}</b> | <b>Reported Filled Qty:</b> <b>{_h(event.get('filled_qty'))}</b>\n"
+                f"Broker positions {_h(event.get('positions'))} · outstanding {_h(event.get('outstanding_ids'))}\n"
                 "<b>Action:</b> New entries halted (<code>uncertain=true</code>) pending reconciliation.\n\n"
                 f"<b>Intent ID:</b> <code>{_h(event.get('intent_id'))}</code>\n"
                 f"<b>Order ID:</b> <code>{_h(event.get('order_id'))}</code>"
@@ -1080,6 +1081,7 @@ class TelegramService:
                 "• /research — Research &amp; qualification status (read-only)\n"
                 "• /report — Latest daily report (read-only)\n\n"
                 "<b>Remote Controls (2-Step Confirmation)</b>\n"
+                "• /reconciliation — Inspect the last account read\n• /recover — Verify flat account and return to paused\n"
                 "• /pause — Pause new entries\n"
                 "• /resume — Resume eligible entries\n"
                 "• /emergency — Invoke emergency stop\n"
@@ -1105,6 +1107,7 @@ class TelegramService:
                 "<b>Market &amp; Providers</b>\n"
                 f"• <b>Market Phase:</b> <b>{_h(mkt.get('phase'))}</b> ({_h(mkt.get('reason'))})\n"
                 f"• {fy_badge} <b>FYERS:</b> <b>{_h(fy.get('status'))}</b> ({_h('OK' if fy.get('connected') else fy.get('error'))})\n"
+                f"Last paired minute {_h(fy.get('last_paired_minute'))} · {_h(fy.get('transport'))}\n"
                 f"• {mb_badge} <b>MegaBull:</b> <b>{_h(mb.get('status'))}</b> ({_h('OK' if mb.get('connected') else mb.get('error'))})"
             )
 
@@ -1238,8 +1241,16 @@ class TelegramService:
                 f"{_pnl_badge(net_pnl)} <b>Net P&amp;L:</b> <b>₹{_h(net_pnl)}</b>"
             )
 
-        if cmd in ("/pause", "/resume", "/emergency"):
-            action_map = {"/pause": "pause", "/resume": "resume", "/emergency": "emergency_stop"}
+        if cmd == "/reconciliation":
+            data = self.dashboard_state.paper_trading()
+            account = data.get("last_account_observation", {})
+            pos = data.get("active_position") or {}
+            return (f"Tracked {_h(pos.get('status', 'flat'))} · {_h(pos.get('option_symbol'))} · {_h(pos.get('units'))} units\n"
+                    f"Broker observation {_h(account.get('checked_utc'))} · positions {_h(account.get('positions'))}\n"
+                    f"Outstanding {_h(account.get('outstanding_ids'))} · unattributed {_h(account.get('unattributed_order_ids'))}\n"
+                    f"Execution uncertainty {_h(data.get('exec_uncertain'))} · daily stop {_h(data.get('daily_stop'))}")
+        if cmd in ("/pause", "/resume", "/emergency", "/recover"):
+            action_map = {"/pause": "pause", "/resume": "resume", "/emergency": "emergency_stop", "/recover": "clear_intervention"}
             action = action_map[cmd]
             code = secrets.token_hex(3).upper()
             with self._state_lock:

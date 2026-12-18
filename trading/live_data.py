@@ -115,6 +115,7 @@ class FyersLiveClient:
         self.last_success_utc: datetime | None = None
         self.consecutive_errors: int = 0
         self._read_after = 0.0
+        self.credentials_changed_at = None
         self._cooldown_code = 429
 
     def refresh_credentials(self) -> bool:
@@ -128,6 +129,9 @@ class FyersLiveClient:
                 self._sdk.service.session.close()
             self._sdk = None
             self._read_after = 0.0
+            self.credentials_changed_at = datetime.now(timezone.utc)
+            self.last_success_utc = None
+            self.consecutive_errors = 0
             self._app_id, self._token = pair
             return True
 
@@ -174,6 +178,8 @@ class FyersLiveClient:
             resp = fn()
         except Exception as exc:
             self.consecutive_errors += 1
+            self._cooldown_code = None
+            self._read_after = time.monotonic() + min(30, 2 ** min(self.consecutive_errors, 5)) + random.uniform(0, .5)
             raise LiveDataError(f"FYERS {label} request failed: {type(exc).__name__}") from None
         if not isinstance(resp, dict) or resp.get("s") != "ok":
             self.consecutive_errors += 1

@@ -376,6 +376,7 @@
       <div class="card">
         <h3>Active Paper Position</h3>
         <div id="pap-active-box"><div class="empty-state">Flat — no active paper position.</div></div>
+        <details><summary>Broker reconciliation and risk controls</summary><pre id="pap-account-evidence"></pre></details>
       </div>
       <div class="card">
         <h3>Submitted Order Intents</h3>
@@ -645,6 +646,10 @@ function renderProvider(id, provider, detail) {
     optional || !status ? 'var(--text-dim)' : 'var(--bad)';
   document.getElementById(id + '-detail').textContent = provider.connected ? detail :
     provider.error || (optional ? 'Skipped in this mode' : 'Not verified');
+  if (provider.transport) {
+    document.getElementById(id + '-detail').textContent += ' · ' + provider.transport +
+      ' · last verified pair ' + (provider.last_paired_minute || 'unavailable') + ' · ' + statusLabel(provider.market_phase);
+  }
 }
 
 function renderPreflight(ov) {
@@ -804,6 +809,12 @@ function renderPaper(pap) {
     ? '<div class="kv-grid">' + Object.entries({...act, authorization: act.authorization?.execution_class || 'unavailable'}).map(([k, v]) => '<div class="kv-item"><div class="k">' + esc(k) + '</div><div class="v">' + esc(v) + '</div></div>').join('') + '</div>'
     : '<div class="empty-state">Flat — no active paper position.</div>';
 
+  document.getElementById('pap-account-evidence').textContent = JSON.stringify({
+    recovery_action: pap.recovery_action, last_successful_reconciliation: pap.last_successful_reconciliation,
+    last_account_observation: pap.last_account_observation, exec_uncertain: pap.exec_uncertain,
+    pending_intent: pap.pending_intent?.intent_id, daily_stop: pap.daily_stop,
+    intervention_required: pap.intervention_required, external_reviews: pap.external_reviews
+  }, null, 2);
   const intents = pap.submitted_intents || [];
   document.getElementById('pap-intents-box').innerHTML = intents.length
     ? '<div class="table-wrap"><table><thead><tr><th>Intent</th><th>Order ID</th><th>Units</th><th>Price</th><th>Status</th></tr></thead><tbody>'

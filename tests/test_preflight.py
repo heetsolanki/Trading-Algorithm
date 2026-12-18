@@ -45,6 +45,19 @@ class PreflightTests(unittest.TestCase):
         self.broker.place_order.assert_not_called()
         self.broker.cancel_orders.assert_not_called()
 
+    def test_master_reload_with_tracked_position_during_emergency(self):
+        rt = self.runtime
+        rt.state.emergency_stop = True
+        rt.exec_mgr.active_position = Mock()
+        with patch.object(rt, "poll_live_tick"), patch.object(rt, "monitor_position"):
+            rt.advance_session(NOW)
+            if rt._master_read is not None:
+                rt._master_read.result(timeout=3)
+            rt.advance_session(NOW)
+        self.assertEqual(rt.contracts, self.master)
+        self.assertTrue(rt.state.emergency_stop)
+        self.assertFalse(rt.state.pre_market_passed)
+
     def test_delayed_master_then_success_during_idle_budget(self):
         rt = self.runtime
         now = OPEN.replace(minute=0, second=3)

@@ -345,6 +345,64 @@ class PostgresCatalogTests(unittest.TestCase):
         with catalog.database() as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM trading_audit.closing_assessment").fetchone(), (1,))
 
+    def test_external_flat_recovery_transaction_and_restart(self):
+        from trading.execution import PaperExecutionManager, TrackedPosition
+        from trading.runtime import TradingRuntime
+        from trading.paper_ledger import reserve_entry
+        from trading.history import IST
+        from datetime import timezone
+        now = datetime.now(timezone.utc)
+        day = now.astimezone(IST).date().isoformat()
+        intent = str(uuid4())
+        auth = dict(registry_sha256="a"*64, policy_sha256="b"*64, decision_sha256="c"*64,
+                    execution_class="experimental_paper", stage_a_sha256=None,
+                    contract=dict(symbol="fixtureCE", instrument_token="123"))
+        broker = Mock()
+        mgr = PaperExecutionManager(broker)
+        rt = TradingRuntime(mode="paper", var_root=self.temp, use_db=True, execution_manager=mgr)
+        rt.load_qualifications()
+        with catalog.database() as conn:
+            reserve_entry(conn, intent, auth)
+        pos = TrackedPosition(intent_id=intent, entry_order_id=101, instrument_token="123",
+            option_symbol="fixtureCE", strategy_id="fixture", strategy_version="1", underlying="NIFTY",
+            side="CE", units=65, entry_price=Decimal(78), stop_price=Decimal(58), target_price=Decimal(122),
+            planned_loss_inr=Decimal(1400), entry_costs_inr=Decimal(30), opened_at_utc=now.isoformat(),
+            regime="unknown", authorization=auth)
+        mgr.active_position = pos
+        mgr.submitted_intents[intent] = dict(status="SUBMITTED", order_id=101)
+        mgr.session_day = day
+        mgr.daily_stop = True
+        rt.entry_intent = dict(intent_id=intent, authorization=auth)
+        rt.state.emergency_stop = rt.state.crash_uncertain = True
+        rt.save_state()
+        backup = rt.state_file.read_bytes()
+        buy = dict(id=101, type="BUY", qty=65, duration="MIS", status="COMPLETE", instrumentToken="123",
+                   price=77.8, modifiedTimestamp=now.isoformat())
+        broker.get_orders.return_value = dict(open=[], executed=[buy, buy | dict(id=102, price=74.45),
+                                                                buy | dict(id=103,type="SELL",qty=130,price=73.65)])
+        broker.get_positions.return_value = [dict(instrumentToken="123", duration="MIS", qty=0, pl=-322.4)]
+        with patch("trading.catalog.database", side_effect=OSError("offline")), self.assertRaises(OSError):
+            rt.clear_crash_and_intervention()
+        self.assertIs(mgr.active_position, pos)
+        self.assertTrue(rt.state.emergency_stop)
+        rt.clear_crash_and_intervention()
+        self.assertTrue(rt.state.paused)
+        self.assertFalse(rt.state.emergency_stop)
+        self.assertIsNone(mgr.active_position)
+        self.assertEqual(mgr.completed_today, 2)
+        self.assertTrue(mgr.daily_stop)
+        self.assertLess(mgr.risk_limits()["daily"], 3000)
+        self.assertEqual(mgr.completed_trades, [])
+        reboot = TradingRuntime(mode="shadow", var_root=self.temp, use_db=True, execution_manager=PaperExecutionManager(broker))
+        self.assertFalse(reboot.detect_uncertain_restart())
+        self.assertEqual(reboot.exec_mgr.external_reviews, mgr.external_reviews)
+        reboot.clear_crash_and_intervention()
+        self.assertEqual(next((self.temp/"incident_evidence"/"checkpoints").iterdir()).read_bytes(), backup)
+        with catalog.database() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM trading_audit.decision_audit WHERE decision='EXTERNAL_ACCOUNT_REVIEW'").fetchone(), (1,))
+            self.assertEqual(conn.execute("SELECT count(*) FROM trading_audit.paper_trade_ledger").fetchone(), (0,))
+        broker.place_order.assert_not_called()
+
     def test_completed_assessment_needs_no_supplement(self):
         from trading.runtime import TradingRuntime
         rt = TradingRuntime(var_root=self.temp, use_db=True)

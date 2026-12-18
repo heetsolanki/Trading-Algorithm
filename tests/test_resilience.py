@@ -63,7 +63,8 @@ class ResilienceTests(unittest.TestCase):
                     for provider in lost:
                         rt.record_connectivity(dict(checked_utc=start.isoformat(),
                                                     **{provider: dict(connected=False, status="unreachable")}))
-                    with patch("trading.live_data.datetime", wraps=datetime) as clock:
+                    with (patch("trading.live_data.datetime", wraps=datetime) as clock,
+                          patch("trading.live_data.time.monotonic", side_effect=lambda: clock.now.return_value.timestamp())):
                         for sec in [*range(0, duration, 60), duration]:
                             at = start + timedelta(seconds=sec)
                             clock.now.return_value = at

@@ -12,7 +12,7 @@ from pathlib import Path
 from .archive import digest, publish_directory
 
 
-ARCHIVE_DIRS = ("history", "contracts", "expired-options", "listings", "live", "qualification_history")
+ARCHIVE_DIRS = ("history", "contracts", "expired-options", "listings", "live", "qualification_history", "incident_evidence")
 _BACKUP_RENAME_DELAYS = (0.1, 0.2, 0.4, 0.8, 1.0, 1.5, 2.0, 2.0, 2.0)
 _TABLE_RESTORE_ORDER = (
     "index_capture",

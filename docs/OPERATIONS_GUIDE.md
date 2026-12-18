@@ -1,5 +1,8 @@
 # Daily Operations, Security, Backup & Troubleshooting Guide
 
+For a manually closed position, disputed quantity or emergency latch, use the [December 18 incident and recovery procedure](INCIDENT_2026-12-18.md).
+
+
 ## 1. Installation (Windows)
 
 From the repository root in PowerShell:

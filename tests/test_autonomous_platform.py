@@ -251,7 +251,16 @@ class AutonomousPlatformTests(unittest.TestCase):
         mb = MegaBullClient("test-key", transport=mock_transport)
         mgr = PaperExecutionManager(mb)
 
-        r1 = mgr.submit_entry(opp, intent_id="11111111-1111-1111-1111-111111111111", at=as_of)
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        barrier = Barrier(2)
+        def submit(_):
+            barrier.wait(timeout=5)
+            return mgr.submit_entry(opp, intent_id="11111111-1111-1111-1111-111111111111", at=as_of)
+        with ThreadPoolExecutor(2) as worker:
+            results = list(worker.map(submit, range(2)))
+        self.assertCountEqual([r["status"] for r in results], ["DUPLICATE_PREVENTED", "SUBMITTED"])
+        r1 = next(r for r in results if r["status"] == "SUBMITTED")
         self.assertEqual(r1["status"], "SUBMITTED")
         # Duplicate prevention!
         r2 = mgr.submit_entry(opp, intent_id="11111111-1111-1111-1111-111111111111", at=as_of)

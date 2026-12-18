@@ -15,7 +15,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Sequence
 
-from .archive import json_digest
+from .archive import digest, json_digest
 from .costs import policy_fingerprint
 from .backup import backup_full_system, disk_health
 from .contracts import session_contracts
@@ -138,6 +138,7 @@ class TradingRuntime:
             raise ValueError(f"Invalid runtime mode: {mode}")
         self.state = RuntimeState(mode=mode)
         self.lock = threading.RLock()
+        self._checkpoint_invalid = False
         self._restored = False
         self._prepared_mode = None
         self.last_entry_minute = None
@@ -182,6 +183,7 @@ class TradingRuntime:
         self.exec_mgr = execution_manager
         if self.exec_mgr:
             self.exec_mgr.before_exit = self.save_state
+            self.exec_mgr.on_account_change = self._capture_account
         self.var_root = var_root
         self.use_db = bool(os.environ.get("PGDATABASE")) if use_db is None else use_db
         self.nifty_bars: list[Bar] = []
@@ -193,6 +195,14 @@ class TradingRuntime:
         self.on_tick_event = None
         self.on_eod_report = None
         self.on_risk_event = None
+
+    def _capture_account(self, orders, positions, now):
+        from .account_review import preserve_account
+        try:
+            preserve_account(self.var_root / "incident_evidence", orders, positions, now)
+        except OSError:
+            self.state.crash_uncertain = True
+            self.state.errors.append("Account evidence storage unavailable. Inspect disk access before clearance.")
 
     @property
     def paper_strategy_ids(self):
@@ -258,6 +268,16 @@ class TradingRuntime:
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             report = evaluate_forward(conn, sid, version, sha)
             if self.exec_mgr:
+                claims = conn.execute("SELECT intent_id FROM trading_audit.paper_entry_intent").fetchall()
+                accounted = set(self.exec_mgr.submitted_intents) | {t["intent_id"] for t in self.exec_mgr.completed_trades}
+                if any(str(row[0]) not in accounted for row in claims):
+                    raise ValueError("Reserved paper intent has no local receipt. Reconcile before entry.")
+                reviews = conn.execute("""SELECT DISTINCT ON (payload->>'session') payload,decision_sha256
+                    FROM trading_audit.decision_audit WHERE decision='EXTERNAL_ACCOUNT_REVIEW'
+                    ORDER BY payload->>'session', as_of_utc DESC""").fetchall()
+                if (any(json_digest(payload) != sha for payload, sha in reviews)
+                        or {payload["session"]: payload for payload, _ in reviews} != self.exec_mgr.external_reviews):
+                    raise ValueError("External account review disagrees with checkpoint. Verify recovery records.")
                 recorded = conn.execute("SELECT count(*),COALESCE(sum(net_pnl_inr),0) FROM trading_audit.paper_trade_ledger").fetchone()
                 if recorded != (len(self.exec_mgr.completed_trades), self.exec_mgr.total_realized_pnl):
                     raise ValueError("Paper checkpoint disagrees with ledger. Reconcile before entry.")
@@ -653,6 +673,8 @@ class TradingRuntime:
             self._audit_pending.append(audit_entry)
 
     def save_state(self) -> None:
+        if self._checkpoint_invalid:
+            return  # Retain the unreadable checkpoint for operator recovery.
         self.var_root.mkdir(parents=True, exist_ok=True)
         mgr = self.exec_mgr
         risk = None if not mgr else {
@@ -660,6 +682,7 @@ class TradingRuntime:
             "completed_today": mgr.completed_today,
             "daily_stop": mgr.daily_stop,
             "intervention_required": mgr.intervention_required,
+            "intervention_reasons": sorted(mgr.intervention_reasons),
             "realized_pnl_today": str(mgr.realized_pnl_today),
             "total_realized_pnl": str(mgr.total_realized_pnl),
             "completed_trades": mgr.completed_trades,
@@ -671,6 +694,8 @@ class TradingRuntime:
             "provider_health": self.state.provider_health,
             "research_portfolios": self.research_portfolios,
             "research_pending": self._research_pending,
+            "last_account": mgr.last_account if mgr else getattr(self, "_saved_account", {}),
+            "external_reviews": mgr.external_reviews if mgr else getattr(self, "_saved_reviews", {}),
             "risk": risk if mgr else getattr(self, "_saved_risk", None),
             "decisions": self.state.decision_log,
             "audit_pending": self._audit_pending,
@@ -700,6 +725,7 @@ class TradingRuntime:
             return False
         try:
             prior = json.loads(self.state_file.read_text(encoding="utf-8"))
+            self._checkpoint_invalid = prior.get("checkpoint_invalid", False)
             state = prior["state"]
             self.state.operational_events = prior.get("operational_events", [])
             self.state.provider_health = prior.get("provider_health", {})
@@ -727,6 +753,13 @@ class TradingRuntime:
             self.last_entry_minute = prior.get("last_entry_minute")
             if prior.get("last_poll_minute"):
                 self.last_poll_minute = datetime.fromisoformat(prior["last_poll_minute"])
+            self._pending_order = bool(prior.get("pending_order"))
+            self._saved_reviews = prior.get("external_reviews", {})
+            self._saved_account = prior.get("last_account", {})
+            if self.exec_mgr:
+                self.exec_mgr.last_account = self._saved_account.copy()
+                self.exec_mgr.external_reviews = self._saved_reviews.copy()
+                self.exec_mgr.uncertain = bool(prior.get("uncertain"))
             self.entry_intent = prior.get("entry_intent")
             self._saved_receipts = prior.get("paper_receipts", {})
             if self.exec_mgr:
@@ -749,6 +782,7 @@ class TradingRuntime:
             if self._saved_risk and self.exec_mgr:
                 for key in ("session_day", "completed_today", "daily_stop", "intervention_required", "completed_trades"):
                     setattr(self.exec_mgr, key, self._saved_risk[key])
+                self.exec_mgr.intervention_reasons = set(self._saved_risk.get("intervention_reasons", []))
                 for key in ("realized_pnl_today", "total_realized_pnl"):
                     setattr(self.exec_mgr, key, Decimal(self._saved_risk[key]))
             if position or prior.get("open_position") or prior.get("uncertain") or prior.get("pending_order"):
@@ -756,6 +790,7 @@ class TradingRuntime:
                 self.state.errors.append("Uncertain prior shutdown. Reconcile paper account before resuming.")
         except (KeyError, TypeError, ValueError, OSError, ArithmeticError):
             self.state.crash_uncertain = True
+            self._checkpoint_invalid = True
             self.state.post_market_done = False
             self.state.errors.append("Invalid saved state. Verify risk ledger and reconcile before resuming.")
         return self.state.crash_uncertain
@@ -807,31 +842,134 @@ class TradingRuntime:
         return changes
 
     def clear_crash_and_intervention(self, *, operator_note: str = "operator_verified") -> dict:
-        if self.state.crash_uncertain and not self.exec_mgr:
-            raise ValueError("MegaBull reconciliation required to clear uncertainty")
-        if self.exec_mgr is not None:
-            if self.exec_mgr.active_position or self._pending_order:
-                raise ValueError("Cannot clear intervention with a tracked position or pending order")
-            # The original manager retains its latch. Verify flatness independently
-            # during the explicit operator action before clearing any local state.
-            rec = PaperExecutionManager(self.exec_mgr.client).reconcile()
-            if not rec["reconciled"]:
-                raise ValueError("Cannot clear uncertainty while MegaBull reconciliation disagrees")
-            self.exec_mgr.uncertain = False
-            self.exec_mgr.intervention_required = False
+        mgr = self.exec_mgr
+        if self._checkpoint_invalid:
+            raise ValueError("Saved checkpoint failed verification. Restore a verified backup before clearing.")
+        if not mgr:
+            raise ValueError("MegaBull account reads required before clearing safety controls")
+        if self._pending_order or (self.entry_intent and not mgr.active_position and
+                mgr.submitted_intents.get(self.entry_intent["intent_id"], {}).get("status") in (None, "SUBMISSION_UNCERTAIN")):
+            raise ValueError("Entry acknowledgement unresolved. Match the reserved intent to a broker receipt.")
+        if mgr.active_position and mgr.active_position.status == "EXIT_UNCERTAIN":
+            raise ValueError("Exit acknowledgement missing. Verify the sell receipt before clearing.")
+        account = mgr.client.get_orders(), mgr.client.get_positions()
+        probe = PaperExecutionManager(mgr.client)
+        probe.reconcile(account_reads=account)
+        if probe.last_account["outstanding_ids"] or any(p["qty"] for p in probe.last_account["positions"]):
+            raise ValueError("MegaBull has outstanding orders or exposure. Inspect quantities before clearance.")
+        known_ids = {i for t in mgr.completed_trades for i in (t["entry_order_id"], t["exit_order_id"])}
+        for prior in mgr.external_reviews.values():
+            known_ids.update(prior["order_ids"])
+        unexpected = sorted(set(probe.last_account["unattributed_order_ids"]) - known_ids)
+        probe.last_account["unattributed_order_ids"] = unexpected
+        if mgr.active_position and mgr.active_position.status == "PENDING_EXIT":
+            own_exit = mgr.active_position.exit_order_id
+            if not set(unexpected) - {mgr.active_position.entry_order_id, own_exit}:
+                mgr.reconcile(account_reads=account)
+                self._sync_closes()
+                self.save_state()
+                if mgr.active_position:
+                    raise ValueError("Pending sell still requires terminal execution evidence")
+                unexpected = []
+        if mgr.active_position or unexpected:
+            from .account_review import archived_flat_account, flat_session_review
+            day = datetime.now(IST).date().isoformat()
+            pos = mgr.active_position
+            if pos and (not self.entry_intent or self.entry_intent["intent_id"] != pos.intent_id):
+                raise ValueError("Tracked position lacks its persistent entry intent")
+            if pos:
+                entry_day = datetime.fromisoformat(pos.opened_at_utc).astimezone(IST).date().isoformat()
+                if day != entry_day:
+                    if probe.last_account["unattributed_order_ids"]:
+                        raise ValueError("Review current-session executions before previous-day recovery")
+                    day = entry_day
+                    account = archived_flat_account(self.var_root / "incident_evidence", day, pos.entry_order_id,
+                                                    mgr.client.day_report(day))
+            review = flat_session_review(*account, mgr.completed_trades, pos, day)
+            if review["non_strategy_order_ids"] or pos:
+                review = self._journal_account_review(mgr, pos, review)
+                self._apply_flat_account_review(mgr, pos, day, review)
+        probe.last_account["reviewed_order_ids"] = unexpected
+        probe.last_account["unattributed_order_ids"] = []
+        mgr.uncertain = False
+        mgr.last_reconciled_utc = probe.last_account["checked_utc"]
+        mgr.last_account = probe.last_account
         self.invalidate_preflight("operator_clearance", clear_mapping=False)
         self.state.crash_uncertain = False
         self.state.emergency_stop = False
-        self.state.paused = False
-        self.state.errors.append("Operator cleared intervention")
-        self.save_state()
+        self.state.paused = True
+        self.state.errors.append("Operator verified flat account. Entries paused.")
+        try:
+            self.save_state()
+        except OSError:
+            self.state.crash_uncertain = True
+            self.state.emergency_stop = True
+            raise ValueError("Recovery journal committed or checkpoint unavailable. Verify storage and retry.") from None
         return self.state.to_dict()
+
+    def _journal_account_review(self, mgr, pos, review):
+        from .catalog import database
+        from psycopg.types.json import Jsonb
+        if not self.use_db:
+            raise ValueError("PostgreSQL is required to journal external interventions")
+        # Normalize provider Decimals before hashing and JSONB serialization.
+        review = json.loads(json.dumps(review, default=str))
+        sha = json_digest(review)
+        if self.state_file.is_file():
+            checkpoint = self.state_file.read_bytes()
+            folder = self.var_root / "incident_evidence" / "checkpoints"
+            folder.mkdir(parents=True, exist_ok=True)
+            dest = folder / (digest(checkpoint) + ".json")
+            if not dest.exists():
+                dest.write_bytes(checkpoint)
+            if dest.read_bytes() != checkpoint:
+                raise ValueError("Could not preserve the pre-recovery checkpoint")
+        with database() as conn:
+            stats = conn.execute("SELECT count(*), COALESCE(sum(net_pnl_inr),0) FROM trading_audit.paper_trade_ledger").fetchone()
+            if stats != (len(mgr.completed_trades), mgr.total_realized_pnl):
+                raise ValueError("Reconcile the strategy ledger and checkpoint before external recovery")
+            if pos:
+                proof = conn.execute("SELECT entry_proof FROM trading_audit.paper_entry_intent WHERE intent_id=%s",
+                                     (pos.intent_id,)).fetchone()
+                if not proof or proof[0] != pos.authorization:
+                    raise ValueError("Stored entry authorization disagrees with tracked position")
+            conn.execute("""INSERT INTO trading_audit.decision_audit
+                (decision_sha256,as_of_utc,mode,decision,payload)
+                VALUES (%s,clock_timestamp(),'paper','EXTERNAL_ACCOUNT_REVIEW',%s)
+                ON CONFLICT (decision_sha256) DO NOTHING""", (sha, Jsonb(review)))
+        return review
+
+    @staticmethod
+    def _apply_flat_account_review(mgr, pos, day, review):
+        mgr.external_reviews[day] = review
+        mgr.active_position = None
+        mgr._roll_session_if_needed(datetime.now(IST))
+        if mgr.session_day == day:
+            mgr.completed_today = max(mgr.completed_today, review["buys"])
+        limits = mgr.risk_limits()
+        mgr.daily_stop |= limits["daily"] <= 0
+        if limits["drawdown"] <= 0:
+            mgr.intervention_reasons.add("drawdown")
+        # Older checkpoints stored one flag for short exposure, overnight exposure and drawdown.
+        # Establish its origin from verified history before clearing a legacy flag.
+        if mgr.intervention_required and not mgr.intervention_reasons:
+            balance = Decimal(0)
+            for trade in mgr.completed_trades:
+                balance += Decimal(trade["net_pnl_inr"])
+                if balance <= -APPROVED_POLICY.baseline_drawdown_limit_inr:
+                    mgr.intervention_reasons.add("drawdown")
+            if not review["observed_short"] and not (pos and mgr.session_day != day):
+                mgr.intervention_reasons.add("unclassified_intervention")
+        mgr.intervention_reasons.difference_update(("external_short", "overnight_position"))
+        mgr.intervention_required = bool(mgr.intervention_reasons)
 
     def pause(self) -> None:
         self.state.paused = True
         self.save_state()
 
     def resume(self) -> None:
+        if self.exec_mgr and (self.exec_mgr.uncertain or self.exec_mgr.intervention_required or self.exec_mgr.daily_stop):
+            raise ValueError("Execution or risk restriction active. Inspect broker reconciliation and risk limits.")
         if self.state.emergency_stop or self.state.crash_uncertain:
             raise ValueError("Cannot resume while emergency_stop or crash_uncertain is active")
         self.state.paused = False
@@ -850,6 +988,7 @@ class TradingRuntime:
                                and int(o["id"]) == pos.entry_order_id]
                 if pending_ids and not getattr(pos, "cancel_requested", False):
                     pos.cancel_requested = True
+                    self.save_state()
                     self.exec_mgr.client.cancel_orders(pending_ids)
                     actions.append(f"cancelled_open_orders:{len(pending_ids)}")
             except Exception:
@@ -1267,7 +1406,7 @@ class TradingRuntime:
                 self.qualified_strategy_ids.discard(sid)
             if not block_reasons:
                 try:
-                    if not self.exec_mgr.reconcile(now)["reconciled"]:
+                    if not self.exec_mgr.reconcile(now)["reconciled"] or self.state.crash_uncertain:
                         raise ValueError
                 except Exception:
                     self.invalidate_preflight("entry_reconciliation_failed", clear_mapping=False, at=now)
@@ -1311,6 +1450,8 @@ class TradingRuntime:
                         raise ValueError("Decision minute elapsed")
                     submitting = True
                     exec_receipt = self.exec_mgr.submit_entry(opp, intent_id=intent, at=now)
+                    if exec_receipt["status"] in ("BLOCKED", "SKIPPED"):
+                        self.exec_mgr.submitted_intents[intent] = dict(exec_receipt, intent_id=intent)
             except Exception:
                 if submitting:
                     self.exec_mgr.uncertain = True
@@ -1383,8 +1524,25 @@ class TradingRuntime:
     def monitor_position(self, now):
         """Risk processing runs before history, even with failed checks or paused entries."""
         mgr = self.exec_mgr
-        if self.state.mode != "paper" or not mgr or not mgr.active_position:
+        if not mgr:
             return None
+        if not mgr.active_position:
+            if self.state.emergency_stop or self.state.crash_uncertain:
+                try:
+                    return mgr.reconcile(now)
+                except (MegaBullExecutionError, OSError) as exc:
+                    self.state.errors.append(f"Broker reconciliation unavailable ({type(exc).__name__}).")
+                    return {"action": "operator_reconciliation_required"}
+            return None
+        if self.state.mode != "paper":
+            try:
+                return mgr.reconcile(now)
+            except (MegaBullExecutionError, OSError) as exc:
+                self.state.crash_uncertain = True
+                self.state.errors.append(f"Broker reconciliation required in Shadow ({type(exc).__name__}).")
+                return {"action": "operator_reconciliation_required"}
+            finally:
+                self.save_state()
         pos = mgr.active_position
         mandatory = market_phase(now)["square_off_required"]
         bid = None
@@ -1404,7 +1562,7 @@ class TradingRuntime:
                 bid = None
                 self.state.errors.append("Position bid unavailable. Verify paper risk immediately.")
         try:
-            if pos.status == "OPEN":
+            if pos.status == "OPEN" and not mandatory and bid is None:
                 mgr.reconcile(now)
             if mandatory and pos.status == "PENDING_ENTRY":
                 mgr.reconcile(now)
@@ -1433,7 +1591,7 @@ class TradingRuntime:
             mgr.uncertain = True
             self.state.crash_uncertain = True
             self.state.execution_failures += 1
-            self.state.errors.append("Paper risk action uncertain. Reconcile MegaBull immediately.")
+            self.state.errors.append(str(exc) if isinstance(exc, MegaBullExecutionError) else "Paper risk action uncertain. Reconcile MegaBull immediately.")
             return {"action": "operator_reconciliation_required"}
         except Exception:
             mgr.uncertain = True
@@ -1637,6 +1795,8 @@ class TradingRuntime:
             except Exception:
                 self.invalidate_preflight("fyers_refresh_failed", clear_mapping=False, at=now)
                 self.state.errors.append("FYERS credentials could not be refreshed.")
+            if active and self.fyers and self.fyers._managed and not self.contracts:
+                self._check_master(now, phase, {}, [], [], background=True)
             if (not active and name != "square_off_window"
                     and (not self.state.pre_market_passed or self._prepared_mode != self.state.mode
                          or (self.fyers and self.fyers._managed and not self.contracts))):
@@ -1774,6 +1934,9 @@ class TradingRuntime:
         report = {
             **eod,
             "assessment_delivery": delivery,
+            "external_interventions": dict(self.exec_mgr.external_reviews) if self.exec_mgr else {},
+            "financial_result_basis": "verified strategy closes",
+            "last_broker_observation": self.exec_mgr.last_account if self.exec_mgr else None,
             "policy": asdict(APPROVED_POLICY),
             "policy_sha256": policy_fingerprint(),
             "remaining_inr": {k: str(v) for k, v in self.exec_mgr.risk_limits().items()} if self.exec_mgr else None,

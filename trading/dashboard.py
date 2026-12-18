@@ -161,7 +161,10 @@ class DashboardState:
                 if age > max(120 if active else 360, 2 * self.connectivity_ttl_seconds):
                     reason = "Provider health check overdue."
                 elif name == "fyers" and active and mode != "offline":
-                    if failures:
+                    changed_at = getattr(self.runtime.fyers, "credentials_changed_at", None)
+                    if changed_at and (not last or last <= changed_at):
+                        reason = "Waiting for a verified pair after FYERS credential refresh."
+                    elif failures:
                         reason = "Quote reachable. Latest completed history or option depth failed validation."
                     elif now >= datetime.fromisoformat(phase["open_ist"]) + timedelta(minutes=2) and (
                             not last or now - last >= timedelta(minutes=2)):
@@ -169,6 +172,16 @@ class DashboardState:
                 if reason:
                     info.update(connected=False, transport_connected=True, status="degraded" if failures and name == "fyers"
                                 else "stale_data", error=reason)
+            if name == "fyers":
+                info.update(transport="REST", websocket="unused", last_paired_minute=last.isoformat() if last else None,
+                            paired_age_seconds=(now-last).total_seconds() if last else None,
+                            market_phase=phase["phase"], data_failures=failures)
+                if failures and active and info.get("transport_connected"):
+                    with self.lock:
+                        latest = self.runtime.state.decision_log[-1] if self.runtime.state.decision_log else {}
+                        failure = (latest.get("observation_attempt") or {}).get("failure")
+                    if failure:
+                        info["error"] = failure
             result[name] = info
         result["ready_for_shadow"] = result["fyers"]["connected"]
         result["ready_for_paper"] = result["ready_for_shadow"] and result["megabull"]["connected"]
@@ -298,6 +311,17 @@ class DashboardState:
                     "target_price": str(pos.target_price),
                     "status": pos.status,
                 } if pos else None,
+                "last_account_observation": mgr.last_account,
+                "last_successful_reconciliation": mgr.last_reconciled_utc,
+                "recovery_action": ("Inspect MegaBull and verify dated order evidence using Clear Crash/Intervention Latch"
+                                    if mgr.uncertain or self.runtime.state.crash_uncertain or self.runtime.state.emergency_stop
+                                    else None),
+                "pending_intent": self.runtime.entry_intent if self.runtime._pending_order or pos or mgr.uncertain else None,
+                "exec_uncertain": mgr.uncertain,
+                "intervention_required": mgr.intervention_required,
+                "daily_stop": mgr.daily_stop,
+                "external_reviews": {day: {k:v for k,v in r.items() if k not in ("orders", "positions")}
+                                     for day, r in mgr.external_reviews.items()},
                 "completed_trades": mgr.completed_trades[-50:],
                 "submitted_intents": list(mgr.submitted_intents.values())[-50:],
             }
@@ -317,6 +341,8 @@ class DashboardState:
             return {
                 "starting_capital_inr": APPROVED_POLICY.starting_capital_inr,
                 "current_equity_inr": round(equity, 2),
+                "equity_basis": "verified strategy closes",
+                "external_risk_adjustment_inr": str(sum(Decimal(r["risk_adjustment"]) for r in mgr.external_reviews.values())) if mgr else None,
                 "unrealized_gross_pnl_inr": unrealized,
                 "realized_pnl_today_inr": str(mgr.realized_pnl_today) if mgr else "0.00",
                 "total_realized_pnl_inr": str(mgr.total_realized_pnl) if mgr else "0.00",
@@ -376,7 +402,7 @@ class DashboardState:
             elif action == "emergency_stop":
                 return self.runtime.emergency_shutdown()
             elif action == "clear_intervention":
-                return self.runtime.clear_crash_and_intervention(operator_note=payload.get("note", "dashboard_reset"))
+                return {"ok": True, "state": self.runtime.clear_crash_and_intervention(operator_note=payload.get("note", "operator_clearance"))}
             elif action == "set_mode":
                 mode = payload.get("mode")
                 if mode not in ("offline", "shadow", "paper"):
